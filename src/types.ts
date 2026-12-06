@@ -1,5 +1,18 @@
-export type View = 'workshop' | 'world' | 'characters' | 'plot' | 'write' | 'revise';
+export type View = 'workshop' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'memory' | 'candidates' | 'context' | 'settings';
 export type Lang = 'zh' | 'ja';
+
+export type VersionReason =
+  | 'manual_snapshot' | 'auto_checkpoint' | 'before_ai_rewrite'
+  | 'accepted_ai_draft' | 'restore' | 'import';
+
+export type SaveStatus = 'clean' | 'dirty' | 'saving' | 'saved' | 'error';
+
+export interface SaveState {
+  status: SaveStatus;
+  lastSavedAt?: number;
+  errorMessage?: string;
+  pendingChanges: number;
+}
 
 export interface CharacterRelation {
   name: string;
@@ -67,10 +80,21 @@ export interface Scene {
   emotion: string;
   keyDialogue: string;
   foreshadowing: string;
+  objective?: string;
+  conflict?: string;
+  turn?: string;
+  outcome?: string;
+  povEntityId?: string;
+  participantEntityIds?: string[];
+  locationEntityId?: string;
+  timelineId?: string;
+  storyOrder?: number;
 }
 
 export interface Chapter {
   id: string;
+  volumeId: string;
+  outlineStale?: boolean;
   number: number;
   title: string;
   summary: string;
@@ -78,6 +102,17 @@ export interface Chapter {
   content: string;
   wordCount: number;
   createdAt: string;
+  currentVersionId?: string;
+  status?: 'planned' | 'draft' | 'complete';
+}
+
+export interface Volume {
+  id: string;
+  number: number;
+  title: string;
+  outline: string;
+  outlineStale?: boolean;
+  targetChapterCount: number;
 }
 
 export interface WorldBuilding {
@@ -97,8 +132,11 @@ export interface Project {
   lang: Lang;        // 写作语言：zh 中文 | ja 日文
   theme: string;
   summary: string;
+  storyOutline: string;
+  volumes: Volume[];
   emotionCurve: string;
   targetLength: string;
+  targetChapterCount?: number;
   world: WorldBuilding;
   characters: Character[];
   chapters: Chapter[];

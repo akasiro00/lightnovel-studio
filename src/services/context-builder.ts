@@ -1,0 +1,600 @@
+import { db } from '../database/db';
+import type {
+  CanonFact,
+  CharacterKnowledge,
+  CharacterState,
+  ContextItem,
+  ContextPack,
+  ContextRequest,
+  ID,
+  KnowledgeDisclosure,
+  RetrievalTrace,
+  SourceExcerpt,
+  StoryEntity,
+  StoryEvent,
+  WritingTaskType,
+} from '../v2-types';
+import { retrievalService, type ScoredExcerpt } from './retrieval-service';
+import { splitParagraphs } from './memory-service';
+
+const HISTORY_KEY = 'lns_context_debug_history_v2';
+const HISTORY_SETTINGS_KEY = 'lns_context_debug_settings_v2';
+
+interface DebugSettings {
+  enabled: boolean;
+  maxEntries: number;
+}
+
+interface SectionWeights {
+  characters: number;
+  events: number;
+  relationships: number;
+  threads: number;
+  excerpts: number;
+  techniques: number;
+  currentText: number;
+  knowledge: number;
+}
+
+const TASK_WEIGHTS: Record<WritingTaskType, SectionWeights> = {
+  chapter_plan: { characters: .14, events: .19, relationships: .08, threads: .18, excerpts: .13, techniques: .07, currentText: .06, knowledge: .05 },
+  scene_plan: { characters: .16, events: .15, relationships: .10, threads: .12, excerpts: .12, techniques: .07, currentText: .13, knowledge: .05 },
+  draft_scene: { characters: .15, events: .11, relationships: .08, threads: .08, excerpts: .18, techniques: .05, currentText: .20, knowledge: .05 },
+  continue_scene: { characters: .13, events: .09, relationships: .07, threads: .06, excerpts: .16, techniques: .04, currentText: .30, knowledge: .05 },
+  rewrite_selection: { characters: .10, events: .08, relationships: .06, threads: .05, excerpts: .13, techniques: .08, currentText: .35, knowledge: .05 },
+  dialogue: { characters: .18, events: .08, relationships: .17, threads: .05, excerpts: .14, techniques: .08, currentText: .15, knowledge: .05 },
+  continuity_review: { characters: .13, events: .18, relationships: .11, threads: .13, excerpts: .20, techniques: .02, currentText: .08, knowledge: .05 },
+};
+
+const TECHNIQUES: Record<WritingTaskType, { zh: string; ja: string }> = {
+  chapter_plan: { zh: '先确定本章的目标、冲突、转折与结尾悬念；每个节拍必须推进至少一条剧情线。', ja: '章の目標、対立、転換、最後の引きを先に定め、各ビートで少なくとも一つの筋を進める。' },
+  scene_plan: { zh: '用目标—阻力—转折—结果组织场景，明确进入和离开场景时发生了什么变化。', ja: '目標・障害・転換・結果でシーンを組み、開始時と終了時の変化を明確にする。' },
+  draft_scene: { zh: '以可观察的动作、感官和对话承载信息，避免用说明替代戏剧行动。', ja: '観察できる行動、感覚、会話で情報を運び、説明でドラマ上の行動を置き換えない。' },
+  continue_scene: { zh: '承接当前文本最后一个动作或话轮，保持语气、时态与空间连续。', ja: '現在の本文の最後の動作または発話から続け、語調・時制・空間の連続性を保つ。' },
+  rewrite_selection: { zh: '保留原段落的事实功能和上下文接口，只重写用户指定的表达问题。', ja: '元の段落の事実上の役割と前後の接続を保ち、指定された表現上の問題だけを書き直す。' },
+  dialogue: { zh: '每个角色使用其已知信息和说话习惯；潜台词来自目标差异，不用台词直接解释设定。', ja: '各人物は自分が知る情報と話し方だけを使い、目的のずれを含意にし、台詞で設定を直接説明しない。' },
+  continuity_review: { zh: '逐项核对时间、地点、持有物、角色知识、关系阶段与未回收承诺。', ja: '時間、場所、所持品、人物の認識、関係段階、未回収の約束を順に照合する。' },
+};
+
+export function estimateTokens(text: string): number {
+  const cjk = (text.match(/[　-鿿＀-￯]/g) ?? []).length;
+  const latin = (text.match(/[A-Za-z0-9_]+/g) ?? []).length;
+  const punct = (text.match(/[^\sA-Za-z0-9_　-鿿＀-￯]/g) ?? []).length;
+  return Math.ceil(cjk * 0.85 + latin * 1.35 + punct * 0.5);
+}
+
+function item(
+  value: Omit<ContextItem, 'tokens'>,
+): ContextItem {
+  return { ...value, tokens: estimateTokens(value.text) };
+}
+
+function entityName(entities: Map<ID, StoryEntity>, entityId?: ID): string {
+  return entityId ? entities.get(entityId)?.canonicalName ?? `未知实体(${entityId})` : '未指定';
+}
+
+function storyTimeLabel(time?: { timelineId: string; order: number; label?: string }, lang: 'zh' | 'ja' = 'zh'): string {
+  if (!time) return lang === 'ja' ? '未指定' : '未指定时刻';
+  return time.label ? `${time.label}（${time.timelineId}:${time.order}）` : `${time.timelineId}:${time.order}`;
+}
+
+function factText(fact: CanonFact, entities: Map<ID, StoryEntity>, lang: 'zh' | 'ja'): string {
+  const object = fact.objectEntityId ? entityName(entities, fact.objectEntityId) : fact.objectValue;
+  const range = fact.validFrom || fact.validUntil
+    ? `；${lang === 'ja' ? '有効期間' : '有效期'} ${storyTimeLabel(fact.validFrom, lang)} → ${storyTimeLabel(fact.validUntil, lang)}`
+    : '';
+  return `${entityName(entities, fact.subjectEntityId)} · ${fact.predicate} = ${object}${range}`;
+}
+
+function stateText(state: CharacterState, entities: Map<ID, StoryEntity>, lang: 'zh' | 'ja'): string {
+  const labels = lang === 'ja'
+    ? { location: '場所', physical: '身体', emotion: '感情', goals: '目標', inventory: '所持' }
+    : { location: '地点', physical: '身体', emotion: '情绪', goals: '目标', inventory: '持有' };
+  return [
+    `${entityName(entities, state.characterEntityId)} @ ${storyTimeLabel(state.storyTime, lang)}`,
+    state.locationEntityId ? `${labels.location}：${entityName(entities, state.locationEntityId)}` : '',
+    state.physicalCondition ? `${labels.physical}：${state.physicalCondition}` : '',
+    state.emotionalCondition ? `${labels.emotion}：${state.emotionalCondition}` : '',
+    state.currentGoals.length ? `${labels.goals}：${state.currentGoals.join('、')}` : '',
+    state.inventoryEntityIds.length ? `${labels.inventory}：${state.inventoryEntityIds.map(id => entityName(entities, id)).join('、')}` : '',
+  ].filter(Boolean).join('；');
+}
+
+function eventText(event: StoryEvent, entities: Map<ID, StoryEntity>, lang: 'zh' | 'ja'): string {
+  const participants = event.participantEntityIds.map(id => entityName(entities, id)).join('、');
+  const location = event.locationEntityId ? entityName(entities, event.locationEntityId) : (lang === 'ja' ? '未指定' : '未指定');
+  return `${event.title} @ ${storyTimeLabel(event.storyTime, lang)}；${lang === 'ja' ? '人物' : '人物'}：${participants || (lang === 'ja' ? 'なし' : '无')}；${lang === 'ja' ? '場所' : '地点'}：${location}；${event.summary}`;
+}
+
+function knowledgeIsAvailable(record: CharacterKnowledge, request: ContextRequest): boolean {
+  if (record.status !== 'confirmed' || ['unknown', 'disproved'].includes(record.knowledgeStatus)) return false;
+  if (!request.storyTime) return Boolean(record.acquiredAtStoryTime);
+  return Boolean(record.acquiredAtStoryTime
+    && record.acquiredAtStoryTime.timelineId === request.storyTime.timelineId
+    && record.acquiredAtStoryTime.order <= request.storyTime.order);
+}
+
+function privacyPrefix(disclosure: KnowledgeDisclosure, known: boolean, lang: 'zh' | 'ja'): string {
+  return disclosure === 'pov_plus_tagged' && !known
+    ? lang === 'ja'
+      ? '[POV未認識：伏線のためだけに使用し、POVに直接発言・確認・行動させないこと] '
+      : '[POV未知：仅供埋设线索，不得让 POV 直接说出、确认或据此行动] '
+    : '';
+}
+
+function renderItems(items: ContextItem[]): string {
+  return items.map(entry => `- ${entry.title}: ${entry.text}`).join('\n');
+}
+
+function renderExcerpts(excerpts: SourceExcerpt[], lang: 'zh' | 'ja'): string {
+  return excerpts.map(excerpt =>
+    `- [${excerpt.chapterTitle} / v:${excerpt.documentVersionId} / p:${excerpt.paragraphIndex} / ${excerpt.startOffset}-${excerpt.endOffset}] ${(excerpt as SourceExcerpt & { knownToPov?: boolean }).knownToPov === false ? privacyPrefix('pov_plus_tagged', false, lang) : ''}${excerpt.text}`,
+  ).join('\n');
+}
+
+function renderPrompt(pack: Omit<ContextPack, 'promptPreview'>, lang: 'zh' | 'ja'): string {
+  const request = pack.request;
+  const ja = lang === 'ja';
+  const lines = [
+    ja ? '# システムと境界' : '# 系统与边界',
+    ja ? 'あなたは小説執筆の協力者である。確認済みの正典を類似本文より優先し、提示されていない事実を捏造せず、人物の認識境界を越えさせないこと。' : '你是小说写作协作者。已确认正典高于相似文本；不得编造未提供的事实或让角色越过知识边界。',
+    '',
+    ja ? '# 現在のタスク' : '# 当前任务',
+    `${ja ? 'タスク種別' : '任务类型'}：${request.taskType}`,
+    `${ja ? '作者指示' : '作者指令'}：${request.userInstruction}`,
+    `${ja ? '章' : '章节'}：${request.chapterId ?? (ja ? '未指定' : '未指定')}；${ja ? 'シーン' : '场景'}：${request.sceneId ?? (ja ? '未指定' : '未指定')}；${ja ? '物語時刻' : '故事时刻'}：${storyTimeLabel(request.storyTime, lang)}`,
+    `POV：${pack.pov.name}；${ja ? '開示モード' : '披露模式'}：${request.disclosure}`,
+    '',
+    ja ? '# ハード制約と正典' : '# 硬约束与正典',
+    renderItems(pack.hardConstraints) || (ja ? '- なし' : '- 无'),
+    '',
+    ja ? '# POVの認識' : '# POV 认知',
+    renderItems(pack.pov.knowledge) || (ja ? '- 設定済みの認識なし' : '- 无已建立认知'),
+    '',
+    ja ? '# 関連人物の状態' : '# 相关人物状态',
+    renderItems(pack.characters) || (ja ? '- なし' : '- 无'),
+    '',
+    ja ? '# 関連イベント' : '# 相关事件',
+    renderItems(pack.events) || (ja ? '- なし' : '- 无'),
+    '',
+    ja ? '# 関係' : '# 关系',
+    renderItems(pack.relationships) || (ja ? '- なし' : '- 无'),
+    '',
+    ja ? '# プロットスレッド' : '# 剧情线',
+    renderItems(pack.threads) || (ja ? '- なし' : '- 无'),
+    '',
+    ja ? '# 原文根拠' : '# 原文证据',
+    renderExcerpts(pack.excerpts, lang) || (ja ? '- なし' : '- 无'),
+    '',
+    ja ? '# 現在の本文' : '# 当前文本',
+    pack.currentText.map(text => `- ${text}`).join('\n') || (ja ? '- なし' : '- 无'),
+    '',
+    ja ? '# 動的技法' : '# 动态技法',
+    renderItems(pack.techniques) || (ja ? '- なし' : '- 无'),
+  ];
+  return lines.join('\n');
+}
+
+function sectionBudgets(pack: Omit<ContextPack, 'promptPreview'>, promptPreview: string, lang: 'zh' | 'ja'): Record<string, number> {
+  const prefix = promptPreview.split(lang === 'ja' ? '# ハード制約と正典' : '# 硬约束与正典')[0] ?? '';
+  return {
+    task: estimateTokens(prefix),
+    hardConstraints: estimateTokens(renderItems(pack.hardConstraints)),
+    knowledge: estimateTokens(renderItems(pack.pov.knowledge)),
+    characters: estimateTokens(renderItems(pack.characters)),
+    events: estimateTokens(renderItems(pack.events)),
+    relationships: estimateTokens(renderItems(pack.relationships)),
+    threads: estimateTokens(renderItems(pack.threads)),
+    excerpts: estimateTokens(renderExcerpts(pack.excerpts, lang)),
+    currentText: estimateTokens(pack.currentText.join('\n')),
+    techniques: estimateTokens(renderItems(pack.techniques)),
+  };
+}
+
+function safeStorage(): Storage | undefined {
+  try { return typeof localStorage === 'undefined' ? undefined : localStorage; }
+  catch { return undefined; }
+}
+
+export class ContextDebugHistory {
+  getSettings(): DebugSettings {
+    const storage = safeStorage();
+    if (!storage) return { enabled: true, maxEntries: 30 };
+    try {
+      const parsed = JSON.parse(storage.getItem(HISTORY_SETTINGS_KEY) ?? '{}') as Partial<DebugSettings>;
+      return {
+        enabled: parsed.enabled ?? true,
+        maxEntries: Math.max(1, Math.min(100, parsed.maxEntries ?? 30)),
+      };
+    } catch { return { enabled: true, maxEntries: 30 }; }
+  }
+
+  setSettings(settings: Partial<DebugSettings>): DebugSettings {
+    const next = { ...this.getSettings(), ...settings };
+    next.maxEntries = Math.max(1, Math.min(100, Math.round(next.maxEntries)));
+    const storage = safeStorage();
+    if (storage) storage.setItem(HISTORY_SETTINGS_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  list(projectId: ID): ContextPack[] {
+    const storage = safeStorage();
+    if (!storage) return [];
+    try {
+      const entries = JSON.parse(storage.getItem(HISTORY_KEY) ?? '[]') as ContextPack[];
+      return entries.filter(entry => entry.request.projectId === projectId);
+    } catch { return []; }
+  }
+
+  record(pack: ContextPack): void {
+    const storage = safeStorage();
+    const settings = this.getSettings();
+    if (!storage || !settings.enabled) return;
+    try {
+      const existing = JSON.parse(storage.getItem(HISTORY_KEY) ?? '[]') as ContextPack[];
+      storage.setItem(HISTORY_KEY, JSON.stringify([pack, ...existing].slice(0, settings.maxEntries)));
+    } catch {
+      // Debug history must never block generation when browser storage is full.
+    }
+  }
+
+  clear(projectId?: ID): void {
+    const storage = safeStorage();
+    if (!storage) return;
+    if (!projectId) { storage.removeItem(HISTORY_KEY); return; }
+    try {
+      const existing = JSON.parse(storage.getItem(HISTORY_KEY) ?? '[]') as ContextPack[];
+      storage.setItem(HISTORY_KEY, JSON.stringify(existing.filter(entry => entry.request.projectId !== projectId)));
+    } catch { storage.removeItem(HISTORY_KEY); }
+  }
+}
+
+export const contextDebugHistory = new ContextDebugHistory();
+
+export class ContextBuilder {
+  async buildContext(request: ContextRequest): Promise<ContextPack> {
+    if (request.tokenBudget <= 0) throw new Error('tokenBudget 必须大于 0');
+    if (request.reserveForOutput < 0) throw new Error('reserveForOutput 不能为负数');
+    const trace: RetrievalTrace = { steps: [] };
+    const dropped: ContextPack['dropped'] = [];
+    const structuredStart = performance.now();
+    const [project, entityRows, facts, states, knowledge, events, relationships, threads, allSources, chapter, scene] = await Promise.all([
+      db.projects.get(request.projectId),
+      db.entities.where('projectId').equals(request.projectId).toArray(),
+      db.canonFacts.where('projectId').equals(request.projectId).toArray(),
+      db.characterStates.where('projectId').equals(request.projectId).toArray(),
+      db.characterKnowledge.where('projectId').equals(request.projectId).toArray(),
+      db.storyEvents.where('projectId').equals(request.projectId).toArray(),
+      db.relationships.where('projectId').equals(request.projectId).toArray(),
+      db.plotThreads.where('projectId').equals(request.projectId).toArray(),
+      db.memorySources.where('projectId').equals(request.projectId).toArray(),
+      request.chapterId ? db.chapters.get(request.chapterId) : undefined,
+      request.sceneId ? db.scenes.get(request.sceneId) : undefined,
+    ]);
+    if (!project) throw new Error('作品不存在');
+    if (request.disclosure !== 'omniscient' && !request.povEntityId) {
+      throw new Error('限知披露模式必须指定 POV 角色，不能默认为全知。');
+    }
+    if (chapter && chapter.projectId !== request.projectId) throw new Error('章节属于其他作品');
+    if (scene && scene.projectId !== request.projectId) throw new Error('场景属于其他作品');
+    const entities = new Map(entityRows.map(entity => [entity.id, entity]));
+    const requestedEntityIds = [request.povEntityId, request.locationEntityId, ...request.participantEntityIds].filter(Boolean) as ID[];
+    const foreignOrMissing = requestedEntityIds.find(entityId => !entities.has(entityId));
+    if (foreignOrMissing) throw new Error(`上下文引用的实体不存在或属于其他作品：${foreignOrMissing}`);
+    const relevantIds = new Set(requestedEntityIds);
+
+    const confirmedFacts = facts.filter(fact => fact.status === 'confirmed');
+    const eligibleStates = states.filter(state => state.status === 'confirmed'
+      && (!request.storyTime || (state.storyTime.timelineId === request.storyTime.timelineId
+        && state.storyTime.order <= request.storyTime.order)));
+    const latestStateByCharacter = new Map<ID, CharacterState>();
+    for (const state of eligibleStates) {
+      const previous = latestStateByCharacter.get(state.characterEntityId);
+      if (!previous || state.storyOrder > previous.storyOrder) latestStateByCharacter.set(state.characterEntityId, state);
+    }
+    const confirmedStates = [...latestStateByCharacter.values()];
+    const confirmedEvents = events.filter(event => event.status === 'confirmed');
+    const confirmedKnowledge = knowledge.filter(record => record.characterEntityId === request.povEntityId && knowledgeIsAvailable(record, request));
+    const knownRecordIds = new Set(confirmedKnowledge.flatMap(record => [record.targetFactId, record.targetEventId].filter(Boolean) as ID[]));
+
+    const relatedFacts = confirmedFacts.filter(fact => relevantIds.has(fact.subjectEntityId) || Boolean(fact.objectEntityId && relevantIds.has(fact.objectEntityId)));
+    const relatedEvents = confirmedEvents.filter(event => event.participantEntityIds.some(id => relevantIds.has(id)) || event.locationEntityId === request.locationEntityId);
+    for (const event of relatedEvents) event.participantEntityIds.forEach(entityId => relevantIds.add(entityId));
+    for (const relationship of relationships) {
+      if (relationship.projectId === request.projectId && (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId))) {
+        relevantIds.add(relationship.fromEntityId);
+        relevantIds.add(relationship.toEntityId);
+      }
+    }
+    const relatedStates = confirmedStates.filter(state => relevantIds.has(state.characterEntityId));
+    const relatedRelationships = relationships.filter(relationship => relationship.currentStatus !== 'ended'
+      && (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId)));
+    const relatedThreads = threads.filter(thread => ['open', 'developing'].includes(thread.status));
+    trace.steps.push({
+      stage: 'structured',
+      query: [...relevantIds].join(','),
+      hits: relatedFacts.length + relatedStates.length + relatedEvents.length + relatedRelationships.length + relatedThreads.length,
+      kept: 0,
+      ms: performance.now() - structuredStart,
+    });
+
+    const disclosureAllows = (recordIds: ID[], fallbackKnown = false): { include: boolean; known: boolean } => {
+      if (!request.povEntityId || request.disclosure === 'omniscient') return { include: true, known: true };
+      const known = fallbackKnown || recordIds.some(recordId => knownRecordIds.has(recordId));
+      return { include: request.disclosure !== 'pov_only' || known, known };
+    };
+    const applyDisclosure = (entry: ContextItem, fallbackKnown = false): ContextItem | undefined => {
+      const decision = disclosureAllows(entry.recordIds, fallbackKnown);
+      if (!decision.include) {
+        dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: 'pov_only：POV 尚未知晓' });
+        return undefined;
+      }
+      const text = `${privacyPrefix(request.disclosure, decision.known, project.lang)}${entry.text}`;
+      return { ...entry, text, tokens: estimateTokens(text), knownToPov: decision.known };
+    };
+
+    const povName = entityName(entities, request.povEntityId);
+    const boundaryText = project.lang === 'ja'
+      ? request.disclosure === 'pov_only'
+        ? '厳密な一元視点：このプロンプトでPOV既知とされた情報だけを使用し、除外情報を暗示・利用しないこと。'
+        : request.disclosure === 'pov_plus_tagged'
+          ? 'タグ付き一元視点：「POV未認識」の内容は伏線設計にだけ使い、POVに直接発言・確認・行動させないこと。'
+          : '全知開示：正典全体を利用できるが、会話と行動では各人物の認識境界を守ること。'
+      : request.disclosure === 'pov_only'
+        ? '严格限知：只可使用本提示中标记为 POV 已知的信息；不得暗示或利用被过滤的信息。'
+        : request.disclosure === 'pov_plus_tagged'
+          ? '限知带标签：标为“POV未知”的内容只供安排伏笔；POV 不得直接说出、确认或据此行动。'
+          : '全知披露：可使用全部正典，但仍须保持各角色在对话和行动中的知识边界。';
+    const hardConstraints: ContextItem[] = [item({
+      id: 'pov-boundary', kind: 'hard_constraint', title: project.lang === 'ja' ? 'POV認識境界' : 'POV 知识边界', text: boundaryText,
+      priority: 100, sourceIds: [], recordIds: [], knownToPov: true,
+    })];
+    if (project.world.constraints.trim()) hardConstraints.push(item({
+      id: 'world-constraints', kind: 'hard_constraint', title: project.lang === 'ja' ? '世界の制約' : '世界规则', text: project.world.constraints.trim(),
+      priority: 100, sourceIds: [], recordIds: [], knownToPov: true,
+    }));
+    for (const fact of relatedFacts) {
+      const entry = applyDisclosure(item({
+        id: `fact:${fact.id}`, kind: 'canon_fact', title: `正典 · ${fact.predicate}`, text: factText(fact, entities, project.lang),
+        priority: { low: 80, normal: 86, high: 94, critical: 99 }[fact.importance],
+        sourceIds: fact.sourceIds, recordIds: [fact.id],
+      }));
+      if (entry) hardConstraints.push(entry);
+    }
+
+    const knowledgeItems = confirmedKnowledge.map(record => item({
+      id: `knowledge:${record.id}`,
+      kind: 'knowledge' as const,
+      title: `POV ${record.knowledgeStatus}`,
+      text: project.lang === 'ja'
+        ? `${record.targetFactId ? `事実 ${record.targetFactId}` : `イベント ${record.targetEventId}`}；獲得時点 ${storyTimeLabel(record.acquiredAtStoryTime, project.lang)}；確信度 ${record.confidence}`
+        : `${record.targetFactId ? `事实 ${record.targetFactId}` : `事件 ${record.targetEventId}`}；获得于 ${storyTimeLabel(record.acquiredAtStoryTime, project.lang)}；置信度 ${record.confidence}`,
+      priority: 96,
+      knownToPov: true,
+      sourceIds: record.sourceIds,
+      recordIds: [record.id, ...(record.targetFactId ? [record.targetFactId] : []), ...(record.targetEventId ? [record.targetEventId] : [])],
+    }));
+
+    const characterItems = relatedStates.map(state => applyDisclosure(item({
+      id: `state:${state.id}`, kind: 'character_state', title: `${project.lang === 'ja' ? '人物状態' : '人物状态'} · ${entityName(entities, state.characterEntityId)}`,
+      text: stateText(state, entities, project.lang), priority: state.characterEntityId === request.povEntityId ? 92 : 76,
+      sourceIds: state.sourceIds, recordIds: [state.id, ...(state.eventId ? [state.eventId] : [])],
+    }), state.characterEntityId === request.povEntityId)).filter((entry): entry is ContextItem => Boolean(entry));
+
+    const eventItems = relatedEvents.map(event => applyDisclosure(item({
+      id: `event:${event.id}`, kind: 'event', title: `${project.lang === 'ja' ? 'イベント' : '事件'} · ${event.title}`, text: eventText(event, entities, project.lang),
+      priority: 74, sourceIds: event.sourceIds, recordIds: [event.id],
+    }))).filter((entry): entry is ContextItem => Boolean(entry));
+
+    const relationshipItems = relatedRelationships.map(relationship => applyDisclosure(item({
+      id: `relationship:${relationship.id}`, kind: 'relationship',
+      title: `${entityName(entities, relationship.fromEntityId)} → ${entityName(entities, relationship.toEntityId)}`,
+      text: project.lang === 'ja'
+        ? `${relationship.relationType}；段階：${relationship.currentStage ?? '未記録'}；状態：${relationship.currentStatus}${relationship.strength === undefined ? '' : `；強度補助値：${relationship.strength}`}`
+        : `${relationship.relationType}；阶段：${relationship.currentStage ?? '未记录'}；状态：${relationship.currentStatus}${relationship.strength === undefined ? '' : `；强度辅助值：${relationship.strength}`}`,
+      priority: 68, sourceIds: [], recordIds: [relationship.id],
+    })))
+      .filter((entry): entry is ContextItem => Boolean(entry));
+
+    const threadItems = relatedThreads.map(thread => applyDisclosure(item({
+      id: `thread:${thread.id}`, kind: 'plot_thread', title: `${thread.type} · ${thread.title}`,
+      text: project.lang === 'ja'
+        ? `${thread.description}；状態：${thread.status}；導入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff ? `；想定回収：${thread.expectedPayoff}` : ''}`
+        : `${thread.description}；状态：${thread.status}；引入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff ? `；预期回收：${thread.expectedPayoff}` : ''}`,
+      priority: 70, sourceIds: thread.sourceIds, recordIds: [thread.id],
+    }))).filter((entry): entry is ContextItem => Boolean(entry));
+
+    const retrievalStart = performance.now();
+    const queryNames = [...relevantIds].map(entityId => entityName(entities, entityId)).filter(name => !name.startsWith('未知实体'));
+    const query = [request.userInstruction, scene?.events, ...queryNames].filter(Boolean).join(' ');
+    const searchHits = query.trim() ? await retrievalService.searchExcerpts({
+      projectId: request.projectId,
+      query,
+      limit: 24,
+      entityIds: [...relevantIds],
+      storyTime: request.storyTime,
+    }) : [];
+    const includedSourceIds = new Set([
+      ...hardConstraints, ...knowledgeItems, ...characterItems, ...eventItems, ...relationshipItems, ...threadItems,
+    ].flatMap(entry => entry.sourceIds));
+    const knownSourceIds = new Set([
+      ...hardConstraints.filter(entry => entry.knownToPov), ...knowledgeItems,
+      ...characterItems.filter(entry => entry.knownToPov), ...eventItems.filter(entry => entry.knownToPov),
+      ...relationshipItems.filter(entry => entry.knownToPov), ...threadItems.filter(entry => entry.knownToPov),
+    ].flatMap(entry => entry.sourceIds));
+    const sourceExcerpts = (await Promise.all([...includedSourceIds].map(async sourceId => ({
+      sourceId,
+      excerpt: await retrievalService.getSourceExcerpt(sourceId),
+    })))).filter((entry): entry is { sourceId: string; excerpt: SourceExcerpt } => Boolean(entry.excerpt));
+    const excerptMap = new Map<string, SourceExcerpt>();
+    const sourcedParagraphs = new Set<string>();
+    for (const { sourceId, excerpt } of sourceExcerpts) {
+      const known = knownSourceIds.has(sourceId);
+      const contextualExcerpt: SourceExcerpt & { knownToPov: boolean } = {
+        ...excerpt,
+        knownToPov: request.disclosure === 'omniscient' ? true : known,
+      };
+      excerptMap.set(`${excerpt.documentVersionId}:${excerpt.paragraphIndex}:${excerpt.startOffset}`, contextualExcerpt);
+      sourcedParagraphs.add(`${excerpt.documentVersionId}:${excerpt.paragraphIndex}`);
+    }
+    if (request.disclosure !== 'pov_only') {
+      for (const hit of searchHits) {
+        if (sourcedParagraphs.has(`${hit.documentVersionId}:${hit.paragraphIndex}`)) continue;
+        const contextualExcerpt: SourceExcerpt & { knownToPov: boolean } = {
+          ...hit,
+          knownToPov: request.disclosure === 'omniscient',
+        };
+        excerptMap.set(hit.id, contextualExcerpt);
+      }
+    } else {
+      const allowed = new Set<string>();
+      const knownSources = await db.memorySources.where('id').anyOf([...knownSourceIds]).toArray();
+      for (const source of knownSources) allowed.add(`${source.documentVersionId}:${source.paragraphIndex}:${source.anchor.startOffset}`);
+      for (const key of [...excerptMap.keys()]) if (!allowed.has(key)) excerptMap.delete(key);
+    }
+    const excerpts = [...excerptMap.values()];
+    trace.steps.push({ stage: 'full_text', query, hits: searchHits.length, kept: excerpts.length, ms: performance.now() - retrievalStart });
+    trace.steps[0].kept = hardConstraints.length + characterItems.length + eventItems.length + relationshipItems.length + threadItems.length;
+
+    const techniqueItems = [item({
+      id: `technique:${request.taskType}`, kind: 'technique', title: `${project.lang === 'ja' ? 'タスク技法' : '任务技法'} · ${request.taskType}`,
+      text: TECHNIQUES[request.taskType][project.lang], priority: 35, sourceIds: [], recordIds: [], knownToPov: true,
+    })];
+    const rawCurrentText = chapter ? splitParagraphs(chapter.content).map(paragraph => paragraph.text) : [];
+    let currentText = rawCurrentText;
+    if (request.disclosure === 'pov_only') {
+      const canonicalRecordIds = new Set<ID>([
+        ...confirmedFacts.map(record => record.id),
+        ...states.filter(record => record.status === 'confirmed').map(record => record.id),
+        ...confirmedEvents.map(record => record.id),
+        ...knowledge.filter(record => record.status === 'confirmed').map(record => record.id),
+        ...relationships.map(record => record.id),
+        ...threads.map(record => record.id),
+      ]);
+      const canonicalSourceIds = new Set<ID>([
+        ...confirmedFacts.flatMap(record => record.sourceIds),
+        ...states.filter(record => record.status === 'confirmed').flatMap(record => record.sourceIds),
+        ...confirmedEvents.flatMap(record => record.sourceIds),
+        ...knowledge.filter(record => record.status === 'confirmed').flatMap(record => record.sourceIds),
+        ...threads.flatMap(record => record.sourceIds),
+        ...allSources.filter(source => canonicalRecordIds.has(source.recordId)).map(source => source.id),
+      ]);
+      const hiddenQuotes = allSources
+        .filter(source => canonicalSourceIds.has(source.id) && !knownSourceIds.has(source.id))
+        .map(source => source.anchor.quote.trim())
+        .filter(Boolean);
+      currentText = rawCurrentText.filter((paragraph, paragraphIndex) => {
+        const hidden = hiddenQuotes.some(quote => paragraph.includes(quote));
+        if (hidden) {
+          dropped.push({
+            itemId: `current:privacy:${paragraphIndex}`,
+            title: project.lang === 'ja' ? 'POV未認識の現在本文' : 'POV 未知的当前文本',
+            tokens: estimateTokens(paragraph),
+            reason: 'pov_only：段落包含未获知记忆的原文证据',
+          });
+        }
+        return !hidden;
+      });
+      trace.steps.push({
+        stage: 'pov_current_text',
+        query: `${hiddenQuotes.length} hidden source quotes`,
+        hits: rawCurrentText.length,
+        kept: currentText.length,
+        ms: 0,
+      });
+    }
+
+    const emptyBudget = { total: request.tokenBudget, used: 0, reserveForOutput: request.reserveForOutput, bySection: {} as Record<string, number> };
+    const mutable: Omit<ContextPack, 'promptPreview'> = {
+      request,
+      hardConstraints,
+      pov: { entityId: request.povEntityId, name: povName, knowledge: [] },
+      characters: [], events: [], relationships: [], threads: [], excerpts: [], techniques: [], currentText: [],
+      budget: emptyBudget,
+      budgetExceeded: false,
+      dropped,
+      trace,
+    };
+    const hardPreview = renderPrompt(mutable, project.lang);
+    const hardUsed = estimateTokens(hardPreview);
+    if (hardUsed > request.tokenBudget) {
+      mutable.budgetExceeded = true;
+      for (const entry of [...knowledgeItems, ...characterItems, ...eventItems, ...relationshipItems, ...threadItems, ...techniqueItems]) {
+        dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: '硬约束已经超出预算，已中止可选上下文' });
+      }
+      for (const excerpt of excerpts) dropped.push({ itemId: `excerpt:${excerpt.documentVersionId}:${excerpt.paragraphIndex}`, title: excerpt.chapterTitle, tokens: estimateTokens(excerpt.text), reason: '硬约束已经超出预算' });
+      const promptPreview = renderPrompt(mutable, project.lang);
+      mutable.budget.used = estimateTokens(promptPreview);
+      mutable.budget.bySection = sectionBudgets(mutable, promptPreview, project.lang);
+      const pack = { ...mutable, promptPreview };
+      contextDebugHistory.record(pack);
+      return pack;
+    }
+
+    const weights = TASK_WEIGHTS[request.taskType];
+    const takeItems = (entries: ContextItem[], section: keyof SectionWeights): ContextItem[] => {
+      const cap = Math.max(0, Math.floor(request.tokenBudget * weights[section]));
+      let used = 0;
+      const kept: ContextItem[] = [];
+      for (const entry of [...entries].sort((left, right) => right.priority - left.priority)) {
+        if (used + entry.tokens <= cap) { kept.push(entry); used += entry.tokens; }
+        else dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: `${section} 分区预算不足` });
+      }
+      return kept;
+    };
+    mutable.pov.knowledge = takeItems(knowledgeItems, 'knowledge');
+    mutable.characters = takeItems(characterItems, 'characters');
+    mutable.events = takeItems(eventItems, 'events');
+    mutable.relationships = takeItems(relationshipItems, 'relationships');
+    mutable.threads = takeItems(threadItems, 'threads');
+    mutable.techniques = takeItems(techniqueItems, 'techniques');
+
+    const excerptCap = Math.floor(request.tokenBudget * weights.excerpts);
+    let excerptUsed = 0;
+    for (const excerpt of excerpts) {
+      const tokens = estimateTokens(excerpt.text);
+      if (excerptUsed + tokens <= excerptCap) { mutable.excerpts.push(excerpt); excerptUsed += tokens; }
+      else dropped.push({ itemId: `excerpt:${excerpt.documentVersionId}:${excerpt.paragraphIndex}`, title: excerpt.chapterTitle, tokens, reason: 'excerpts 分区预算不足' });
+    }
+    const textCap = Math.floor(request.tokenBudget * weights.currentText);
+    let textUsed = 0;
+    for (const paragraph of [...currentText].reverse()) {
+      const tokens = estimateTokens(paragraph);
+      if (textUsed + tokens <= textCap) { mutable.currentText.unshift(paragraph); textUsed += tokens; }
+      else dropped.push({ itemId: `current:${currentText.indexOf(paragraph)}`, title: '当前文本较早段落', tokens, reason: 'currentText 分区预算不足' });
+    }
+
+    const removeLowest = <T>(entries: T[], describe: (entry: T) => { id: string; title: string; tokens: number }): boolean => {
+      const removed = entries.pop();
+      if (!removed) return false;
+      const meta = describe(removed);
+      dropped.push({ itemId: meta.id, title: meta.title, tokens: meta.tokens, reason: '最终完整提示词超过总预算' });
+      return true;
+    };
+    while (estimateTokens(renderPrompt(mutable, project.lang)) > request.tokenBudget) {
+      if (removeLowest(mutable.techniques, entry => ({ id: entry.id, title: entry.title, tokens: entry.tokens }))) continue;
+      if (removeLowest(mutable.events, entry => ({ id: entry.id, title: entry.title, tokens: entry.tokens }))) continue;
+      if (removeLowest(mutable.excerpts, entry => ({ id: `excerpt:${entry.documentVersionId}:${entry.paragraphIndex}`, title: entry.chapterTitle, tokens: estimateTokens(entry.text) }))) continue;
+      if (removeLowest(mutable.relationships, entry => ({ id: entry.id, title: entry.title, tokens: entry.tokens }))) continue;
+      if (removeLowest(mutable.threads, entry => ({ id: entry.id, title: entry.title, tokens: entry.tokens }))) continue;
+      if (removeLowest(mutable.characters, entry => ({ id: entry.id, title: entry.title, tokens: entry.tokens }))) continue;
+      if (removeLowest(mutable.pov.knowledge, entry => ({ id: entry.id, title: entry.title, tokens: entry.tokens }))) continue;
+      if (mutable.currentText.length) {
+        const removed = mutable.currentText.shift()!;
+        dropped.push({ itemId: 'current:overflow', title: '当前文本较早段落', tokens: estimateTokens(removed), reason: '最终完整提示词超过总预算' });
+        continue;
+      }
+      mutable.budgetExceeded = true;
+      break;
+    }
+    const promptPreview = renderPrompt(mutable, project.lang);
+    mutable.budget.used = estimateTokens(promptPreview);
+    mutable.budget.bySection = sectionBudgets(mutable, promptPreview, project.lang);
+    const pack = { ...mutable, promptPreview };
+    contextDebugHistory.record(pack);
+    return pack;
+  }
+}
+
+export const contextBuilder = new ContextBuilder();
+

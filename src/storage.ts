@@ -1,22 +1,48 @@
-import { Project } from './types';
+import { Project, Volume } from './types';
 
 const PROJECTS_KEY = 'ln_studio_projects';
 const ACTIVE_KEY = 'ln_studio_active';
 
+// 旧作品只有平铺章节：归入第一卷，概要仍作为章纲，正文和场景原样保留。
+export function normalizeProject(project: Project): Project {
+  const legacyVolume = () => ({ ...newVolume(1, project.targetChapterCount || project.chapters.length || 10), id: `${project.id}-volume-1` });
+  const volumes = Array.isArray(project.volumes) ? [...project.volumes] : [legacyVolume()];
+  const ids = new Set(volumes.map(v => v.id));
+  const needsVolume = project.chapters.some(c => !ids.has(c.volumeId));
+  if (needsVolume && !volumes.length) volumes.push(legacyVolume());
+  return {
+    ...project,
+    lang: project.lang || 'zh',
+    storyOutline: typeof project.storyOutline === 'string' ? project.storyOutline : '',
+    volumes,
+    chapters: project.chapters.map(c => ids.has(c.volumeId) ? c : { ...c, volumeId: volumes[0].id }),
+  };
+}
+
 export const storage = {
   getAll(): Project[] {
     try {
-      return JSON.parse(localStorage.getItem(PROJECTS_KEY) || '[]');
-    } catch { return []; }
+      const projects = JSON.parse(localStorage.getItem(PROJECTS_KEY) || '[]');
+      if (!Array.isArray(projects) || projects.some(p => !p || typeof p.id !== 'string'
+        || typeof p.title !== 'string' || !Array.isArray(p.chapters) || !Array.isArray(p.characters)
+        || !p.world || typeof p.world !== 'object')) {
+        throw new Error('Invalid project data');
+      }
+      return projects.map(normalizeProject);
+    } catch {
+      // 读取失败不能当成空书架，否则下一次保存会覆盖仍可恢复的原始数据。
+      throw new Error('无法读取作品数据，请保留浏览器中的原始数据并重试。');
+    }
   },
 
-  save(project: Project): void {
+  save(project: Project): Project {
     const all = this.getAll();
     const idx = all.findIndex(p => p.id === project.id);
-    project.updatedAt = new Date().toISOString();
-    if (idx >= 0) all[idx] = project;
-    else all.unshift(project);
+    const saved = { ...project, updatedAt: new Date().toISOString() };
+    if (idx >= 0) all[idx] = saved;
+    else all.unshift(saved);
     localStorage.setItem(PROJECTS_KEY, JSON.stringify(all));
+    return saved;
   },
 
   delete(id: string): void {
@@ -43,6 +69,8 @@ export function newProject(): Project {
     lang: 'zh' as import('./types').Lang,
     theme: '',
     summary: '',
+    storyOutline: '',
+    volumes: [],
     emotionCurve: '',
     targetLength: '100000',
     world: { overview: '', geography: '', organizations: '', magicSystem: '', constraints: '', era: '', notes: '' },
@@ -69,9 +97,14 @@ export function newCharacter(): import('./types').Character {
   };
 }
 
-export function newChapter(number: number): import('./types').Chapter {
+export function newVolume(number: number, targetChapterCount = 10): Volume {
+  return { id: crypto.randomUUID(), number, title: `第${number}卷`, outline: '', targetChapterCount };
+}
+
+export function newChapter(number: number, volumeId = ''): import('./types').Chapter {
   return {
     id: crypto.randomUUID(),
+    volumeId,
     number,
     title: `第${number}章`,
     summary: '', scenes: [], content: '', wordCount: 0,
