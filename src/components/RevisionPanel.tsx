@@ -1,13 +1,19 @@
 import React, { useState } from 'react';
 import { Project } from '../types';
-import { checkConsistency, evaluateReaderExperience } from '../generation';
+import { evaluateReaderExperience } from '../generation';
 import { ShieldCheck, Eye, Loader2, FileSearch, ChevronDown } from 'lucide-react';
+import { useAIActivity } from './AIActivity';
+import { useProjectSession } from '../store/ProjectStoreContext';
+import { createAnalysisCandidate } from '../services/ai-candidate-helpers';
+import { taskRunner } from '../services/task-runner';
 
 interface Props { project: Project; }
 
 type Phase = 'consistency' | 'reader';
 
 export default function RevisionPanel({ project }: Props) {
+  const activity = useAIActivity();
+  const session = useProjectSession();
   const [phase, setPhase] = useState<Phase>('consistency');
   const [selectedChapterId, setSelectedChapterId] = useState<string>(project.chapters[0]?.id ?? '');
   const [customText, setCustomText] = useState('');
@@ -17,20 +23,31 @@ export default function RevisionPanel({ project }: Props) {
   const selectedChapter = project.chapters.find(c => c.id === selectedChapterId);
 
   const run = async () => {
+    const release = activity.begin();
+    if (!release) return;
     setLoading(true);
     setResult('');
     try {
       const text = customText || selectedChapter?.content || '';
       if (!text.trim()) { setResult('请先选择章节或输入需要审查的文本。'); return; }
+      await session.saveNow();
       if (phase === 'consistency') {
-        setResult(await checkConsistency(project, text));
+        const review = await taskRunner.run('continuity_review', {
+          content: text,
+          hardConstraints: [project.world.constraints].filter(Boolean),
+        }, { projectId: project.id, signal: release.signal }, { targetType: 'memory', targetId: selectedChapterId || undefined });
+        const issues = (review.output as { issues: Array<{ severity: string; category: string; description: string; suggestion?: string }> }).issues;
+        setResult(issues.length ? issues.map((issue, index) => `${index + 1}. **${issue.category} · ${issue.severity}**\n${issue.description}${issue.suggestion ? `\n建议：${issue.suggestion}` : ''}`).join('\n\n') : '未发现连续性问题。');
       } else {
-        setResult(await evaluateReaderExperience(project, text));
+        const review = await evaluateReaderExperience(project, text);
+        setResult(review);
+        await createAnalysisCandidate(session, project.id, 'reader_review', { review }, selectedChapterId || undefined);
       }
     } catch (e: any) {
       setResult('错误：' + e.message);
     } finally {
       setLoading(false);
+      release();
     }
   };
 

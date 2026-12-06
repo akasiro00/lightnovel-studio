@@ -1,13 +1,29 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Project, View } from './types';
-import { storage, newProject } from './storage';
-import { initLLM, loadLLMConfig, Provider, PROVIDER_LABELS } from './llm';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { Project, SaveState, View } from './types';
+import { attachProjectLifecycle, createProjectStore } from './store/project-store';
+import { initLLM, loadLLMConfig } from './llm';
+import ApiKeyModal from './components/ApiKeyModal';
 import WorldPanel from './components/WorldPanel';
 import CharacterPanel from './components/CharacterPanel';
 import PlotPanel from './components/PlotPanel';
 import WritingPanel from './components/WritingPanel';
 import RevisionPanel from './components/RevisionPanel';
 import CreativeWorkshop from './components/CreativeWorkshop';
+import { StoryOutlinePanel, VolumeOutlinePanel } from './components/OutlinePanels';
+import { AIActivityProvider, useAIActivity } from './components/AIActivity';
+import { ProjectSessionProvider } from './store/ProjectStoreContext';
+import { projectService } from './services/project-service';
+import { versionService } from './services/version-service';
+import { backupService } from './services/backup-service';
+import { migrationService } from './services/migration-service';
+import { inspectStorage, formatBytes, backupReminderDue, dismissBackupReminder, markBackup, type StorageHealth } from './services/storage-health';
+import type { ProjectSummary } from './v2-types';
+import SafetyPanel from './components/SafetyPanel';
+import RecycleBin from './components/RecycleBin';
+import LegacyShelf from './components/LegacyShelf';
+import MemoryCenter from './components/MemoryCenter';
+import CandidateReview from './components/CandidateReview';
+import ContextDebugger from './components/ContextDebugger';
 
 // ─── Icons (inline SVG to avoid library issues) ───────────────
 
@@ -23,117 +39,23 @@ const Icon = {
   back: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>,
   plus: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>,
   trash: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>,
-  x: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>,
   book2: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>,
 };
 
 const NAV: { key: View; label: string; icon: React.ReactNode; sub?: string }[] = [
-  { key: 'workshop',   label: 'AI 创作引导', icon: Icon.zap,    sub: '一键生成全稿' },
+  { key: 'workshop',   label: '创作引导', icon: Icon.zap,    sub: '从总纲到正文' },
   { key: 'world',      label: '世界观',      icon: Icon.globe  },
   { key: 'characters', label: '角色',        icon: Icon.users  },
-  { key: 'plot',       label: '情节',        icon: Icon.book   },
+  { key: 'story',      label: '故事总纲',    icon: Icon.book   },
+  { key: 'volumes',    label: '分卷与卷纲',  icon: Icon.book2  },
+  { key: 'plot',       label: '章节与章纲',  icon: Icon.book   },
   { key: 'write',      label: '写作台',      icon: Icon.pen    },
   { key: 'revise',     label: '推敲',        icon: Icon.shield },
+  { key: 'memory',     label: '记忆中心',    icon: Icon.users },
+  { key: 'candidates', label: '候选审核',    icon: Icon.shield },
+  { key: 'context',    label: '上下文调试',  icon: Icon.globe },
+  { key: 'settings',   label: '安全与设置',  icon: Icon.save },
 ];
-
-// ─── 提供商配置面板 ────────────────────────────────────────────
-
-const PROVIDER_HINTS: Record<Provider, { placeholder: string; hint: string }> = {
-  gemini: { placeholder: 'AIza...', hint: 'aistudio.google.com/apikey 免费获取' },
-  claude: { placeholder: 'sk-ant-...', hint: 'console.anthropic.com 获取' },
-  openai: { placeholder: 'sk-...', hint: 'platform.openai.com 获取' },
-  custom: { placeholder: 'sk-...', hint: 'DeepSeek: deepseek-v4-flash / deepseek-v4-pro　Grok: grok-4.3　Qwen / Ollama 等均可' },
-};
-
-const PROVIDER_MODELS: Record<Provider, string[]> = {
-  gemini: ['gemini-3.5-flash', 'gemini-3.5-pro', 'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'],
-  claude: ['claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001'],
-  openai: ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'o3', 'o3-pro', 'o4-mini'],
-  custom: [],
-};
-
-function ApiKeyModal({ onClose }: { onClose: () => void }) {
-  const saved = loadLLMConfig();
-  const [provider, setProvider] = useState<Provider>(saved?.provider || 'gemini');
-  const [apiKey, setApiKey] = useState(saved?.apiKey || '');
-  const [model, setModel] = useState(saved?.model || 'gemini-3.5-flash');
-  const [baseUrl, setBaseUrl] = useState(saved?.baseUrl || '');
-  const [customModel, setCustomModel] = useState(saved?.provider === 'custom' ? saved.model : '');
-
-  const handleProviderChange = (p: Provider) => {
-    setProvider(p);
-    setModel(PROVIDER_MODELS[p][0] || '');
-    setApiKey('');
-  };
-
-  const handleSave = () => {
-    const finalModel = provider === 'custom' ? customModel : model;
-    initLLM({ provider, apiKey, model: finalModel, baseUrl: provider === 'custom' ? baseUrl : undefined });
-    onClose();
-  };
-
-  return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-[440px] animate-fade-in overflow-hidden">
-        <div className="px-6 py-4 border-b border-stone-100 flex items-center justify-between">
-          <h3 className="font-medium text-stone-800 flex items-center gap-2 text-[15px]">
-            {Icon.key} AI 接口配置
-          </h3>
-          <button onClick={onClose} className="text-stone-400 hover:text-stone-600 transition-colors">{Icon.x}</button>
-        </div>
-        <div className="p-6">
-          <div className="mb-5">
-            <label className="block text-xs font-medium text-stone-500 mb-2 uppercase tracking-wide">提供商</label>
-            <div className="grid grid-cols-2 gap-2">
-              {(Object.keys(PROVIDER_LABELS) as Provider[]).map(p => (
-                <button key={p} onClick={() => handleProviderChange(p)}
-                  className={`py-2.5 px-3 rounded-xl text-sm text-left transition-all border ${
-                    provider === p
-                      ? 'border-rose-400 bg-rose-50 text-rose-700 font-medium'
-                      : 'border-stone-200 text-stone-600 hover:border-stone-300'
-                  }`}>
-                  {PROVIDER_LABELS[p]}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {provider === 'custom' && (
-            <div className="mb-4">
-              <label className="block text-xs font-medium text-stone-500 mb-1">Base URL</label>
-              <input type="text" value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
-                placeholder="https://api.deepseek.com/v1" className="field-input" />
-            </div>
-          )}
-
-          <div className="mb-4">
-            <label className="block text-xs font-medium text-stone-500 mb-1">API Key</label>
-            <input type="password" value={apiKey} onChange={e => setApiKey(e.target.value)}
-              placeholder={PROVIDER_HINTS[provider].placeholder} className="field-input" />
-            <p className="text-xs text-stone-400 mt-1.5">{PROVIDER_HINTS[provider].hint}</p>
-          </div>
-
-          <div className="mb-6">
-            <label className="block text-xs font-medium text-stone-500 mb-1">模型</label>
-            {provider === 'custom' ? (
-              <input type="text" value={customModel} onChange={e => setCustomModel(e.target.value)}
-                placeholder="deepseek-v4-flash" className="field-input" />
-            ) : (
-              <select value={model} onChange={e => setModel(e.target.value)}
-                className="field-input appearance-none" style={{ backgroundImage: 'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'12\' height=\'12\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%2378716c\' stroke-width=\'2\'%3E%3Cpolyline points=\'6 9 12 15 18 9\'/%3E%3C/svg%3E")', backgroundRepeat: 'no-repeat', backgroundPosition: 'right 12px center' }}>
-                {PROVIDER_MODELS[provider].map(m => <option key={m} value={m}>{m}</option>)}
-              </select>
-            )}
-          </div>
-
-          <button onClick={handleSave} disabled={!apiKey.trim()} className="btn-primary w-full justify-center text-[14px] py-2.5">
-            保存并应用
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 // ─── 项目卡片 ─────────────────────────────────────────────────
 
@@ -146,11 +68,11 @@ const GENRE_COLORS: Record<string, string> = {
 };
 
 function ProjectCard({ project, onOpen, onDelete, featured = false }: {
-  project: Project; onOpen: () => void; onDelete: () => void; featured?: boolean;
+  project: ProjectSummary; onOpen: () => void; onDelete: () => void; featured?: boolean;
 }) {
-  const totalWords = project.chapters.reduce((s, c) => s + c.wordCount, 0);
+  const totalWords = project.wordCount;
   const accentColor = GENRE_COLORS[project.genre] || '#e11d5a';
-  const isComplete = project.chapters.length > 0 && project.chapters.every(c => c.wordCount > 0);
+  const isComplete = project.chapterCount > 0 && project.completedChapterCount === project.chapterCount;
 
   return (
     <div onClick={onOpen} style={{ transition: 'all 0.15s ease', borderTop: `3px solid ${accentColor}` }}
@@ -178,8 +100,8 @@ function ProjectCard({ project, onOpen, onDelete, featured = false }: {
           </p>
         )}
         <div className="flex items-center gap-3 text-xs text-stone-400 pt-2 border-t border-stone-100">
-          <span>{project.characters.length} 角色</span>
-          <span>{project.chapters.length} 章节</span>
+          <span>{project.characterCount} 角色</span>
+          <span>{project.volumeCount} 卷 · {project.chapterCount} 章</span>
           <span style={{ color: totalWords > 0 ? '#78716c' : undefined, fontWeight: totalWords > 0 ? 500 : undefined }}>
             {totalWords.toLocaleString()} 字
           </span>
@@ -192,69 +114,195 @@ function ProjectCard({ project, onOpen, onDelete, featured = false }: {
 
 // ─── 主应用 ───────────────────────────────────────────────────
 
-export default function App() {
-  const [projects, setProjects] = useState<Project[]>([]);
+function AppContent() {
+  const { busy: aiBusy } = useAIActivity();
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [view, setView] = useState<View>('workshop');
+  const [memoryEntry, setMemoryEntry] = useState<'entities' | 'proposals'>('entities');
   const [showApiModal, setShowApiModal] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [store] = useState(() => {
+    const checkpointContent = new Map<string, string>();
+    return createProjectStore({
+    getAll: async () => {
+      const summaries = await projectService.listSummaries();
+      return (await Promise.all(summaries.map(p => projectService.loadView(p.id)))).filter((p): p is Project => !!p);
+    },
+    getById: id => projectService.loadView(id),
+    listSummaries: () => projectService.listSummaries(),
+    save: async project => {
+      const saved = await projectService.saveAggregate(project);
+      const checkpointIds = new Map<string, string>();
+      for (const chapter of project.chapters) {
+        if (checkpointContent.get(chapter.id) !== chapter.content) {
+          const versionId = await versionService.createAutoCheckpointIfNeeded(project.id, chapter.id);
+          if (versionId) checkpointIds.set(chapter.id, versionId);
+          checkpointContent.set(chapter.id, chapter.content);
+        }
+      }
+      return checkpointIds.size ? { ...saved, chapters: saved.chapters.map(chapter => (
+        checkpointIds.has(chapter.id) ? { ...chapter, currentVersionId: checkpointIds.get(chapter.id) } : chapter
+      )) } : saved;
+    },
+    delete: id => projectService.softDelete(id),
+    getActiveId: () => localStorage.getItem('lns_v2_active'),
+    setActiveId: id => { if (id) localStorage.setItem('lns_v2_active', id); else localStorage.removeItem('lns_v2_active'); },
+  }, async (project, chapterId, reason, note) => {
+    return versionService.createSnapshot(project, chapterId, reason, note);
+    });
+  });
+  const [saveState, setSaveState] = useState<SaveState>(store.saveStatus);
+  const [actionError, setActionError] = useState('');
+  const [ready, setReady] = useState(false);
+  const [operationPending, setOperationPending] = useState(false);
+  const operationLock = useRef(false);
+  const startup = useRef<Promise<ProjectSummary[]> | null>(null);
+  const [health, setHealth] = useState<StorageHealth>();
+  const [dbUnavailable, setDbUnavailable] = useState(false);
+  const [showSafety, setShowSafety] = useState(false);
+  const [showTrash, setShowTrash] = useState(false);
+  const [backupReminder, setBackupReminder] = useState(false);
+  const [shelfRefresh, setShelfRefresh] = useState(0);
+  const [otherTab, setOtherTab] = useState(false);
 
   useEffect(() => {
-    setProjects(storage.getAll());
+    if (!activeProject?.id || typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel(`lns_project_${activeProject.id}`);
+    const sessionId = crypto.randomUUID();
+    channel.onmessage = event => {
+      if (event.data?.id === sessionId) return;
+      if (event.data?.type === 'hello') {
+        setOtherTab(true); channel.postMessage({ type: 'present', id: sessionId });
+      } else if (event.data?.type === 'present') setOtherTab(true);
+      else if (event.data?.type === 'bye') setOtherTab(false);
+    };
+    channel.postMessage({ type: 'hello', id: sessionId });
+    return () => { channel.postMessage({ type: 'bye', id: sessionId }); channel.close(); setOtherTab(false); };
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    let mounted = true;
+    const sync = () => {
+      setActiveProject(store.getCurrent());
+      setSaveState(store.saveStatus());
+    };
+    const unsubscribe = store.subscribe(sync);
+    const detachLifecycle = attachProjectLifecycle(store);
+    sync();
+    // StrictMode 会重新挂载 effect；共用初始化 Promise，避免重复打开作品。
+    if (!startup.current) startup.current = (async () => {
+      const report = await inspectStorage();
+      setHealth(report);
+      await migrationService.initializeDatabase();
+      await projectService.initialize();
+      const all = await store.listSummaries();
+      const activeId = store.getActiveId();
+      if (activeId && all.some(p => p.id === activeId)) await store.load(activeId);
+      return all;
+    })();
+    void startup.current.then(all => { if (mounted) { setProjects(all); setBackupReminder(backupReminderDue(all)); } })
+      .catch(error => {
+        if (mounted) {
+          setActionError(error instanceof Error ? error.message : '无法读取作品，请重试。');
+          setDbUnavailable(true);
+          store.setReadOnly('本地数据库不可用。请导出可读取的稿件，修复浏览器存储后重试。');
+        }
+      })
+      .finally(() => { if (mounted) setReady(true); });
+    return () => { mounted = false; unsubscribe(); detachLifecycle(); };
+  }, [store]);
+
+  useEffect(() => {
     const cfg = loadLLMConfig();
     if (cfg) initLLM(cfg);
-    const activeId = storage.getActiveId();
-    if (activeId) {
-      const p = storage.getAll().find(p => p.id === activeId);
-      if (p) setActiveProject(p);
-    }
   }, []);
 
-  const saveProject = useCallback((project: Project) => {
-    setSaveStatus('saving');
-    storage.save(project);
-    setProjects(storage.getAll());
-    setTimeout(() => setSaveStatus('saved'), 600);
-  }, []);
+  const runAction = async (action: () => Promise<void>) => {
+    if (operationLock.current) return;
+    operationLock.current = true;
+    setOperationPending(true);
+    setActionError('');
+    try {
+      await action();
+      const summaries = await store.listSummaries();
+      setProjects(summaries);
+      setBackupReminder(backupReminderDue(summaries));
+      setShelfRefresh(value => value + 1);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '作品操作失败，请重试。');
+    } finally { operationLock.current = false; setOperationPending(false); }
+  };
 
   const handleChange = useCallback((updated: Project) => {
-    setActiveProject(updated);
-    setSaveStatus('unsaved');
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => saveProject(updated), 800);
-  }, [saveProject]);
+    try { store.update(updated); }
+    catch (error) { setActionError(error instanceof Error ? error.message : '无法更新作品。'); }
+  }, [store]);
 
-  const openProject = (p: Project) => {
-    setActiveProject(p);
-    storage.setActiveId(p.id);
+  const openProject = (p: { id: string }) => runAction(async () => {
+    await store.load(p.id);
     setView('workshop');
-  };
+  });
 
-  const createProject = () => {
-    const p = newProject();
-    storage.save(p);
-    setProjects(storage.getAll());
-    openProject(p);
-  };
+  const createProject = () => runAction(async () => {
+    setView('workshop');
+    await store.create();
+  });
 
   const deleteProject = (id: string) => {
-    if (!window.confirm('确定删除这部作品？所有内容将无法恢复。')) return;
-    storage.delete(id);
-    setProjects(storage.getAll());
+    if (!window.confirm('将这部作品移入回收站？可在回收站恢复。')) return;
+    void runAction(() => store.remove(id));
   };
 
-  const closeProject = () => {
-    if (activeProject) saveProject(activeProject);
-    setActiveProject(null);
-    storage.setActiveId(null);
+  const closeProject = () => runAction(() => store.close());
+  const refreshShelf = async () => {
+    const all = await store.listSummaries();
+    setProjects(all); setBackupReminder(backupReminderDue(all));
   };
+  const retryDatabase = () => runAction(async () => {
+    await migrationService.initializeDatabase();
+    store.setReadOnly(undefined); setDbUnavailable(false);
+    await refreshShelf();
+  });
+  const exportCurrent = () => runAction(async () => {
+    const project = store.getCurrent();
+    if (!project) return;
+    const backup = await backupService.exportProject(project.id, project);
+    await backupService.downloadBackup(backup);
+    if (!backup.warnings?.length) markBackup(project.id);
+    if (backup.warnings?.length) setActionError(backup.warnings.join('；'));
+  });
+  const session = useMemo(() => ({
+    saveNow: store.saveNow, reload: store.reload, getCurrent: store.getCurrent,
+    onError: (error: unknown) => setActionError(error instanceof Error ? error.message : '操作失败。'),
+    runExclusive: async <T,>(action: () => Promise<T>): Promise<T> => {
+      if (operationLock.current) throw new Error('正在保存作品，请稍候再操作。');
+      operationLock.current = true; setOperationPending(true);
+      try { return await action(); }
+      finally { operationLock.current = false; setOperationPending(false); }
+    },
+  }), [store]);
+  const lastSaved = saveState.lastSavedAt === undefined ? '尚无成功保存记录'
+    : `最后成功保存于 ${new Date(saveState.lastSavedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+  const saveLabel = { clean: '已载入', dirty: '有未保存修改', saving: '保存中…', saved: '已保存', error: '保存失败，点击重试' }[saveState.status];
+  const storageFeedback = (saveState.status === 'error' || actionError) && (
+    <div role="alert" style={{ padding: '12px 24px', background: '#fff1f2', borderBottom: '1px solid #fecdd3', color: '#9f1239', fontSize: 13, flexShrink: 0 }}>
+      <p>{saveState.status === 'error' ? `保存失败：${saveState.errorMessage}` : actionError}</p>
+      {saveState.status === 'error' && <p style={{ marginTop: 4 }}>{lastSaved}。当前修改尚未落盘，请勿关闭或刷新页面。</p>}
+      <div style={{ display: 'flex', gap: 12, marginTop: 8 }}>
+        {saveState.status === 'error' && <button className="btn-ghost text-sm" disabled={operationPending} onClick={() => runAction(() => store.saveNow())}>重试保存</button>}
+        {activeProject && <button className="btn-ghost text-sm" disabled={operationPending} onClick={exportCurrent}>立即导出备份</button>}
+        {!activeProject && <button className="btn-ghost text-sm" disabled={operationPending} onClick={() => dbUnavailable ? retryDatabase() : runAction(refreshShelf)}>{dbUnavailable ? '重试数据库升级' : '重新读取书架'}</button>}
+        {dbUnavailable && <button className="btn-ghost text-sm" onClick={() => setShowSafety(true)}>从备份恢复</button>}
+        {saveState.status !== 'error' && <button className="btn-ghost text-sm" onClick={() => setActionError('')}>关闭提示</button>}
+      </div>
+    </div>
+  );
 
   // ── 首页：书架 ──────────────────────────────────────────────
 
   if (!activeProject) {
     return (
-      <div className="min-h-screen bg-paper-100" style={{ background: 'linear-gradient(160deg, #f9f7f4 0%, #f3ede5 100%)' }}>
+      <ProjectSessionProvider value={session}><div className="min-h-screen bg-paper-100" style={{ background: 'linear-gradient(160deg, #f9f7f4 0%, #f3ede5 100%)' }}>
         <div className="max-w-3xl mx-auto px-6 py-14">
           {/* 页头 */}
           <div className="flex items-center justify-between mb-12">
@@ -268,14 +316,21 @@ export default function App() {
                 <p className="text-xs text-stone-400 mt-0.5 font-mono tracking-wide">Light Novel Studio</p>
               </div>
             </div>
-            <button onClick={() => setShowApiModal(true)}
+            <div className="flex items-center gap-2"><button className="btn-ghost text-[13px]" disabled={!ready} onClick={() => setShowSafety(true)}>备份与设置</button><button onClick={() => setShowApiModal(true)}
               className="btn-ghost text-[13px] gap-2">
               {Icon.key} AI 接口配置
-            </button>
+            </button></div>
           </div>
 
+          {storageFeedback}
+          {!ready && <p role="status" className="text-sm text-stone-500 mb-5">正在读取作品…</p>}
+          {health?.showPersistenceNotice && <div role="status" className="bg-amber-50 text-amber-800 p-3 rounded-xl mb-5 text-sm">浏览器尚未授予持久存储许可，请定期下载完整备份。<button className="ml-3 underline" onClick={() => setHealth({ ...health, showPersistenceNotice: false })}>知道了</button></div>}
+          {backupReminder && <div className="bg-amber-50 text-amber-800 p-3 rounded-xl mb-5 text-sm">有超过一万字的作品七天未备份。<button className="ml-3 underline" onClick={() => setShowSafety(true)}>现在备份</button><button className="ml-3 underline" onClick={() => { dismissBackupReminder(); setBackupReminder(false); }}>七天后提醒</button></div>}
+          <div className="flex justify-between items-center text-xs text-stone-400 mb-5"><span>存储 {formatBytes(health?.usage)} / {formatBytes(health?.quota)}</span><button className="btn-ghost text-xs" disabled={!ready || dbUnavailable} onClick={() => setShowTrash(!showTrash)}>回收站</button></div>
+          {showTrash && <RecycleBin onChange={refreshShelf} />}
+
           {/* 书架 */}
-          <div className="flex items-center justify-between mb-5">
+          <div inert={!ready || operationPending || dbUnavailable} className="flex items-center justify-between mb-5">
             <h2 className="text-sm font-medium text-stone-500">我的作品</h2>
             <button onClick={createProject} className="btn-primary text-[13px]">
               {Icon.plus} 新建作品
@@ -286,17 +341,18 @@ export default function App() {
           {projects.length > 0 && (
             <div className="flex items-center gap-6 mb-5 text-sm text-stone-400 font-mono">
               <span>{projects.length} 部作品</span>
-              <span>{projects.reduce((s, p) => s + p.chapters.reduce((cs, c) => cs + c.wordCount, 0), 0).toLocaleString()} 字</span>
-              <span>{projects.filter(p => p.chapters.length > 0 && p.chapters.every(c => c.wordCount > 0)).length} 部完稿</span>
+              <span>{projects.reduce((s, p) => s + p.wordCount, 0).toLocaleString()} 字</span>
+              <span>{projects.filter(p => p.chapterCount > 0 && p.completedChapterCount === p.chapterCount).length} 部完稿</span>
             </div>
           )}
 
+          <div inert={!ready || operationPending || dbUnavailable}>
           {projects.length === 0 ? (
             <div className="text-center py-24 text-stone-300">
               <div className="w-16 h-16 rounded-3xl border-2 border-dashed border-stone-200 flex items-center justify-center mx-auto mb-4">
                 {Icon.pen}
               </div>
-              <p className="text-sm text-stone-400 mb-4">还没有作品，从这里开始你的创作</p>
+              <p className="text-sm text-stone-400 mb-4">{actionError ? '作品尚未载入，请先重试读取' : '还没有作品，从这里开始你的创作'}</p>
               <button onClick={createProject} className="btn-ghost text-sm">新建第一部作品</button>
             </div>
           ) : (
@@ -317,9 +373,12 @@ export default function App() {
               )}
             </div>
           )}
+          </div>
+          <div inert={!ready || dbUnavailable || operationPending}><LegacyShelf refreshKey={shelfRefresh} onConverted={async id => { await refreshShelf(); await openProject({ id }); }} /></div>
         </div>
         {showApiModal && <ApiKeyModal onClose={() => setShowApiModal(false)} />}
-      </div>
+        {showSafety && <div role="dialog" aria-label="备份与设置" className="fixed inset-0 z-50 bg-black/30 p-8 overflow-auto"><div className="bg-paper-100 rounded-2xl max-w-3xl mx-auto bg-stone-50"><button className="btn-ghost m-3" onClick={() => setShowSafety(false)}>关闭设置</button><SafetyPanel databaseUnavailable={dbUnavailable} onImported={async id => { await store.load(id); setView('workshop'); setShowSafety(false); }} onRefresh={refreshShelf} /></div></div>}
+      </div></ProjectSessionProvider>
     );
   }
 
@@ -328,10 +387,10 @@ export default function App() {
   const totalWords = activeProject.chapters.reduce((s, c) => s + c.wordCount, 0);
 
   return (
-    <div className="flex h-screen overflow-hidden" style={{ background: '#f9f7f4' }}>
+    <ProjectSessionProvider value={session}><div className="flex h-screen overflow-hidden" style={{ background: '#f9f7f4' }}>
 
       {/* 浅色侧边栏 */}
-      <aside style={{ width: 220, background: '#fff', flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: '1px solid #ede9e3' }}>
+      <aside inert={aiBusy || operationPending || !ready} style={{ width: 220, background: '#fff', flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: '1px solid #ede9e3', opacity: aiBusy ? 0.6 : 1 }}>
 
         {/* 作品名 */}
         <div style={{ padding: '20px 16px 16px', borderBottom: '1px solid #f0ece6' }}>
@@ -356,7 +415,7 @@ export default function App() {
           {NAV.map(n => {
             const active = view === n.key;
             return (
-              <button key={n.key} onClick={() => setView(n.key)}
+              <button key={n.key} onClick={() => { if (n.key === 'memory') setMemoryEntry('entities'); setView(n.key); }}
                 style={{
                   width: '100%', display: 'flex', alignItems: 'center', gap: 10,
                   padding: '9px 10px', borderRadius: 10, marginBottom: 2,
@@ -389,18 +448,20 @@ export default function App() {
           </div>
 
           {/* 保存状态 */}
-          <button onClick={() => saveProject(activeProject)}
+          <button onClick={() => runAction(() => store.saveNow())}
+            disabled={operationPending}
             onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#f5f5f4'}
             onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
             style={{
               width: '100%', display: 'flex', alignItems: 'center', gap: 8,
               padding: '8px 10px', borderRadius: 8, border: 'none', cursor: 'pointer',
-              background: 'transparent', color: saveStatus === 'unsaved' ? '#d97706' : '#78716c',
+              background: 'transparent', color: saveState.status === 'error' ? '#be123c' : saveState.status === 'dirty' ? '#d97706' : '#78716c',
               fontSize: 13, textAlign: 'left', transition: 'all 0.12s',
             }}>
             {Icon.save}
-            {saveStatus === 'unsaved' ? '未保存' : saveStatus === 'saving' ? '保存中…' : '已保存'}
+            {saveLabel}
           </button>
+          <p style={{ padding: '0 10px 8px', fontSize: 11, color: '#a8a29e' }}>{lastSaved}</p>
 
           <button onClick={() => setShowApiModal(true)}
             onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#f5f5f4'}
@@ -429,10 +490,13 @@ export default function App() {
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontSize: 12, color: '#a8a29e' }}>
             <span>{activeProject.characters.length} 角色</span>
-            <span>{activeProject.chapters.length} 章节</span>
+            <span>{activeProject.volumes.length} 卷 · {activeProject.chapters.length} 章</span>
             <span style={{ color: '#78716c', fontWeight: 500 }}>{totalWords.toLocaleString()} 字</span>
           </div>
         </div>
+
+        {storageFeedback}
+        {otherTab && <div role="status" className="p-3 text-sm bg-amber-50 text-amber-800">该作品已在另一个标签页打开。同时编辑会以后保存的内容为准，请关闭另一处编辑页面。</div>}
 
         {/* API 未配置提示 */}
         {!loadLLMConfig() && (
@@ -446,17 +510,29 @@ export default function App() {
         )}
 
         {/* 面板内容 */}
-        <div style={{ flex: 1, overflow: 'hidden' }}>
+        <div key={activeProject.id} inert={aiBusy || operationPending || !ready || dbUnavailable} style={{ flex: 1, overflow: 'hidden' }}>
           {view === 'workshop'   && <CreativeWorkshop project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} />}
           {view === 'world'      && <WorldPanel       project={activeProject} onChange={handleChange} />}
           {view === 'characters' && <CharacterPanel   project={activeProject} onChange={handleChange} />}
+          {view === 'story'      && <StoryOutlinePanel project={activeProject} onChange={handleChange} />}
+          {view === 'volumes'    && <VolumeOutlinePanel project={activeProject} onChange={handleChange} />}
           {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} />}
-          {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} />}
+          {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} />}
           {view === 'revise'     && <RevisionPanel    project={activeProject} />}
+          {view === 'memory'     && <MemoryCenter projectId={activeProject.id} initialTab={memoryEntry} onNavigateCandidates={() => setView('candidates')} />}
+          {view === 'candidates' && <CandidateReview projectId={activeProject.id} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
+          {view === 'context'    && <ContextDebugger projectId={activeProject.id} />}
+          {view === 'settings'   && <SafetyPanel projectId={activeProject.id} onRefresh={refreshShelf} onImported={async id => { await store.load(id); }} />}
         </div>
       </main>
 
+      {aiBusy && <div role="status" className="fixed bottom-5 right-5 z-50 bg-white border border-rose-200 rounded-xl px-4 py-3 text-sm text-rose-700 shadow-panel">AI 正在生成，完成后可继续编辑或切换模块。</div>}
+
       {showApiModal && <ApiKeyModal onClose={() => setShowApiModal(false)} />}
-    </div>
+    </div></ProjectSessionProvider>
   );
+}
+
+export default function App() {
+  return <AIActivityProvider><AppContent /></AIActivityProvider>;
 }

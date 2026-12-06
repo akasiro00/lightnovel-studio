@@ -1,6 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Project } from '../types';
 import { fillWorldField } from '../generation';
+import { useAIActivity } from './AIActivity';
+import { useProjectSession } from '../store/ProjectStoreContext';
+import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
 
 interface Props { project: Project; onChange: (p: Project) => void; }
 
@@ -30,28 +33,37 @@ function AutoArea({ value, onChange, placeholder }: { value: string; onChange: (
 }
 
 export default function WorldPanel({ project, onChange }: Props) {
+  const activity = useAIActivity();
+  const session = useProjectSession();
   const [aiLoadingKey, setAiLoadingKey] = useState<string | null>(null);
+  const [candidateMessage, setCandidateMessage] = useState('');
 
   const update = (key: string, val: string) => onChange({ ...project, world: { ...project.world, [key]: val } });
 
   const fillWithAI = async (key: string, label: string, value: string) => {
     if (!project.summary) { alert('请先在「AI 创作引导」页填写作品概念'); return; }
+    const release = activity.begin();
+    if (!release) return;
     setAiLoadingKey(key);
     try {
       const result = await fillWorldField(project.summary, project.genre, label, value);
-      update(key, result);
+      const next = { ...project, world: { ...project.world, [key]: result } };
+      await createProjectSnapshotCandidate(session, next, `world_${key}`, project.id);
+      setCandidateMessage(`「${label}」候选已保存，请到候选审核中确认。`);
     } catch (e: any) {
       alert('生成失败：' + e.message);
     } finally {
       setAiLoadingKey(null);
+      release();
     }
   };
 
   const totalWords = Object.values(project.world).join('').replace(/\s/g, '').length;
 
   return (
-    <div style={{ height: '100%', overflow: 'auto', background: '#f9f7f4' }} className="scrollbar-thin">
+    <div inert={aiLoadingKey !== null} style={{ height: '100%', overflow: 'auto', background: '#f9f7f4' }} className="scrollbar-thin">
       <div style={{ maxWidth: 760, margin: '0 auto', padding: '28px 28px 64px' }}>
+        {candidateMessage && <p role="status" className="text-sm text-rose-700 bg-rose-50 p-3 rounded-lg mb-4">{candidateMessage}</p>}
 
         {/* 头部 */}
         <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 24, paddingBottom: 16, borderBottom: '1px solid #ede9e3' }}>

@@ -2,7 +2,10 @@ import React, { useState } from 'react';
 import { Character, Project } from '../types';
 import { newCharacter } from '../storage';
 import { fillCharacterFromConcept } from '../generation';
+import { useAIActivity } from './AIActivity';
 import { Plus, Trash2, User, Wand2, Loader2, Users } from 'lucide-react';
+import { useProjectSession } from '../store/ProjectStoreContext';
+import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
 
 interface Props { project: Project; onChange: (p: Project) => void; }
 
@@ -41,6 +44,8 @@ function Group({ title, cols = 1, children }: { title: string; cols?: number; ch
 }
 
 export default function CharacterPanel({ project, onChange }: Props) {
+  const activity = useAIActivity();
+  const session = useProjectSession();
   const [selectedId, setSelectedId] = useState<string | null>(project.characters[0]?.id ?? null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
@@ -65,25 +70,27 @@ export default function CharacterPanel({ project, onChange }: Props) {
 
   const runAI = async () => {
     if (!aiPrompt.trim()) return;
+    const release = activity.begin();
+    if (!release) return;
     setAiLoading(true); setAiResult('');
     try {
       const result_obj = await fillCharacterFromConcept(project.summary, project.world.overview, aiPrompt);
       if (selected) {
-        updateChar({ ...result_obj });
-        setAiResult('已自动填入当前角色的所有字段。');
+        const next = { ...project, characters: project.characters.map(character => character.id === selected.id ? { ...character, ...result_obj } : character) };
+        await createProjectSnapshotCandidate(session, next, 'character_design', selected.id);
+        setAiResult('角色设定候选已保存，请到候选审核中确认。');
       } else {
         const c = { ...newCharacter(), ...result_obj, name: (result_obj as any).name || '新角色' };
-        onChange({ ...project, characters: [...project.characters, c] });
-        setSelectedId(c.id);
-        setAiResult('已创建新角色并填入设定。');
+        await createProjectSnapshotCandidate(session, { ...project, characters: [...project.characters, c] }, 'character_design', c.id);
+        setAiResult('新角色候选已保存，请到候选审核中确认。');
       }
     } catch (e: any) {
       setAiResult('错误：' + e.message);
-    } finally { setAiLoading(false); }
+    } finally { setAiLoading(false); release(); }
   };
 
   return (
-    <div style={{ display: 'flex', height: '100%' }}>
+    <div inert={aiLoading} style={{ display: 'flex', height: '100%' }}>
       {/* 角色列表 */}
       <div style={{ width: 176, flexShrink: 0, borderRight: '1px solid #ede9e3', background: '#faf9f7', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '12px', borderBottom: '1px solid #ede9e3', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
