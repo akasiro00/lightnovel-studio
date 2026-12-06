@@ -1,6 +1,9 @@
 import { gen } from './llm';
-import { Project, Character, Chapter, WorldBuilding } from './types';
+import { Project, Character, Chapter, WorldBuilding, Volume } from './types';
 import { newCharacter, newChapter } from './storage';
+import type { ContextPack } from './v2-types';
+
+type StreamDeltaCallback = (delta: string, accumulated: string) => void;
 
 // ─── 世界观 ──────────────────────────────────────────────────
 
@@ -30,9 +33,13 @@ export async function generateWorld(concept: string, genre: string, lang = 'zh')
 只输出JSON，不要其他内容：`
   );
 
-  const cleaned = raw.replace(/```json\n?|\n?```/g, '').trim();
-  try { return JSON.parse(cleaned); }
-  catch { return { overview: cleaned.slice(0, 500), era: '', geography: '', organizations: '', magicSystem: '', constraints: '', notes: '' }; }
+  const parsed = extractJSON(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || ['overview', 'era', 'geography', 'organizations', 'magicSystem', 'constraints', 'notes']
+      .some(key => typeof (parsed as Record<string, unknown>)[key] !== 'string')) {
+    throw new Error('AI 返回的世界观数据格式不正确，请重试');
+  }
+  return parsed as WorldBuilding;
 }
 
 // ─── 角色群 ───────────────────────────────────────────────────
@@ -55,48 +62,414 @@ JSON配列で出力（他は出力しない）。各キャラクター：name,ro
 
 只输出JSON数组：`);
 
-  // 尝试多种方式提取 JSON 数组
-  const cleaned = raw.replace(/```json\n?|\n?```/g, '').trim();
-  try { return JSON.parse(cleaned); } catch { /* 继续尝试 */ }
-  // 从文本中提取第一个 [...] 数组
-  const m = cleaned.match(/\[[\s\S]*\]/);
-  if (m) { try { return JSON.parse(m[0]); } catch { /* 继续 */ } }
-  throw new Error('AI 返回的角色数据格式不正确，请重试');
+  const parsed = extractJSON(raw);
+  if (!Array.isArray(parsed)) throw new Error('AI 返回的角色数据格式不正确，请重试');
+  return parsed.map(value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('AI 返回的角色数据格式不正确，请重试');
+    const character = value as Partial<Character>;
+    const role = normalizeCharacterRole(character.role);
+    if (character.role !== undefined && !role) throw new Error('AI 返回了不支持的角色类型，请重试');
+    return { ...character, ...(role ? { role } : {}) };
+  });
 }
 
-// ─── 章节大纲 ─────────────────────────────────────────────────
+// ─── 分层大纲 ─────────────────────────────────────────────────
+
+export interface ChapterOutline { number: number; title: string; summary: string; }
+
+function normalizeCharacterRole(value: unknown): Character['role'] | undefined {
+  if (typeof value !== 'string') return undefined;
+  const roles: Record<string, Character['role']> = {
+    主角: '主角', 主人公: '主角', 女主: '女主', ヒロイン: '女主', 反派: '反派', 悪役: '反派',
+    配角: '配角', 脇役: '配角', 其他: '其他', その他: '其他',
+  };
+  return roles[value];
+}
+
+export function extractJSON(raw: string): unknown {
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  try { return JSON.parse(cleaned); }
+  catch {
+    for (let start = 0; start < cleaned.length; start++) {
+      if (cleaned[start] !== '{' && cleaned[start] !== '[') continue;
+      const stack: string[] = [];
+      let quoted = false, escaped = false;
+      for (let cursor = start; cursor < cleaned.length; cursor++) {
+        const char = cleaned[cursor];
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (char === '\\') escaped = true;
+          else if (char === '"') quoted = false;
+          continue;
+        }
+        if (char === '"') { quoted = true; continue; }
+        if (char === '{') stack.push('}');
+        else if (char === '[') stack.push(']');
+        else if (char === '}' || char === ']') {
+          if (stack.pop() !== char) break;
+          if (!stack.length) {
+            try { return JSON.parse(cleaned.slice(start, cursor + 1)); } catch { break; }
+          }
+        }
+      }
+    }
+    throw new Error('模型输出中没有有效 JSON');
+  }
+}
+
+const parseAIJSON = extractJSON;
+
+function sortedVolumes(project: Project): Volume[] {
+  return [...(project.volumes || [])].sort((a, b) => a.number - b.number);
+}
+
+function requireStoryOutline(project: Project): string {
+  const outline = project.storyOutline?.trim();
+  if (!outline) throw new Error('请先生成或填写故事总纲');
+  return outline;
+}
+
+function requireVolumeChapterCount(project: Project, volume: Volume): number {
+  if (!Number.isInteger(volume.targetChapterCount) || volume.targetChapterCount < 1 || volume.targetChapterCount > 500) {
+    throw new Error('每卷目标章节数必须是 1～500 的整数');
+  }
+  const actualCount = project.chapters.filter(chapter => chapter.volumeId === volume.id).length;
+  if (volume.targetChapterCount < actualCount) {
+    throw new Error(`第${volume.number}卷目标章节数不能少于已有的 ${actualCount} 章`);
+  }
+  return volume.targetChapterCount;
+}
+
+function requireCurrentVolumeOutline(volume: Volume): string {
+  const outline = volume.outline?.trim();
+  if (!outline) throw new Error('请先生成或填写当前卷卷纲');
+  if (volume.outlineStale) throw new Error('当前卷卷纲已因故事总纲修改而需要复核，请先确认或重写卷纲');
+  return outline;
+}
+
+function volumePlanningContext(project: Project, current: Volume): {
+  position: number;
+  total: number;
+  previous?: Volume;
+  next?: Volume;
+  others: string;
+  isFinal: boolean;
+} {
+  const volumes = sortedVolumes(project);
+  const index = volumes.findIndex(volume => volume.id === current.id);
+  const insertionIndex = volumes.findIndex(volume => volume.number > current.number);
+  const effectivePosition = index >= 0 ? index : insertionIndex >= 0 ? insertionIndex : volumes.length;
+  const others = volumes.filter(volume => volume.id !== current.id).map(volume =>
+    `第${volume.number}卷《${volume.title || '未定名'}》\n${volume.outline?.trim() || '（尚未规划）'}`
+  ).join('\n\n');
+  return {
+    position: effectivePosition + 1,
+    total: volumes.length + (index >= 0 ? 0 : 1),
+    previous: volumes[effectivePosition - 1],
+    next: index >= 0 ? volumes[index + 1] : volumes.find(volume => volume.number > current.number),
+    others: others || '（无其他卷）',
+    isFinal: volumes.length === 0 || (index >= 0 ? index === volumes.length - 1 : !volumes.some(volume => volume.number > current.number)),
+  };
+}
+
+export async function generateStoryOutline(project: Project): Promise<string> {
+  const isJa = project.lang === 'ja';
+  const characters = project.characters.map(character =>
+    `${character.name}（${character.role}）：${character.motivation}／${character.goal}／${character.arc}`
+  ).join('\n');
+  const volumeIntents = sortedVolumes(project).map(volume => isJa
+    ? `第${volume.number}巻「${volume.title || '未定'}」（全${volume.targetChapterCount}章予定）`
+    : `第${volume.number}卷《${volume.title || '未定'}》（目标${volume.targetChapterCount}章）`
+  ).join('\n');
+  const prompt = isJa
+    ? `あなたはライトノベルのシリーズ構成編集者です。作品全体を最後まで見通す物語総綱を日本語の文章で作成してください。
+
+【作品】${project.title}（${project.genre}）
+【コンセプト】${project.summary}
+【テーマ】${project.theme}
+【感情曲線】${project.emotionCurve}
+【世界観】${project.world.overview}
+【主要人物】\n${characters || '（未設定）'}
+【巻構成】\n${volumeIntents || '（未設定。必要な巻ごとの物語上の役割も提案すること）'}
+
+物語全体の発端・展開・転換・結末、中心対立、主要人物それぞれの変化、伏線と回収、最終的な結末を明記してください。さらに各巻の物語上の狙い、到達点、次巻への受け渡しを順に示してください。途中の巻では物語全体を完結させず、最終巻でのみ最終対立と人物弧を収束させてください。JSONや前置きではなく、そのまま編集できる詳細な文章だけを出力してください。`
+    : `你是专业轻小说系列构成编辑。请用中文写一份覆盖故事开端到最终结局的完整故事总纲。
+
+【作品】${project.title}（${project.genre}）
+【概念】${project.summary}
+【主题】${project.theme}
+【情感曲线】${project.emotionCurve}
+【世界观】${project.world.overview}
+【主要角色】\n${characters || '（未设置）'}
+【卷结构】\n${volumeIntents || '（未设置，请同时提出各卷的叙事意图）'}
+
+明确写出全篇的开端、发展、转折和最终结局，核心冲突，主要角色各自的成长弧，伏线及回收。还要按卷说明每卷的叙事意图、阶段终点和向下一卷的交接。中间卷不得完结整个故事，只有最终卷可以收束最终冲突和角色弧。不要输出JSON或前言，只输出可直接编辑的详细总纲正文。`;
+  const outline = (await gen(prompt)).trim();
+  if (!outline) throw new Error('AI 返回的故事总纲为空，请重试');
+  return outline;
+}
+
+export async function generateVolumeOutline(
+  project: Project, volume: Volume,
+): Promise<{ title: string; outline: string }> {
+  const storyOutline = requireStoryOutline(project);
+  requireVolumeChapterCount(project, volume);
+  const isJa = project.lang === 'ja';
+  const context = volumePlanningContext(project, volume);
+  const previous = context.previous ? `第${context.previous.number}卷《${context.previous.title || '未定名'}》：${context.previous.outline || '尚未规划'}` : '（无，本卷为开篇）';
+  const next = context.next ? `第${context.next.number}卷《${context.next.title || '未定名'}》：${context.next.outline || '尚未规划'}` : '（无，本卷为最终卷）';
+  const endingRule = context.isFinal
+    ? (isJa ? '本巻は最終巻です。物語全体の最終対立と人物弧をここで完結させてください。' : '本卷是最终卷，应在本卷收束全书最终冲突和角色弧。')
+    : (isJa ? '本巻は最終巻ではありません。本巻の事件は一区切りつけますが、物語全体は完結させず次巻への必然的な推進力を残してください。' : '本卷不是最终卷，只能完成本卷阶段冲突，不得完结整个故事，并须留下进入下一卷的必然推动力。');
+  const raw = await gen(isJa
+    ? `あなたはライトノベルのシリーズ構成編集者です。物語総綱に厳密に従い、第${context.position}/${context.total}巻の巻タイトルと詳細な巻綱を作成してください。
+
+【物語総綱・全文】\n${storyOutline}
+【今回の巻】第${volume.number}巻、仮タイトル「${volume.title || '未定'}」、全${volume.targetChapterCount}章予定
+【前巻】${previous}
+【次巻】${next}
+【他巻の計画・全文】\n${context.others}
+
+${endingRule}
+巻内の発端、段階的な対立、転換点、クライマックス、人物変化、伏線の設置と回収、巻末の状態を具体的に記述してください。
+次のJSONオブジェクトのみ出力してください：{"title":"巻タイトル","outline":"詳細な巻綱"}`
+    : `你是专业轻小说系列构成编辑。严格依据故事总纲，为第${context.position}/${context.total}卷生成卷标题和详细卷纲。
+
+【故事总纲全文】\n${storyOutline}
+【当前卷】第${volume.number}卷，暂定标题《${volume.title || '未定'}》，目标${volume.targetChapterCount}章
+【上一卷】${previous}
+【下一卷】${next}
+【其他卷计划全文】\n${context.others}
+
+${endingRule}
+具体写明卷内开端、冲突升级、转折、高潮、人物变化、伏线的设置与回收，以及卷末状态。
+只输出JSON对象：{"title":"卷标题","outline":"详细卷纲"}`);
+  let parsed: unknown;
+  try { parsed = parseAIJSON(raw); }
+  catch { throw new Error(`第${volume.number}卷卷纲格式不正确，请重试`); }
+  if (!parsed || typeof parsed !== 'object'
+    || typeof (parsed as { title?: unknown }).title !== 'string' || !(parsed as { title: string }).title.trim()
+    || typeof (parsed as { outline?: unknown }).outline !== 'string' || !(parsed as { outline: string }).outline.trim()) {
+    throw new Error(`第${volume.number}卷卷纲不完整，请重试`);
+  }
+  return {
+    title: (parsed as { title: string }).title.trim(),
+    outline: (parsed as { outline: string }).outline.trim(),
+  };
+}
+
+export async function generateVolumeChapterOutlines(
+  project: Project,
+  volume: Volume,
+  onProgress?: (outlines: ChapterOutline[]) => void,
+  existing: ChapterOutline[] = [],
+): Promise<ChapterOutline[]> {
+  const storyOutline = requireStoryOutline(project);
+  const volumeOutline = requireCurrentVolumeOutline(volume);
+  const targetCount = requireVolumeChapterCount(project, volume);
+  const realVolumeChapters = project.chapters.filter(chapter => chapter.volumeId === volume.id);
+  const staleChapterIndex = realVolumeChapters.findIndex(chapter => chapter.outlineStale);
+  if (staleChapterIndex >= 0) {
+    throw new Error(`第${volume.number}卷第${staleChapterIndex + 1}章章纲需要复核，请先确认或单章重写后再批量生成`);
+  }
+  const isJa = project.lang === 'ja';
+  const context = volumePlanningContext(project, volume);
+  const outlines = new Map<number, ChapterOutline>();
+  for (const chapter of existing) {
+    if (Number.isInteger(chapter.number) && chapter.number >= 1 && chapter.number <= targetCount
+      && typeof chapter.title === 'string' && chapter.title.trim()
+      && typeof chapter.summary === 'string' && chapter.summary.trim()
+      && !outlines.has(chapter.number)) {
+      outlines.set(chapter.number, { number: chapter.number, title: chapter.title, summary: chapter.summary });
+    }
+  }
+  const result = () => [...outlines.values()].sort((a, b) => a.number - b.number);
+  const missing = Array.from({ length: targetCount }, (_, index) => index + 1).filter(number => !outlines.has(number));
+  const charList = project.characters.map(character =>
+    `${character.name}（${character.role}）：${character.motivation}；${character.arc}`
+  ).join('\n');
+
+  for (let offset = 0; offset < missing.length; offset += 10) {
+    const requested = missing.slice(offset, offset + 10);
+    const established = result().map(chapter =>
+      `${chapter.number}. ${chapter.title}：${chapter.summary}`
+    ).join('\n');
+    const includesVolumeEnd = requested.includes(targetCount);
+    const endingRule = context.isFinal
+      ? (includesVolumeEnd
+        ? (isJa ? '本巻は最終巻であり、このバッチには最終章が含まれます。この最終章でのみ物語全体を完結させてください。' : '本卷是最终卷，且本批包含全书最终章。只有该最终章可以完结整个故事。')
+        : (isJa ? '本巻は最終巻ですが、このバッチには最終章が含まれません。ここでは物語全体を完結させないでください。' : '本卷虽是最终卷，但本批不含全书最终章，不得提前完结整个故事。'))
+      : (isJa ? '本巻は最終巻ではありません。最終章を含め、本巻では物語全体を完結させず、巻の段階的決着と次巻へのフックを作ってください。' : '本卷不是最终卷，即使生成本卷末章也不得完结整个故事，只能完成本卷阶段收束并留下下一卷钩子。');
+    const numbers = requested.join(', ');
+    const raw = await gen(isJa
+      ? `あなたはライトノベルのシリーズ構成編集者です。以下の階層計画に従い、第${volume.number}巻の章綱のうち、巻内章番号 ${numbers} の${requested.length}章だけを作成してください。
+
+【物語総綱・全文】\n${storyOutline}
+【現在の巻】第${volume.number}巻「${volume.title || '未定'}」全${targetCount}章
+【現在の巻綱・全文】\n${volumeOutline}
+【他巻の計画・全文】\n${context.others}
+【主要人物】\n${charList || '（未設定）'}
+【すでに確定した章綱（後の章を含む場合あり）】\n${established || '（なし）'}
+
+${endingRule}
+指定した巻内章番号を昇順で一度ずつ出力し、確定済みの章は変更しないでください。各章に主要事件、人物の変化、感情的頂点、伏線または次章へのフックを含めてください。
+JSON配列のみ出力（${requested.length}件）：[{"number":${requested[0]},"title":"章タイトル","summary":"100〜150字の詳細な章綱"}]`
+      : `你是专业轻小说系列构成编辑。严格依据以下分层规划，只生成第${volume.number}卷中卷内章号 ${numbers} 对应的${requested.length}章。
+
+【故事总纲全文】\n${storyOutline}
+【当前卷】第${volume.number}卷《${volume.title || '未定'}》，共${targetCount}章
+【当前卷卷纲全文】\n${volumeOutline}
+【其他卷计划全文】\n${context.others}
+【主要角色】\n${charList || '（未设置）'}
+【已确定章节大纲（可能含后续手写章节）】\n${established || '（无）'}
+
+${endingRule}
+按升序各输出一次指定的卷内章号，不得改写已经确定的章节。每章概要必须包含主要事件、人物变化、情感高潮、伏线或下章钩子。
+只输出JSON数组（共${requested.length}项）：[{"number":${requested[0]},"title":"章节标题","summary":"100-150字详细章节大纲"}]`);
+    let parsed: unknown;
+    try { parsed = parseAIJSON(raw); }
+    catch { throw new Error(`第${volume.number}卷第${numbers}章大纲格式不正确，已保留此前进度，请重试`); }
+    if (!Array.isArray(parsed) || parsed.length !== requested.length || parsed.some(chapter => !chapter
+      || typeof chapter.title !== 'string' || !chapter.title.trim()
+      || typeof chapter.summary !== 'string' || !chapter.summary.trim())) {
+      throw new Error(`第${volume.number}卷第${numbers}章大纲不完整，已保留此前进度，请重试`);
+    }
+    parsed.forEach((chapter, index) => {
+      const manual = existing.find(item => item.number === requested[index]);
+      outlines.set(requested[index], {
+        number: requested[index],
+        title: manual?.title?.trim() && !/^第\d+章$/.test(manual.title.trim()) ? manual.title : chapter.title.trim(),
+        summary: manual?.summary?.trim() ? manual.summary : chapter.summary.trim(),
+      });
+    });
+    onProgress?.(result());
+  }
+  return result();
+}
+
+export async function generateSingleChapterOutline(
+  project: Project,
+  volume: Volume,
+  localNumber: number,
+): Promise<ChapterOutline> {
+  const storyOutline = requireStoryOutline(project);
+  const volumeOutline = requireCurrentVolumeOutline(volume);
+  const targetCount = requireVolumeChapterCount(project, volume);
+  if (!Number.isInteger(localNumber) || localNumber < 1 || localNumber > targetCount) {
+    throw new Error(`卷内章号必须是 1～${targetCount} 的整数`);
+  }
+  const isJa = project.lang === 'ja';
+  const context = volumePlanningContext(project, volume);
+  const localChapters = project.chapters.filter(chapter => chapter.volumeId === volume.id);
+  const knownNeighbors = localChapters.map((chapter, index) => ({
+    number: index + 1,
+    title: chapter.title,
+    summary: chapter.summary,
+  })).filter(chapter => chapter.number !== localNumber && chapter.title?.trim() && chapter.summary?.trim());
+  const previous = [...knownNeighbors].reverse().find(chapter => chapter.number < localNumber);
+  const next = knownNeighbors.find(chapter => chapter.number > localNumber);
+  const neighborContext = [previous, next].filter((chapter): chapter is ChapterOutline => !!chapter).map(chapter =>
+    `${chapter.number}. ${chapter.title}：${chapter.summary}`
+  ).join('\n');
+  const canEndStory = context.isFinal && localNumber === targetCount;
+  const endingRule = canEndStory
+    ? (isJa ? 'これは最終巻の最終章です。この章でのみ物語全体を完結させてください。' : '这是最终卷的最终章，只有本章可以完结整个故事。')
+    : context.isFinal
+      ? (isJa ? 'これは最終巻ですが最終章ではありません。物語全体をまだ完結させないでください。' : '这是最终卷但不是最终章，不得提前完结整个故事。')
+      : (isJa ? 'これは最終巻ではありません。物語全体を完結させず、本巻または次章への推進力を残してください。' : '本卷不是最终卷，不得完结整个故事，并须留下本卷后续或下一卷的推动力。');
+  const raw = await gen(isJa
+    ? `あなたはライトノベルのシリーズ構成編集者です。指定された一章だけを作成または書き直してください。他の未作成章は生成しないでください。
+
+【物語総綱・全文】\n${storyOutline}
+【現在の巻】第${volume.number}巻「${volume.title || '未定'}」全${targetCount}章
+【現在の巻綱・全文】\n${volumeOutline}
+【他巻の計画・全文】\n${context.others}
+【対象】巻内第${localNumber}章（この一章のみ）
+【直近の確定済み前後章】\n${neighborContext || '（なし）'}
+
+${endingRule}
+主要事件、人物の変化、感情的頂点、伏線または次章へのフックを含めてください。
+JSONオブジェクトのみ出力：{"title":"章タイトル","summary":"100〜150字の詳細な章綱"}`
+    : `你是专业轻小说系列构成编辑。只生成或重写指定的一章，不得顺带生成其他缺失章节。
+
+【故事总纲全文】\n${storyOutline}
+【当前卷】第${volume.number}卷《${volume.title || '未定'}》，共${targetCount}章
+【当前卷卷纲全文】\n${volumeOutline}
+【其他卷计划全文】\n${context.others}
+【目标】卷内第${localNumber}章（仅此一章）
+【最近的已确定前后章节】\n${neighborContext || '（无）'}
+
+${endingRule}
+概要必须包含主要事件、人物变化、情感高潮、伏线或下章钩子。
+只输出JSON对象：{"title":"章节标题","summary":"100-150字详细章节大纲"}`);
+  let parsed: unknown;
+  try { parsed = parseAIJSON(raw); }
+  catch { throw new Error(`第${volume.number}卷第${localNumber}章大纲格式不正确，请重试`); }
+  if (!parsed || typeof parsed !== 'object'
+    || typeof (parsed as { title?: unknown }).title !== 'string' || !(parsed as { title: string }).title.trim()
+    || typeof (parsed as { summary?: unknown }).summary !== 'string' || !(parsed as { summary: string }).summary.trim()) {
+    throw new Error(`第${volume.number}卷第${localNumber}章大纲不完整，请重试`);
+  }
+  return {
+    number: localNumber,
+    title: (parsed as { title: string }).title.trim(),
+    summary: (parsed as { summary: string }).summary.trim(),
+  };
+}
+
+// ─── 章节大纲（旧版兼容） ─────────────────────────────────────
 
 export async function generateChapterOutlines(
-  concept: string, world: WorldBuilding, characters: Character[], numChapters: number, lang = 'zh'
-): Promise<{ number: number; title: string; summary: string }[]> {
+  concept: string, world: WorldBuilding, characters: Character[], numChapters: number, lang = 'zh',
+  onProgress?: (outlines: ChapterOutline[]) => void,
+  existing: ChapterOutline[] = [],
+): Promise<ChapterOutline[]> {
+  if (!Number.isInteger(numChapters) || numChapters < 1 || numChapters > 500) throw new Error('目标章节数必须是 1～500 的整数');
   const isJa = lang === 'ja';
-  const charList = characters.map(c => `${c.name}（${c.role}）：${c.motivation}`).join('\n');
-
-  const raw = await gen(isJa
-    ? `あなたはライトノベルの編集者です。${numChapters}章の完全なストーリーアウトラインを作成してください。
-コンセプト：${concept}、世界観：${world.overview}、主要キャラ：${charList}
-要件：三幕構成、章間にフック、各章に感情的クライマックス。
-JSON配列で出力：[{"number":1,"title":"章タイトル","summary":"100〜150字の詳細あらすじ（主要イベント、キャラ変化、感情的頂点、次章への伏線）"}]
-JSON配列のみ出力：`
-    : `你是专业轻小说编辑。规划${numChapters}章的完整故事大纲。
-
+  const charList = characters.map(c => c.name + '（' + c.role + '）：' + c.motivation).join('\n');
+  const outlines: ChapterOutline[] = [];
+  // 只续接连续且完整的大纲；保留重试前已经完成的批次。
+  for (let number = 1; number <= numChapters; number++) {
+    const chapter = existing.find(c => c.number === number && c.title?.trim() && c.summary?.trim());
+    if (!chapter) break;
+    outlines.push({ number, title: chapter.title, summary: chapter.summary });
+  }
+  while (outlines.length < numChapters) {
+    const start = outlines.length + 1;
+    const count = Math.min(10, numChapters - outlines.length);
+    const end = start + count - 1;
+    const previous = outlines.slice(-10).map(c => c.number + '. ' + c.title + '：' + c.summary).join('\n');
+    const raw = await gen(isJa
+      ? `あなたはライトノベルの編集者です。全${numChapters}章の物語について、第${start}〜${end}章のみ（${count}章）を計画してください。
+コンセプト：${concept}
+世界観：${world.overview}
+主要キャラ：${charList}
+直前の章：${previous || '（なし）'}
+全体の三幕構成を意識し、章間をつなげ、この範囲が最終章を含む場合のみ物語を完結させてください。
+JSON配列のみ出力：[{"number":${start},"title":"章タイトル","summary":"100〜150字の詳細あらすじ（主要イベント、キャラ変化、感情的頂点、伏線）"}]`
+      : `你是专业轻小说编辑。为总共${numChapters}章的故事规划第${start}～${end}章，只输出这${count}章。
 概念：${concept}
 世界观：${world.overview}
-主要角色：\n${charList}
-
-要求：符合三幕结构，章节间有钩子连接，每章有情感高潮。
-
-输出JSON数组：
-[{"number":1,"title":"章节标题","summary":"本章详细概要（100-150字，含主要事件、人物状态变化、情感高潮、下章悬念）"}]
-
-只输出JSON数组：`);
-
-  const cleaned2 = raw.replace(/```json\n?|\n?```/g, '').trim();
-  try { return JSON.parse(cleaned2); } catch { /* 继续 */ }
-  const m2 = cleaned2.match(/\[[\s\S]*\]/);
-  if (m2) { try { return JSON.parse(m2[0]); } catch { /* 继续 */ } }
-  // 降级：返回空标题大纲（不抛错，让用户手动填写）
-  return Array.from({ length: numChapters }, (_, i) => ({ number: i + 1, title: `第${i + 1}章`, summary: '' }));
+主要角色：${charList}
+此前章节：${previous || '（无）'}
+要求：整体符合三幕结构、衔接前文、每章有情感高潮和钩子。只有包含最后一章时才收束全书。
+只输出JSON数组：[{"number":${start},"title":"章节标题","summary":"100-150字详细概要，含事件、角色变化、高潮、伏线"}]`);
+    const cleaned = raw.replace(/```json\n?|\n?```/g, '').trim();
+    let parsed: unknown;
+    try { parsed = JSON.parse(cleaned); }
+    catch {
+      try { parsed = JSON.parse(cleaned.match(/\[[\s\S]*\]/)?.[0] || ''); }
+      catch { throw new Error('第' + start + '～' + end + '章大纲格式不正确，已保留此前进度，请重试'); }
+    }
+    if (!Array.isArray(parsed) || parsed.length !== count || parsed.some(c => !c
+      || typeof c.title !== 'string' || !c.title.trim() || typeof c.summary !== 'string' || !c.summary.trim())) {
+      throw new Error('第' + start + '～' + end + '章大纲不完整，已保留此前进度，请重试');
+    }
+    // 章号由应用维护，避免各批次重复从1开始。
+    outlines.push(...parsed.map((c, i) => ({ number: start + i, title: c.title, summary: c.summary })));
+    onProgress?.([...outlines]);
+  }
+  return outlines;
 }
 
 // 清洗 AI 正文开头混入的标题行（markdown # 标题、"第N章/第N話 xxx" 标题），避免正文头部出现重复标题
@@ -113,27 +486,111 @@ function stripChapterHeading(text: string): string {
   return t;
 }
 
+function hierarchicalWritingContext(project: Project, chapter: Chapter, isJa: boolean): string {
+  const volume = (project.volumes || []).find(item => item.id === chapter.volumeId);
+  const scenes = (chapter.scenes || []).map((scene, index) => isJa
+    ? `シーン${index + 1}「${scene.title || '未定'}」｜場所：${scene.location || '未定'}｜時間：${scene.time || '未定'}｜視点：${scene.pov || '未定'}｜登場人物：${scene.characters || '未定'}
+出来事：${scene.events || '未定'}
+感情の頂点：${scene.emotion || '未定'}
+重要な台詞：${scene.keyDialogue || '未定'}
+伏線：${scene.foreshadowing || '未定'}`
+    : `场景${index + 1}《${scene.title || '未命名'}》｜地点：${scene.location || '未定'}｜时间：${scene.time || '未定'}｜视角：${scene.pov || '未定'}｜人物：${scene.characters || '未定'}
+事件：${scene.events || '未定'}
+情感高潮：${scene.emotion || '未定'}
+关键台词：${scene.keyDialogue || '未定'}
+伏线：${scene.foreshadowing || '未定'}`
+  ).join('\n\n');
+  return isJa
+    ? `【物語総綱】${project.storyOutline?.trim() || '（未設定）'}
+【現在の巻綱】${volume?.outline?.trim() || '（未設定）'}
+【現在の章綱：第${chapter.number}章「${chapter.title}」】${chapter.summary || '（未設定）'}
+【シーン設計】\n${scenes || '（未設定）'}`
+    : `【故事总纲】${project.storyOutline?.trim() || '（未设置）'}
+【当前卷卷纲】${volume?.outline?.trim() || '（未设置）'}
+【当前章节大纲：第${chapter.number}章《${chapter.title}》】${chapter.summary || '（未设置）'}
+【场景设计】\n${scenes || '（未设置）'}`;
+}
+
+function relevantCharacterIds(project: Project, chapter: Chapter): string[] {
+  const sceneText = (chapter.scenes ?? []).map(scene => `${scene.pov} ${scene.characters}`).join(' ');
+  const taskText = `${sceneText} ${chapter.summary ?? ''} ${chapter.content ?? ''}`;
+  return project.characters.filter(character => taskText.includes(character.name)).map(character => character.id);
+}
+
+async function contextBuilderPrompt(
+  project: Project,
+  chapter: Chapter,
+  taskType: 'draft_scene' | 'continue_scene' | 'dialogue' | 'rewrite_selection',
+  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'pov_plus_tagged',
+  sceneId?: string,
+  preferredParticipantIds: string[] = [],
+  userInstruction?: string,
+  overridePovEntityId?: string,
+): Promise<{ promptPreview: string; pack?: ContextPack }> {
+  try {
+    const { contextBuilder } = await import('./services/context-builder');
+    const scene = chapter.scenes?.find(item => item.id === sceneId) ?? chapter.scenes?.[0];
+    const participantEntityIds = [...new Set([...preferredParticipantIds, ...(scene?.participantEntityIds ?? relevantCharacterIds(project, chapter))])];
+    const povName = scene?.pov.trim();
+    const povEntityId = overridePovEntityId ?? scene?.povEntityId ?? (povName ? project.characters.find(character => character.name === povName)?.id : undefined);
+    const context = await contextBuilder.buildContext({
+      projectId: project.id,
+      taskType,
+      chapterId: chapter.id,
+      sceneId: scene?.id,
+      povEntityId,
+      participantEntityIds,
+      userInstruction: userInstruction || (taskType === 'continue_scene' ? '自然续写当前章节' : '生成当前章节正文'),
+      tokenBudget: taskType === 'draft_scene' ? 24000 : 8000,
+      reserveForOutput: taskType === 'draft_scene' ? 12000 : 2000,
+      disclosure,
+    });
+    if (context.budgetExceeded) throw new Error('硬约束已超过上下文预算，请缩小生成范围');
+    return { promptPreview: context.promptPreview, pack: context };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('硬约束已超过')) throw error;
+    // Node-only prompt tests and legacy imports have no IndexedDB context. In the
+    // browser, context failures must remain visible so POV boundaries never vanish.
+    if (typeof window !== 'undefined' && typeof indexedDB !== 'undefined') throw error;
+    const isJa = project.lang === 'ja';
+    const ids = new Set(relevantCharacterIds(project, chapter));
+    const characters = project.characters.filter(character => ids.has(character.id)).map(character =>
+      `【${character.name}·${character.role}】性格：${character.personalityKeywords}｜口调：${character.speech}`
+    ).join('\n');
+    return { promptPreview: `${hierarchicalWritingContext(project, chapter, isJa)}\n${isJa ? '【関連人物】' : '【相关角色】'}\n${characters || (isJa ? '（未設定）' : '（未设置）')}` };
+  }
+}
+
+async function genWithContext(context: { promptPreview: string; pack?: ContextPack }, prompt: string, maxTokens = 4096, onDelta?: StreamDeltaCallback): Promise<string> {
+  if (context.pack) {
+    const { contextDebugHistory, estimateTokens } = await import('./services/context-builder');
+    const used = estimateTokens(prompt);
+    contextDebugHistory.record({ ...context.pack, promptPreview: prompt, budget: { ...context.pack.budget, used },
+      budgetExceeded: used > context.pack.request.tokenBudget });
+    if (used > context.pack.request.tokenBudget) throw new Error('最终提示词超过上下文预算，请缩小生成范围');
+  }
+  return gen(prompt, maxTokens, undefined, onDelta);
+}
+
 // ─── 单章正文 ─────────────────────────────────────────────────
 
 export async function generateChapterContent(
   project: Project, chapter: Chapter, prevChapterContent?: string
 ): Promise<string> {
   const isJa = project.lang === 'ja';
-  const charProfiles = project.characters.slice(0, 5).map(c =>
-    `【${c.name}·${c.role}】性格：${c.personalityKeywords}｜口调：${c.speech}`
-  ).join('\n');
+  const hasPov = (chapter.scenes ?? []).some(scene => scene.povEntityId || project.characters.some(character => character.name === scene.pov));
+  const writingContext = await contextBuilderPrompt(project, chapter, 'draft_scene', hasPov ? 'pov_plus_tagged' : 'omniscient');
 
   const prevContext = prevChapterContent
     ? (isJa ? `前章の末尾：\n${prevChapterContent.slice(-400)}` : `上章结尾：\n${prevChapterContent.slice(-400)}`)
     : (isJa ? '（第一章）' : '（本章为第一章）');
 
   if (isJa) {
-    return stripChapterHeading(await gen(`あなたはプロのライトノベル作家です。以下の章の本文を書いてください。文字数は必ず4000字以上にしてください。4000字未満は不合格です。
+    return stripChapterHeading(await genWithContext(writingContext, `あなたはプロのライトノベル作家です。以下の章の本文を書いてください。文字数は必ず4000字以上にしてください。4000字未満は不合格です。
 
 【作品】${project.title}（${project.genre}）
 【世界観】${project.world.overview}
-【登場人物】\n${charProfiles}
-【第${chapter.number}章「${chapter.title}」あらすじ】${chapter.summary}
+${writingContext.promptPreview}
 ${prevContext}
 
 【必須ルール】
@@ -148,13 +605,12 @@ ${prevContext}
 章タイトルなしで本文のみ出力：`, 16000));
   }
 
-  return stripChapterHeading(await gen(`你是专业轻小说作家。你的任务是写出一章完整的轻小说正文，字数必须达到2000字以上，少于2000字视为不合格。
+  return stripChapterHeading(await genWithContext(writingContext, `你是专业轻小说作家。你的任务是写出一章完整的轻小说正文，字数必须达到2000字以上，少于2000字视为不合格。
 
 【作品】${project.title}（${project.genre}）
 【世界观】${project.world.overview}
 【禁用词汇】${project.world.constraints}
-【角色】\n${charProfiles}
-【第${chapter.number}章《${chapter.title}》概要】${chapter.summary}
+${writingContext.promptPreview}
 ${prevContext}
 
 【硬性要求——不得违反】
@@ -192,37 +648,96 @@ export async function fillCharacterFromConcept(
 世界观：${world}
 角色概念：${charConcept}
 输出单个角色JSON（含name/role/age/gender/height/build/affiliation/hairStyle/hairColor/eyeColor/eyeShape/skin/outfit/accessories/personalityKeywords/publicFace/privateFace/strengths/weaknesses/speech/trauma/motivation/goal/arc/habits/likes/dislikes），只输出JSON：`);
-  try { return JSON.parse(raw.replace(/```json\n?|\n?```/g, '').trim()); }
-  catch { return {}; }
+  const parsed = extractJSON(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('AI 返回的角色数据格式不正确，请重试');
+  const character = parsed as Partial<Character>;
+  const role = normalizeCharacterRole(character.role);
+  if (character.role !== undefined && !role) throw new Error('AI 返回了不支持的角色类型，请重试');
+  return { ...character, ...(role ? { role } : {}) };
 }
 
 // ─── 续写 ────────────────────────────────────────────────────
 
-export async function continueWriting(project: Project, chapter: Chapter, instruction: string): Promise<string> {
-  const chars = project.characters.slice(0, 4).map(c =>
-    `${c.name}（${c.role}）：${c.personalityKeywords}，口调${c.speech}`
-  ).join('；');
+export async function continueWriting(project: Project, chapter: Chapter, instruction: string,
+  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'omniscient', sceneId?: string, povEntityId?: string, onDelta?: StreamDeltaCallback): Promise<string> {
+  const writingContext = await contextBuilderPrompt(project, chapter, 'continue_scene', disclosure, sceneId, [], instruction, povEntityId);
 
-  return await gen(`你是专业轻小说作家。续写以下内容。
+  return await genWithContext(writingContext, `你是专业轻小说作家。续写以下内容。
 
 作品：${project.title}（${project.genre}）
 世界观：${project.world.overview}
 禁用词汇：${project.world.constraints}
-角色：${chars}
-当前章节：第${chapter.number}章《${chapter.title}》
-概要：${chapter.summary}
+${writingContext.promptPreview}
 已写末尾：${chapter.content.slice(-600) || '（尚未开始）'}
 续写要求：${instruction || '自然续写，保持风格'}
 
-400-600字，直接输出：`);
+400-600字，直接输出：`, 4096, onDelta);
+}
+
+// ─── 选区局部改写 ─────────────────────────────────────────────
+
+export async function rewriteSelection(
+  project: Project,
+  chapter: Chapter,
+  selection: string,
+  instruction: string,
+  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'omniscient',
+  sceneId?: string,
+  povEntityId?: string,
+  onDelta?: StreamDeltaCallback,
+): Promise<string> {
+  if (!selection.trim()) throw new Error('请先选中需要改写的正文片段');
+  const writingContext = await contextBuilderPrompt(
+    project,
+    chapter,
+    'rewrite_selection',
+    disclosure,
+    sceneId,
+    [],
+    instruction || '润色当前选段',
+    povEntityId,
+  );
+  const maxTokens = Math.min(16000, Math.max(512, Math.ceil(selection.length * 2.5)));
+  const isJa = project.lang === 'ja';
+  const prompt = isJa
+    ? `あなたはプロのライトノベル編集者兼作家です。以下の指示に従って、選択された本文箇所だけを書き直してください。
+
+【作品】${project.title}（${project.genre}）
+【世界の制約】${project.world.constraints || 'なし'}
+${writingContext.promptPreview}
+【改稿指示】${instruction || '描写・テンポ・語調を自然かつ鮮やかに磨き上げる'}
+【選択箇所（原文）】
+${selection}
+
+【厳守事項】
+1. 選択箇所の置き換え文のみを出力し、前後の未選択箇所を繰り返さないこと
+2. 元の段落が持つ事実関係・人物認識・前後の文脈接続を保つこと
+3. 解説・注釈・外側の引用符は付けないこと`
+    : `你是专业轻小说编辑与作家。请严格按照要求，仅改写用户选中的正文片段。
+
+【作品】${project.title}（${project.genre}）
+【禁用词汇】${project.world.constraints || '无'}
+${writingContext.promptPreview}
+【改写要求】${instruction || '在不改变事实接口的前提下润色节奏、感官与语气'}
+【待改写选段】
+${selection}
+
+【严格要求】
+1. 只输出改写后的选段正文，不要重复选段前后的未选中文字
+2. 保持这段话原本承载的剧情事实、人物知识边界与前后衔接
+3. 不要附加任何解释、标题或额外引号`;
+
+  return await genWithContext(writingContext, prompt, maxTokens, onDelta);
 }
 
 // ─── 对话生成 ─────────────────────────────────────────────────
 
-export async function generateDialogue(project: Project, charName: string, situation: string): Promise<string> {
+export async function generateDialogue(project: Project, charName: string, situation: string, chapter?: Chapter,
+  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'pov_only', sceneId?: string, onDelta?: StreamDeltaCallback): Promise<string> {
   const char = project.characters.find(c => c.name === charName);
   if (!char) throw new Error('角色不存在');
-  return await gen(`你是专业轻小说作家。为角色生成台词和动作描写。
+  const context = chapter ? await contextBuilderPrompt(project, chapter, 'dialogue', disclosure, sceneId, [char.id], situation, char.id) : { promptPreview: '' };
+  return await genWithContext(context, `你是专业轻小说作家。为角色生成台词和动作描写。
 
 角色：${char.name}（${char.role}）
 性格：${char.personalityKeywords}
@@ -230,22 +745,24 @@ export async function generateDialogue(project: Project, charName: string, situa
 内心：${char.privateFace}
 口调：${char.speech}
 情境：${situation}
+${context.promptPreview}
 
-200字台词+动作描写，直接输出：`);
+200字台词+动作描写，直接输出：`, 4096, onDelta);
 }
 
 // ─── 场景生成 ─────────────────────────────────────────────────
 
-export async function generateScene(project: Project, sceneDesc: string): Promise<string> {
-  const chars = project.characters.map(c => `${c.name}：${c.personalityKeywords}，口调${c.speech}`).join('；');
-  return await gen(`你是专业轻小说作家。根据描述生成完整场景。
+export async function generateScene(project: Project, sceneDesc: string, chapter?: Chapter,
+  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'omniscient', sceneId?: string, povEntityId?: string, onDelta?: StreamDeltaCallback): Promise<string> {
+  const context = chapter ? await contextBuilderPrompt(project, chapter, 'draft_scene', disclosure, sceneId, [], sceneDesc, povEntityId) : { promptPreview: '' };
+  return await genWithContext(context, `你是专业轻小说作家。根据描述生成完整场景。
 
 世界观：${project.world.overview}
 禁用词汇：${project.world.constraints}
-角色：${chars}
 场景：${sceneDesc}
+${context.promptPreview}
 
-第三人称过去时，视觉+2种感官，1-2个比喻，约400字，直接输出：`);
+第三人称过去时，视觉+2种感官，1-2个比喻，约400字，直接输出：`, 4096, onDelta);
 }
 
 // ─── 整合性审查 ───────────────────────────────────────────────

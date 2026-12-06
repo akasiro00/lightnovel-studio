@@ -1,32 +1,61 @@
-export type Provider = 'gemini' | 'claude' | 'openai' | 'custom';
+import { buildLLMRequest, getAPIFormat, isOpenAICompatible } from './llm-api.ts';
+import { readLLMStream, type StreamDeltaCallback } from './llm-stream.ts';
+import type { GenerationInput, LLMConfig, LLMOperation, Provider } from './llm-api.ts';
+import { tokenUsageCalibration } from './services/token-usage-calibration.ts';
+export type { APIFormat, LLMConfig, Provider, ReasoningEffort } from './llm-api.ts';
+export type { StreamDeltaCallback } from './llm-stream.ts';
 
-export interface LLMConfig {
-  provider: Provider;
-  apiKey: string;
+export interface LLMModel { id: string; name: string; }
+export interface LLMUsage { inputTokens?: number; outputTokens?: number; }
+export interface LLMResult {
+  text: string;
+  usage?: LLMUsage;
   model: string;
-  baseUrl?: string; // 自定义/兼容接口用
+  provider: Provider;
+  finishReason?: 'stop' | 'length' | 'content_filter' | 'other';
+  durationMs: number;
+}
+export interface GenerationBatchMeta {
+  usage?: LLMUsage;
+  modelInfo?: { provider?: string; model?: string };
 }
 
 const DEFAULT_MODELS: Record<Provider, string> = {
-  gemini: 'gemini-3.5-flash',
-  claude: 'claude-sonnet-4-6',
-  openai: 'gpt-5.5',
-  custom: 'deepseek-v4-flash',
+  gemini: 'gemini-3.5-flash', claude: 'claude-sonnet-4-6',
+  openai: 'gpt-5.5', custom: 'deepseek-v4-flash',
 };
 
 export const PROVIDER_LABELS: Record<Provider, string> = {
-  gemini: 'Google Gemini',
-  claude: 'Anthropic Claude',
-  openai: 'OpenAI',
+  gemini: 'Google Gemini', claude: 'Anthropic Claude', openai: 'OpenAI',
   custom: '自定义（OpenAI 兼容）',
 };
 
 let _config: LLMConfig | null = null;
+let _defaultSignal: AbortSignal | undefined;
+let _generationResults: LLMResult[] = [];
+
+// The UI allows only one generation at a time. Legacy helpers inherit its signal
+// so existing function signatures remain compatible while Stop cancels all fetches.
+export function setDefaultGenerationSignal(signal?: AbortSignal) { _defaultSignal = signal; }
+export function clearGenerationResults() { _generationResults = []; }
+export function consumeGenerationResults(): GenerationBatchMeta {
+  const results = _generationResults;
+  _generationResults = [];
+  const input = results.map(result => result.usage?.inputTokens).filter((value): value is number => value !== undefined);
+  const output = results.map(result => result.usage?.outputTokens).filter((value): value is number => value !== undefined);
+  const last = results[results.length - 1];
+  return {
+    usage: input.length || output.length ? {
+      ...(input.length ? { inputTokens: input.reduce((sum, value) => sum + value, 0) } : {}),
+      ...(output.length ? { outputTokens: output.reduce((sum, value) => sum + value, 0) } : {}),
+    } : undefined,
+    modelInfo: last ? { provider: last.provider, model: last.model } : undefined,
+  };
+}
 
 export function initLLM(config: LLMConfig) {
-  _config = { ...config };
-  if (!_config.model) _config.model = DEFAULT_MODELS[config.provider];
-  saveLLMConfig(config);
+  _config = { ...config, model: config.model || DEFAULT_MODELS[config.provider] };
+  saveLLMConfig(_config);
 }
 
 export function getConfig(): LLMConfig | null { return _config; }
@@ -38,114 +67,179 @@ export function saveLLMConfig(config: LLMConfig) {
 export function loadLLMConfig(): LLMConfig | null {
   try {
     const raw = localStorage.getItem('ln_llm_config');
-    if (!raw) return null;
-    return JSON.parse(raw);
+    return raw ? JSON.parse(raw) : null;
   } catch { return null; }
 }
 
-// HTTP 头只支持 ISO-8859-1，去掉所有非 Latin-1 字符
-function safeHeader(val: string): string {
-  return val.replace(/[^\x00-\xFF]/g, '').trim();
-}
+const object = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' ? value as Record<string, unknown> : {};
 
-export async function gen(prompt: string, maxTokens = 4096): Promise<string> {
-  if (!_config) throw new Error('请先配置 AI API');
-  const { provider, model, baseUrl } = _config;
-  const apiKey = safeHeader(_config.apiKey);
-  const safeModel = _config.model.trim();
-
-  if (!apiKey) throw new Error('API Key 含有非法字符，请重新输入');
-
-  switch (provider) {
-    case 'gemini':
-      return genGemini(prompt, apiKey, safeModel);
-    case 'claude':
-      return genClaude(prompt, apiKey, safeModel, maxTokens);
-    case 'openai':
-    case 'custom':
-      return genOpenAI(prompt, apiKey, safeModel, maxTokens, baseUrl);
+async function request(
+  config: LLMConfig,
+  operation: LLMOperation,
+  input?: GenerationInput,
+  signal?: AbortSignal,
+  onDelta?: StreamDeltaCallback,
+) {
+  const upstream = buildLLMRequest(config, operation, input);
+  const useProxy = import.meta.env?.DEV === true;
+  const timeout = AbortSignal.timeout(operation === 'models' ? 30000 : 180000);
+  let response: Response;
+  try {
+    response = await fetch(useProxy ? '/api/llm' : upstream.url, {
+      method: useProxy ? 'POST' : upstream.method,
+      headers: useProxy ? { 'Content-Type': 'application/json', 'X-LN-Studio': '1' } : upstream.headers,
+      body: useProxy ? JSON.stringify({ config, operation, input }) : upstream.body,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (timeout.aborted) throw new Error('请求超时，请稍后重试或检查接口服务状态');
+    throw new Error(useProxy
+      ? '无法连接本地代理，请确认开发服务器仍在运行，并重启 npm run dev 后再试'
+      : '无法连接 AI 接口，请检查网络、HTTPS 地址及服务端跨域（CORS）配置；本机运行请使用 npm run dev');
   }
-}
-
-// ─── Gemini ──────────────────────────────────────────────────
-
-async function genGemini(prompt: string, apiKey: string, model: string): Promise<string> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.8, maxOutputTokens: 8192 }
-    })
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(`Gemini 错误：${err?.error?.message || res.statusText}`);
+  if (response.ok && response.headers.get('content-type')?.includes('text/event-stream')) {
+    try { return await readLLMStream(response, onDelta); }
+    catch (error) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('生成已停止', 'AbortError');
+      const detail = error instanceof Error ? error.message : '流式请求失败';
+      throw new Error(detail.split(config.apiKey.trim()).join('[密钥已隐藏]').slice(0, 400));
+    }
   }
-  const data = await res.json();
-  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-}
-
-// ─── Claude ──────────────────────────────────────────────────
-
-async function genClaude(prompt: string, apiKey: string, model: string, maxTokens: number): Promise<string> {
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify({
-      model,
-      max_tokens: maxTokens,
-      messages: [{ role: 'user', content: prompt }]
-    })
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(`Claude 错误：${err?.error?.message || res.statusText}`);
+  const text = await response.text();
+  let data: Record<string, unknown> = {};
+  try { data = object(JSON.parse(text)); }
+  catch {
+    if (response.ok) throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}），请检查 Base URL 是否为 API 地址${useProxy ? '，并确认开发服务器已重启' : ''}`);
   }
-  const data = await res.json();
-  return data.content?.[0]?.text ?? '';
+  if (!response.ok) {
+    if ([408, 504, 524].includes(response.status)) throw new Error(`上游网关等待模型响应超时（HTTP ${response.status}）。请降低思考强度、减少单次生成内容或稍后重试；增加本地超时无法延长服务商的网关时限。`);
+    const detail = object(data.error).message || data.message || (typeof data.error === 'string' ? data.error : '') || response.statusText;
+    const safeDetail = String(detail).split(config.apiKey.trim()).join('[密钥已隐藏]').slice(0, 300);
+    throw new Error(`接口错误（HTTP ${response.status}）：${safeDetail}`);
+  }
+  return data;
 }
 
-// ─── OpenAI / 兼容接口 ───────────────────────────────────────
+export async function listModels(config: LLMConfig, signal?: AbortSignal): Promise<LLMModel[]> {
+  const data = await request(config, 'models', undefined, signal);
+  const entries = config.provider === 'gemini' ? data.models : data.data;
+  if (!Array.isArray(entries)) throw new Error('接口未返回有效的模型列表，请确认服务支持 /models 接口');
+  const models = new Map<string, LLMModel>();
+  for (const entry of entries) {
+    const item = object(entry);
+    if (config.provider === 'gemini' && Array.isArray(item.supportedGenerationMethods)
+      && !item.supportedGenerationMethods.includes('generateContent')) continue;
+    const id = config.provider === 'gemini' ? String(item.name || '').replace(/^models\//, '') : item.id;
+    if (typeof id !== 'string' || !id.trim()) continue;
+    models.set(id, { id, name: String(item.displayName || item.display_name || id) });
+  }
+  if (!models.size) throw new Error('接口返回的模型列表为空，请检查密钥权限或联系提供商');
+  return [...models.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
 
-async function genOpenAI(
-  prompt: string, apiKey: string, model: string,
-  maxTokens: number, baseUrl?: string
-): Promise<string> {
-  const url = (baseUrl?.replace(/\/$/, '') || 'https://api.openai.com/v1') + '/chat/completions';
-  const isGpt5 = /^gpt-5/.test(model);
-  const isOReasoning = /^o\d/.test(model);
-  const body: Record<string, unknown> = { model, messages: [{ role: 'user', content: prompt }] };
-  if (isGpt5) {
-    // 关闭推理：写作/JSON 任务无需思维链，且推理 token 会与正文共用额度，吃满后导致正文为空（尤其日文长正文）。
-    // 设远超单章所需的高上限：模型写完会自然 stop，触不到上限，等价于不限制正文长度，
-    // 又避免"无上限"导致单次请求输出超长、耗时过久而 fetch 中断。
-    body.reasoning_effort = 'none';
-    body.max_completion_tokens = maxTokens;
-  } else if (isOReasoning) {
-    body.max_completion_tokens = maxTokens;
+const number = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+
+function readUsage(data: Record<string, unknown>, provider: Provider): LLMUsage | undefined {
+  const raw = object(provider === 'gemini' ? data.usageMetadata : data.usage);
+  const inputTokens = number(raw.input_tokens ?? raw.prompt_tokens ?? raw.promptTokenCount ?? raw.inputTokenCount);
+  const outputTokens = number(raw.output_tokens ?? raw.completion_tokens ?? raw.candidatesTokenCount ?? raw.outputTokenCount);
+  return inputTokens === undefined && outputTokens === undefined ? undefined : { inputTokens, outputTokens };
+}
+
+function normalizeFinishReason(value: unknown): LLMResult['finishReason'] {
+  if (typeof value !== 'string' || !value) return undefined;
+  const reason = value.toLowerCase();
+  if (['stop', 'end_turn', 'completed'].includes(reason)) return 'stop';
+  if (['length', 'max_tokens', 'max_output_tokens'].includes(reason)) return 'length';
+  if (['content_filter', 'safety', 'blocked'].includes(reason)) return 'content_filter';
+  return 'other';
+}
+
+async function generate(
+  config: LLMConfig,
+  prompt: string,
+  maxTokens: number,
+  signal?: AbortSignal,
+  onDelta?: StreamDeltaCallback,
+): Promise<LLMResult> {
+  const started = performance.now();
+  const data = await request(config, 'generate', { prompt, maxTokens }, signal, onDelta);
+  let content: unknown;
+  let finishReason: LLMResult['finishReason'];
+  if (config.provider === 'gemini') {
+    const candidate = object(Array.isArray(data.candidates) ? data.candidates[0] : undefined);
+    const parts = object(candidate.content).parts;
+    content = Array.isArray(parts) ? parts.map(part => object(part).text || '').join('') : '';
+    finishReason = normalizeFinishReason(candidate.finishReason);
+  } else if (config.provider === 'claude') {
+    content = Array.isArray(data.content) ? data.content.map(part => object(part).text || '').join('') : '';
+    finishReason = normalizeFinishReason(data.stop_reason);
+  } else if (isOpenAICompatible(config.provider) && getAPIFormat(config) === 'responses') {
+    if (data.error || data.status === 'failed') {
+      const detail = String(object(data.error).message || '模型生成失败').split(config.apiKey.trim()).join('[密钥已隐藏]');
+      throw new Error(detail.slice(0, 300));
+    }
+    if (data.status === 'incomplete') throw new Error('模型输出不完整或被截断，请降低思考强度或增加输出额度后重试');
+    content = Array.isArray(data.output) ? data.output.filter(item => object(item).type === 'message').map(item => {
+      const parts = object(item).content;
+      return Array.isArray(parts) ? parts.filter(part => object(part).type === 'output_text')
+        .map(part => typeof object(part).text === 'string' ? object(part).text : '').join('') : '';
+    }).filter(Boolean).join('\n\n') : '';
+    if (!content && typeof data.output_text === 'string') content = data.output_text;
+    finishReason = normalizeFinishReason(data.status);
   } else {
-    body.max_tokens = maxTokens;
-    body.temperature = 0.8;
+    const choice = object(Array.isArray(data.choices) ? data.choices[0] : undefined);
+    content = object(choice.message).content;
+    finishReason = normalizeFinishReason(choice.finish_reason);
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(body)
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(`API 错误：${err?.error?.message || res.statusText}`);
+  if (typeof content !== 'string' || !content.trim()) throw new Error('接口没有返回文本，请确认所选模型支持对话生成并检查输出额度');
+  return {
+    text: content,
+    usage: readUsage(data, config.provider),
+    model: config.model,
+    provider: config.provider,
+    finishReason,
+    durationMs: Math.round(performance.now() - started),
+  };
+}
+
+export async function testConnection(config: LLMConfig, signal?: AbortSignal): Promise<{ latencyMs: number; preview: string }> {
+  const started = performance.now();
+  const timeout = AbortSignal.timeout(30000);
+  // 推理模型需要给内部推理留出额度，避免连通正常却没有正文。
+  const usesReasoning = config.reasoningEffort ? config.reasoningEffort !== 'none' : /^(gpt-[56]|o\d)/.test(config.model);
+  const maxTokens = usesReasoning ? 4096 : 128;
+  try {
+    const result = await generate(config, 'Reply with OK.', maxTokens, signal ? AbortSignal.any([signal, timeout]) : timeout);
+    return { latencyMs: Math.round(performance.now() - started), preview: result.text.trim().slice(0, 100) };
+  } catch (error) {
+    if (timeout.aborted && !signal?.aborted) throw new Error('连接测试超时（30秒），请稍后重试或检查模型服务状态');
+    throw error;
   }
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? '';
+}
+
+export async function genWithMeta(
+  prompt: string,
+  maxTokens = 4096,
+  signal?: AbortSignal,
+  onDelta?: StreamDeltaCallback,
+): Promise<LLMResult> {
+  if (!_config) throw new Error('请先配置 AI API');
+  const inherited = signal ?? _defaultSignal;
+  const result = await generate(_config, prompt, maxTokens, inherited, onDelta);
+  _generationResults.push(result);
+  tokenUsageCalibration.record(prompt, result.usage?.inputTokens);
+  return result;
+}
+
+export async function gen(
+  prompt: string,
+  maxTokens = 4096,
+  signal?: AbortSignal,
+  onDelta?: StreamDeltaCallback,
+): Promise<string> {
+  return (await genWithMeta(prompt, maxTokens, signal, onDelta)).text;
 }
