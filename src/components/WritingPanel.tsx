@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Project, Chapter } from '../types';
 import { newChapter, newVolume } from '../storage';
-import { orderChapters } from '../planning';
+import { orderChapters, confirmVolumeOutlinesReviewed } from '../planning';
 import { useAIActivity } from './AIActivity';
 import { continueWriting, generateDialogue, generateScene, rewriteSelection } from '../generation';
 import { Plus, Wand2, MessageSquare, Loader2, BookOpen, PenLine, ChevronRight, Copy, Check, Trash2, Download, Maximize2, Minimize2, History, Sparkles, Database, ArrowRight, X } from 'lucide-react';
@@ -11,15 +11,22 @@ import { candidateService } from '../services/candidate-service';
 import { memoryService } from '../services/memory-service';
 import { taskRunner } from '../services/task-runner';
 import { versionService } from '../services/version-service';
-import { applySelectionReplacement, computeCompactDiff } from '../utils/text-diff';
+import { applySelectionReplacement, computeCompactDiff, computeParagraphDiff } from '../utils/text-diff';
+import { deaiPolish } from '../services/deai-service';
+import { deaiConfigStore } from '../services/deai-config-store';
+import type { DeaiAnalysis } from '../utils/deai-rules';
+import { promptConfigStore } from '../services/prompt-config-store';
+import { NARRATIVE_VOICE_OPTIONS, type NarrativeVoice } from '../utils/prompt-presets';
 import VersionHistory from './VersionHistory';
 
-interface Props { project: Project; onChange: (p: Project) => void; onNavigate?: (view: string) => void; }
+interface Props { project: Project; onChange: (p: Project) => void; onNavigate?: (view: string) => void; onOpenChatForChapter?: (chapterId: string) => void; }
 
 type AIMode = 'continue' | 'dialogue' | 'scene' | 'rewrite';
+type DeaiViewMode = 'diff' | 'split' | 'after';
+type DeaiSourceKind = 'ai_result' | 'selection' | 'chapter';
 interface TextSelection { start: number; end: number; text: string; }
 
-export default function WritingPanel({ project, onChange, onNavigate }: Props) {
+export default function WritingPanel({ project, onChange, onNavigate, onOpenChatForChapter }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
   const [selectedId, setSelectedId] = useState<string | null>(project.chapters[0]?.id ?? null);
@@ -41,7 +48,22 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
   const [rewriteOriginal, setRewriteOriginal] = useState('');
   const [extractingMemory, setExtractingMemory] = useState(false);
   const [memoryNotice, setMemoryNotice] = useState('');
+  const [deaiBaseText, setDeaiBaseText] = useState('');
+  const [deaiResult, setDeaiResult] = useState('');
+  const [deaiLoading, setDeaiLoading] = useState(false);
+  const [deaiBeforeAnalysis, setDeaiBeforeAnalysis] = useState<DeaiAnalysis | null>(null);
+  const [deaiAfterAnalysis, setDeaiAfterAnalysis] = useState<DeaiAnalysis | null>(null);
+  const [deaiCandidateId, setDeaiCandidateId] = useState<string>();
+  const [deaiViewMode, setDeaiViewMode] = useState<DeaiViewMode>('diff');
+  const [deaiSourceKind, setDeaiSourceKind] = useState<DeaiSourceKind>('ai_result');
+  const [deaiSelectionSnapshot, setDeaiSelectionSnapshot] = useState<TextSelection | null>(null);
+  const [quickBannedInput, setQuickBannedInput] = useState('');
+  const [quickBanScope, setQuickBanScope] = useState<'project' | 'global'>('project');
+  const [promptTick, setPromptTick] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  void promptTick;
+  const promptWorkspace = promptConfigStore.getEffective(project.id, project.lang);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -55,6 +77,8 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
   }, [session]);
 
   const selected = project.chapters.find(c => c.id === selectedId);
+  const selectedVolume = selected ? project.volumes.find(v => v.id === selected.volumeId) : undefined;
+  const hasSelectedStale = Boolean(selected?.outlineStale || selectedVolume?.outlineStale);
   const totalWords = project.chapters.reduce((s, c) => s + c.wordCount, 0);
 
   const captureSelection = () => {
@@ -115,29 +139,39 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
     URL.revokeObjectURL(a.href);
   };
 
+  const resetDeaiState = () => {
+    setDeaiBaseText('');
+    setDeaiResult('');
+    setDeaiBeforeAnalysis(null);
+    setDeaiAfterAnalysis(null);
+    setDeaiCandidateId(undefined);
+    setDeaiSelectionSnapshot(null);
+  };
+
   const runAI = async () => {
     if (!selected) return;
     const release = activity.begin();
     if (!release) return;
     setResultChapterId(selected.id);
-    setAiLoading(true); setAiResult(''); setCandidateId(undefined); setRewriteOriginal('');
+    setAiLoading(true); setAiResult(''); setCandidateId(undefined); setRewriteOriginal(''); resetDeaiState();
     try {
       await session.saveNow();
       const volume = project.volumes.find(v => v.id === selected.volumeId);
       if (selected.outlineStale || volume?.outlineStale) throw new Error('上层规划已修改，请先在卷纲和章纲模块复核后再生成');
       const onDelta = (_delta: string, accumulated: string) => setAiResult(accumulated);
+      const directives = promptConfigStore.buildWritingDirectives(project.id, project.lang);
       let result = '';
       if (aiMode === 'continue') {
-        result = await continueWriting(project, selected, aiInput, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta);
+        result = await continueWriting(project, selected, aiInput, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives);
       } else if (aiMode === 'dialogue') {
         const charName = aiCharName || project.characters[0]?.name || '';
         if (!charName) throw new Error('请先在角色页添加角色');
-        result = await generateDialogue(project, charName, aiInput, selected, disclosure, aiSceneId || undefined, onDelta);
+        result = await generateDialogue(project, charName, aiInput, selected, disclosure, aiSceneId || undefined, onDelta, directives);
       } else if (aiMode === 'rewrite') {
         if (!selection || !selection.text.trim()) throw new Error('请先在左侧正文框中选中需要改写的片段');
-        result = await rewriteSelection(project, selected, selection.text, aiInput, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta);
+        result = await rewriteSelection(project, selected, selection.text, aiInput, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives);
       } else {
-        result = await generateScene(project, aiInput, selected, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta);
+        result = await generateScene(project, aiInput, selected, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives);
       }
       setAiResult(result);
       if (aiMode === 'rewrite' && selection) {
@@ -161,8 +195,87 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
         await candidateService.accept(candidateId);
         await session.reload();
       });
-      setAiResult(''); setCandidateId(undefined); setSelection(null); setRewriteOriginal('');
+      setAiResult(''); setCandidateId(undefined); setSelection(null); setRewriteOriginal(''); resetDeaiState();
     } catch (error) { session.onError(error); }
+  };
+
+  const buildDeaiFullContent = (
+    chapter: Chapter,
+    polished: string,
+    sourceKind: DeaiSourceKind,
+    selectionSnap: TextSelection | null,
+  ): string => {
+    if (sourceKind === 'chapter') return polished;
+    if ((sourceKind === 'selection' || aiMode === 'rewrite') && selectionSnap) {
+      return applySelectionReplacement(chapter.content, selectionSnap.start, selectionSnap.end, selectionSnap.text, polished);
+    }
+    return chapter.content ? `${chapter.content}\n\n${polished}` : polished;
+  };
+
+  const runDeaiPolish = async (
+    targetText: string,
+    sourceKind: DeaiSourceKind,
+    selectionSnap: TextSelection | null = selection,
+  ) => {
+    if (!selected || !targetText.trim()) return;
+    const release = activity.begin();
+    if (!release) return;
+    setAiOpen(true);
+    setResultChapterId(selected.id);
+    setDeaiLoading(true);
+    setDeaiSourceKind(sourceKind);
+    setDeaiSelectionSnapshot(selectionSnap);
+    setDeaiBaseText(targetText);
+    setDeaiResult('');
+    setDeaiBeforeAnalysis(null);
+    setDeaiAfterAnalysis(null);
+    setDeaiCandidateId(undefined);
+    try {
+      await session.saveNow();
+      const outcome = await deaiPolish({
+        project,
+        text: targetText,
+        chapter: selected,
+        signal: release.signal,
+        onDelta: (_delta, accumulated) => setDeaiResult(accumulated),
+      });
+      setDeaiResult(outcome.polished);
+      setDeaiBeforeAnalysis(outcome.before);
+      setDeaiAfterAnalysis(outcome.after);
+      const fullContent = buildDeaiFullContent(selected, outcome.polished, sourceKind, selectionSnap);
+      setDeaiCandidateId(
+        await createChapterContentCandidate(session, project.id, selected.id, 'deai_polish', fullContent, outcome.polished),
+      );
+    } catch (error: any) {
+      if (!release.signal.aborted) {
+        setDeaiResult(`错误：${error instanceof Error ? error.message : String(error)}`);
+      }
+    } finally {
+      setDeaiLoading(false);
+      release();
+    }
+  };
+
+  const acceptDeaiResult = async () => {
+    if (!selected || !deaiCandidateId || selected.id !== resultChapterId || deaiResult.startsWith('错误：')) return;
+    try {
+      await session.runExclusive(async () => {
+        await session.saveNow();
+        await candidateService.accept(deaiCandidateId);
+        await session.reload();
+      });
+      setAiResult(''); setCandidateId(undefined); setSelection(null); setRewriteOriginal(''); resetDeaiState();
+    } catch (error) { session.onError(error); }
+  };
+
+  const addQuickBannedWordsAndRerun = async () => {
+    if (!quickBannedInput.trim() || !deaiBaseText.trim()) return;
+    deaiConfigStore.addBannedWords(
+      quickBanScope === 'global' ? 'global' : { projectId: project.id },
+      quickBannedInput,
+    );
+    setQuickBannedInput('');
+    await runDeaiPolish(deaiBaseText, deaiSourceKind, deaiSelectionSnapshot);
   };
 
   const extractChapterMemory = async () => {
@@ -219,9 +332,12 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
   const rewriteDiff = !aiLoading && aiMode === 'rewrite' && rewriteOriginal && aiResult && !aiResult.startsWith('错误：')
     ? computeCompactDiff(rewriteOriginal, aiResult, 60)
     : undefined;
+  const deaiParagraphDiff = !deaiLoading && deaiBaseText && deaiResult && !deaiResult.startsWith('错误：')
+    ? computeParagraphDiff(deaiBaseText, deaiResult)
+    : [];
 
   return (
-    <div inert={aiLoading} style={{ display: 'flex', height: '100%', position: 'relative' }}>
+    <div inert={aiLoading || deaiLoading} style={{ display: 'flex', height: '100%', position: 'relative' }}>
 
       {/* 章节列表（沉浸模式隐藏） */}
       {!immersive && (
@@ -241,7 +357,7 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
               <React.Fragment key={ch.id}>
               {(i === 0 || project.chapters[i - 1].volumeId !== ch.volumeId) && <p className="text-xs text-stone-500 px-2 py-3 font-medium">第{project.volumes.find(v => v.id === ch.volumeId)?.number}卷 · {project.volumes.find(v => v.id === ch.volumeId)?.title}</p>}
               <div
-                onClick={() => { setSelectedId(ch.id); setAiResult(''); setResultChapterId(null); setCandidateId(undefined); setSelection(null); setRewriteOriginal(''); setMemoryNotice(''); }}
+                onClick={() => { setSelectedId(ch.id); setAiResult(''); setResultChapterId(null); setCandidateId(undefined); setSelection(null); setRewriteOriginal(''); setMemoryNotice(''); resetDeaiState(); }}
                 className="chapter-card"
                 style={{
                   background: selectedId === ch.id ? 'rgba(225,29,90,0.08)' : undefined,
@@ -280,6 +396,22 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
                     title="对当前选中的正文片段进行局部改写"
                     style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #ffc7d8', borderRadius: 8, background: '#fff1f5', color: '#e11d5a', fontSize: 12, cursor: 'pointer' }}>
                     <Sparkles size={12} /> 改写选区（{selection.text.replace(/\s/g, '').length} 字）
+                  </button>
+                )}
+                {(selection?.text.trim() || selected.content.trim()) && (
+                  <button
+                    onClick={() => void runDeaiPolish(selection ? selection.text : selected.content, selection ? 'selection' : 'chapter', selection)}
+                    disabled={aiLoading || deaiLoading}
+                    title={selection ? '对选中正文片段执行去 AI 味精修' : '对当前章节正文执行去 AI 味精修'}
+                    style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #fde68a', borderRadius: 8, background: '#fffbeb', color: '#b45309', fontSize: 12, cursor: 'pointer' }}>
+                    {deaiLoading ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} {selection ? '去选区 AI 味' : '去 AI 味'}
+                  </button>
+                )}
+                {onOpenChatForChapter && (
+                  <button onClick={() => onOpenChatForChapter(selected.id)}
+                    title="带着本章上下文进入多轮 AI 创作讨论室"
+                    style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #ede9e3', borderRadius: 8, background: '#fff', color: '#78716c', fontSize: 12, cursor: 'pointer' }}>
+                    <MessageSquare size={12} /> 讨论本章
                   </button>
                 )}
                 <button onClick={() => onChange({ ...project, chapters: project.chapters.map(chapter => chapter.id === selected.id
@@ -329,6 +461,29 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
               </div>
             )}
             <div style={{ flex: 1, padding: '32px 64px', overflow: 'auto', maxWidth: 900, margin: '0 auto', width: '100%' }} className="scrollbar-thin">
+            {hasSelectedStale && selected && (
+              <div role="status" style={{ marginBottom: 16, padding: '10px 14px', borderRadius: 10, background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: 12, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <span>上层规划曾有修改，当前{selectedVolume?.outlineStale ? '卷纲' : ''}{selectedVolume?.outlineStale && selected?.outlineStale ? '与' : ''}{selected?.outlineStale ? '章纲' : ''}处于「待复核」状态，确认前会暂停 AI 生成。</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <button onClick={() => {
+                    let next = selectedVolume?.outlineStale ? confirmVolumeOutlinesReviewed(project, selectedVolume.id, false) : project;
+                    if (selected.outlineStale) {
+                      next = { ...next, chapters: next.chapters.map(c => c.id === selected.id ? { ...c, outlineStale: false } : c) };
+                    }
+                    onChange(next);
+                    if (aiResult.startsWith('错误：')) setAiResult('');
+                  }} style={{ padding: '4px 10px', borderRadius: 6, border: 'none', background: '#d97706', color: '#fff', fontSize: 12, cursor: 'pointer', fontWeight: 500 }}>
+                    确认规划无误，解除当前待复核
+                  </button>
+                  {onNavigate && (
+                    <>
+                      <button onClick={() => onNavigate('volumes')} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fcd34d', background: '#fff', color: '#92400e', fontSize: 12, cursor: 'pointer' }}>查看卷纲</button>
+                      <button onClick={() => onNavigate('plot')} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fcd34d', background: '#fff', color: '#92400e', fontSize: 12, cursor: 'pointer' }}>查看章纲</button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
               <textarea
                 ref={textareaRef}
                 value={selected.content}
@@ -345,7 +500,7 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
 
           {/* AI 助手面板 */}
           {aiOpen && (
-            <div style={{ width: 300, flexShrink: 0, borderLeft: '1px solid #ede9e3', background: '#fafaf9', display: 'flex', flexDirection: 'column' }} className="animate-fade-in">
+            <div style={{ width: deaiBaseText ? 380 : 300, flexShrink: 0, borderLeft: '1px solid #ede9e3', background: '#fafaf9', display: 'flex', flexDirection: 'column', transition: 'width 0.15s ease' }} className="animate-fade-in">
               <div style={{ padding: '12px 16px', borderBottom: '1px solid #ede9e3' }}>
                 <p style={{ fontSize: 13, fontWeight: 600, color: '#1c1917', marginBottom: 10 }}>AI 写作助手</p>
                 <div style={{ display: 'flex', gap: 4 }}>
@@ -368,6 +523,75 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
               </div>
 
               <div style={{ padding: '12px 16px', borderBottom: '1px solid #ede9e3' }}>
+                <div style={{ marginBottom: 10, padding: '8px 10px', borderRadius: 8, background: '#fff', border: '1px solid #ede9e3' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: '#57534e' }}>文风与写作 Skill</span>
+                    {onNavigate && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('prompts')}
+                        style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#e11d5a', cursor: 'pointer', padding: 0 }}
+                      >
+                        提示词管理 →
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    aria-label="写作文风预设"
+                    value={promptWorkspace.activeStyleId || ''}
+                    onChange={e => {
+                      promptConfigStore.setActiveStyle({ projectId: project.id }, e.target.value);
+                      setPromptTick(v => v + 1);
+                    }}
+                    className="field-input"
+                    style={{ fontSize: 11, padding: '5px 8px', marginBottom: 6 }}
+                  >
+                    <option value="">默认文风（不额外限定）</option>
+                    {promptWorkspace.styles.map(style => (
+                      <option key={style.id} value={style.id}>
+                        {project.lang === 'ja' && style.nameJa ? style.nameJa : style.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="叙事人称视角"
+                    value={promptWorkspace.narrativeVoice}
+                    onChange={e => {
+                      promptConfigStore.setNarrativeVoice({ projectId: project.id }, e.target.value as NarrativeVoice);
+                      setPromptTick(v => v + 1);
+                    }}
+                    className="field-input"
+                    style={{ fontSize: 11, padding: '5px 8px', marginBottom: 6 }}
+                  >
+                    {NARRATIVE_VOICE_OPTIONS.map(opt => (
+                      <option key={opt.value || 'default'} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                    {promptWorkspace.skills.map(skill => {
+                      const active = promptWorkspace.activeSkillIds.includes(skill.id);
+                      return (
+                        <button
+                          key={skill.id}
+                          type="button"
+                          title={skill.description}
+                          onClick={() => {
+                            promptConfigStore.toggleSkill({ projectId: project.id }, skill.id);
+                            setPromptTick(v => v + 1);
+                          }}
+                          style={{
+                            fontSize: 10, padding: '2px 6px', borderRadius: 999, cursor: 'pointer',
+                            border: `1px solid ${active ? '#fda4af' : '#e7e5e4'}`,
+                            background: active ? '#fff1f2' : '#fafaf9',
+                            color: active ? '#be123c' : '#78716c',
+                          }}
+                        >
+                          {active ? '✓ ' : ''}{project.lang === 'ja' && skill.nameJa ? skill.nameJa : skill.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 {!!selected.scenes?.length && <div style={{ marginBottom: 8 }}>
                   <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>目标场景</label>
                   <select value={aiSceneId} onChange={event => {
@@ -434,18 +658,139 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
               </div>
 
               <div style={{ flex: 1, overflow: 'auto', padding: '12px 16px' }} className="scrollbar-thin">
+                {(deaiBaseText || deaiLoading) && (
+                  <div className="animate-fade-in" style={{ marginBottom: 14, padding: '10px 12px', borderRadius: 10, background: '#fff', border: '1px solid #fde68a' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 8 }}>
+                      <div>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: '#92400e' }}>
+                          {deaiLoading ? '去 AI 味精修中…' : '去 AI 味前后对比'}
+                        </span>
+                        {deaiBeforeAnalysis && deaiAfterAnalysis && (
+                          <span style={{ marginLeft: 8, fontSize: 11, color: '#047857', background: '#ecfdf5', padding: '1px 6px', borderRadius: 6 }}>
+                            AI 味命中 {deaiBeforeAnalysis.totalHits} → {deaiAfterAnalysis.totalHits}
+                          </span>
+                        )}
+                      </div>
+                      <button onClick={resetDeaiState} title="关闭去 AI 味对比" style={{ border: 'none', background: 'transparent', color: '#a8a29e', cursor: 'pointer' }}>
+                        <X size={13} />
+                      </button>
+                    </div>
+
+                    {deaiBeforeAnalysis && deaiBeforeAnalysis.findings.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
+                        {deaiBeforeAnalysis.findings.slice(0, 6).map((item, idx) => (
+                          <span key={idx} style={{ fontSize: 10, padding: '2px 6px', borderRadius: 6, background: '#fff7ed', color: '#9a3412', border: '1px solid #fed7aa' }}>
+                            {item.label} ×{item.count}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 8 }}>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        {(['diff', 'split', 'after'] as DeaiViewMode[]).map(mode => (
+                          <button key={mode} onClick={() => setDeaiViewMode(mode)}
+                            style={{
+                              padding: '2px 8px', fontSize: 11, borderRadius: 6, border: '1px solid #ede9e3', cursor: 'pointer',
+                              background: deaiViewMode === mode ? '#fffbeb' : '#fff',
+                              color: deaiViewMode === mode ? '#b45309' : '#78716c',
+                            }}>
+                            {mode === 'diff' ? '红删绿增' : mode === 'split' ? '原稿对照' : '仅看去味稿'}
+                          </button>
+                        ))}
+                      </div>
+                      {!deaiLoading && deaiCandidateId && !deaiResult.startsWith('错误：') && (
+                        <button onClick={() => void acceptDeaiResult()}
+                          style={{ padding: '3px 9px', border: '1px solid #ffc7d8', borderRadius: 6, background: '#fff1f5', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3, fontSize: 11, color: '#e11d5a', fontWeight: 500 }}>
+                          <ChevronRight size={11} /> 接受去味稿
+                        </button>
+                      )}
+                    </div>
+
+                    {deaiLoading || deaiResult.startsWith('错误：') || deaiViewMode === 'after' ? (
+                      <div className="writing-area" style={{ fontSize: 12, color: '#44403c', background: '#fafaf9', borderRadius: 8, padding: '10px', border: '1px solid #ede9e3', whiteSpace: 'pre-wrap', lineHeight: 1.9 }}>
+                        {deaiResult || '正在分析句式与禁用词…'}
+                      </div>
+                    ) : deaiViewMode === 'split' ? (
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 8 }}>
+                        <div style={{ padding: 8, borderRadius: 8, background: '#fef2f2', border: '1px solid #fecaca', fontSize: 11, color: '#7f1d1d', whiteSpace: 'pre-wrap', lineHeight: 1.8 }}>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>去味前原稿</div>
+                          {deaiBaseText}
+                        </div>
+                        <div style={{ padding: 8, borderRadius: 8, background: '#f0fdf4', border: '1px solid #bbf7d0', fontSize: 11, color: '#14532d', whiteSpace: 'pre-wrap', lineHeight: 1.8 }}>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>去 AI 味后</div>
+                          {deaiResult}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="writing-area" style={{ fontSize: 12, color: '#44403c', background: '#fafaf9', borderRadius: 8, padding: '10px', border: '1px solid #ede9e3', whiteSpace: 'pre-wrap', lineHeight: 1.9 }}>
+                        {deaiParagraphDiff.map((row, idx) => (
+                          <div key={idx} style={{
+                            marginBottom: 4,
+                            padding: row.kind === 'equal' ? 0 : '2px 6px',
+                            borderRadius: 4,
+                            background: row.kind === 'removed' ? '#fee2e2' : row.kind === 'added' ? '#dcfce7' : 'transparent',
+                            color: row.kind === 'removed' ? '#991b1b' : row.kind === 'added' ? '#166534' : '#44403c',
+                            textDecoration: row.kind === 'removed' ? 'line-through' : 'none',
+                          }}>
+                            {row.text || '\u00A0'}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {!deaiLoading && deaiBaseText && (
+                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #ede9e3' }}>
+                        <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                          <input
+                            value={quickBannedInput}
+                            onChange={e => setQuickBannedInput(e.target.value)}
+                            placeholder="发现残留禁用词？输入后追加并重跑（逗号分隔）"
+                            className="field-input"
+                            style={{ flex: 1, fontSize: 11, padding: '4px 8px' }}
+                          />
+                          <select
+                            value={quickBanScope}
+                            onChange={e => setQuickBanScope(e.target.value as 'project' | 'global')}
+                            className="field-input"
+                            style={{ width: 64, fontSize: 11, padding: '4px 4px' }}
+                          >
+                            <option value="project">本作</option>
+                            <option value="global">全局</option>
+                          </select>
+                          <button
+                            onClick={() => void addQuickBannedWordsAndRerun()}
+                            disabled={!quickBannedInput.trim() || deaiLoading}
+                            style={{ padding: '4px 8px', fontSize: 11, borderRadius: 6, border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                          >
+                            追加并重跑
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {aiResult ? (
                   <div className="animate-fade-in">
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                       <span style={{ fontSize: 11, color: '#a8a29e' }}>{aiLoading ? '流式生成中…' : rewriteDiff ? '改写对比' : '生成结果'}</span>
-                      <div style={{ display: 'flex', gap: 4 }}>
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        {!aiLoading && !aiResult.startsWith('错误：') && (
+                          <button
+                            onClick={() => void runDeaiPolish(aiResult, aiMode === 'rewrite' ? 'selection' : 'ai_result', aiMode === 'rewrite' ? selection : null)}
+                            disabled={deaiLoading}
+                            style={{ padding: '3px 8px', border: '1px solid #fde68a', borderRadius: 6, background: '#fffbeb', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3, fontSize: 11, color: '#b45309' }}>
+                            <Sparkles size={11} /> 去 AI 味
+                          </button>
+                        )}
                         <button onClick={copyResult} style={{ padding: '3px 8px', border: '1px solid #ede9e3', borderRadius: 6, background: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3, fontSize: 11, color: '#78716c' }}>
                           {copied ? <Check size={11} style={{ color: '#22c55e' }} /> : <Copy size={11} />}
                           {copied ? '已复制' : '复制'}
                         </button>
                         {!aiLoading && candidateId && !aiResult.startsWith('错误：') && (
                           <button onClick={() => void insertResult()} style={{ padding: '3px 8px', border: '1px solid #ffc7d8', borderRadius: 6, background: '#fff1f5', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3, fontSize: 11, color: '#e11d5a' }}>
-                            <ChevronRight size={11} /> {aiMode === 'rewrite' ? '接受替换' : '接受'}
+                            <ChevronRight size={11} /> {aiMode === 'rewrite' ? '接受替换' : deaiCandidateId ? '改用原稿' : '接受'}
                           </button>
                         )}
                       </div>
@@ -463,12 +808,12 @@ export default function WritingPanel({ project, onChange, onNavigate }: Props) {
                       </div>
                     )}
                   </div>
-                ) : (
+                ) : !deaiBaseText && !deaiLoading ? (
                   <div style={{ textAlign: 'center', color: '#d6d3d1', marginTop: 32 }}>
                     <Wand2 size={28} style={{ margin: '0 auto 8px', opacity: 0.4 }} />
-                    <p style={{ fontSize: 12 }}>选择模式，输入指令<br />生成内容后可直接插入正文</p>
+                    <p style={{ fontSize: 12 }}>选择模式，输入指令<br />生成内容后可再去 AI 味或直接插入</p>
                   </div>
-                )}
+                ) : null}
               </div>
             </div>
           )}

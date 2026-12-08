@@ -4,8 +4,9 @@ import { fillWorldField } from '../generation';
 import { useAIActivity } from './AIActivity';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import CandidateBanner from './CandidateBanner';
 
-interface Props { project: Project; onChange: (p: Project) => void; }
+interface Props { project: Project; onChange: (p: Project) => void; onNavigateCandidates?: () => void; }
 
 const SECTIONS = [
   { key: 'overview',      label: '世界概况',   hint: '描述世界的整体设定，核心规则，独特之处……' },
@@ -32,11 +33,12 @@ function AutoArea({ value, onChange, placeholder }: { value: string; onChange: (
   );
 }
 
-export default function WorldPanel({ project, onChange }: Props) {
+export default function WorldPanel({ project, onChange, onNavigateCandidates }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
   const [aiLoadingKey, setAiLoadingKey] = useState<string | null>(null);
   const [candidateMessage, setCandidateMessage] = useState('');
+  const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
 
   const update = (key: string, val: string) => onChange({ ...project, world: { ...project.world, [key]: val } });
 
@@ -48,8 +50,9 @@ export default function WorldPanel({ project, onChange }: Props) {
     try {
       const result = await fillWorldField(project.summary, project.genre, label, value);
       const next = { ...project, world: { ...project.world, [key]: result } };
-      await createProjectSnapshotCandidate(session, next, `world_${key}`, project.id);
-      setCandidateMessage(`「${label}」候选已保存，请到候选审核中确认。`);
+      const id = await createProjectSnapshotCandidate(session, next, `world_${key}`, project.id);
+      setCandidateId(id);
+      setCandidateMessage(`「${label}」候选已保存：`);
     } catch (e: any) {
       alert('生成失败：' + e.message);
     } finally {
@@ -63,7 +66,7 @@ export default function WorldPanel({ project, onChange }: Props) {
   return (
     <div inert={aiLoadingKey !== null} style={{ height: '100%', overflow: 'auto', background: '#f9f7f4' }} className="scrollbar-thin">
       <div style={{ maxWidth: 760, margin: '0 auto', padding: '28px 28px 64px' }}>
-        {candidateMessage && <p role="status" className="text-sm text-rose-700 bg-rose-50 p-3 rounded-lg mb-4">{candidateMessage}</p>}
+        {candidateMessage && <CandidateBanner key={candidateId ?? candidateMessage} candidateId={candidateId} message={candidateMessage} onAccepted={() => { setCandidateId(undefined); setCandidateMessage(''); }} onNavigateCandidates={onNavigateCandidates} onDismiss={() => { setCandidateId(undefined); setCandidateMessage(''); }} className="mb-4" />}
 
         {/* 头部 */}
         <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 24, paddingBottom: 16, borderBottom: '1px solid #ede9e3' }}>

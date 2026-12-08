@@ -3,24 +3,26 @@ import type { Project, Volume } from '../types';
 import { newVolume } from '../storage';
 import { generateStoryOutline, generateVolumeOutline } from '../generation';
 import { useAIActivity } from './AIActivity';
-import { updateStoryOutline, updateVolumePlan } from '../planning';
+import { updateStoryOutline, updateVolumePlan, confirmAllOutlinesReviewed, confirmVolumeOutlinesReviewed, getStaleOutlineSummary } from '../planning';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import CandidateBanner from './CandidateBanner';
 
-interface Props { project: Project; onChange: (project: Project) => void; }
+interface Props { project: Project; onChange: (project: Project) => void; onNavigateCandidates?: () => void; }
 
-export function StoryOutlinePanel({ project, onChange }: Props) {
+export function StoryOutlinePanel({ project, onChange, onNavigateCandidates }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
   const generate = async () => {
     const release = activity.begin();
     if (!release) return;
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setCandidateId(undefined);
     try {
       const next = updateStoryOutline(project, await generateStoryOutline(project));
-      await createProjectSnapshotCandidate(session, next, 'story_outline', project.id);
+      setCandidateId(await createProjectSnapshotCandidate(session, next, 'story_outline', project.id));
     }
     catch (e) { setError(e instanceof Error ? e.message : '总纲生成失败'); }
     finally { setBusy(false); release(); }
@@ -33,6 +35,17 @@ export function StoryOutlinePanel({ project, onChange }: Props) {
       </div>
       <p className="text-sm text-stone-500 mb-5">统领全书的主线、核心冲突、人物成长、关键转折与结局。可直接手填，也可交给 AI；编辑后自动保存。</p>
       {error && <p role="alert" className="text-sm text-rose-700 mb-4">{error}</p>}
+      {candidateId && (
+        <CandidateBanner
+          key={candidateId}
+          candidateId={candidateId}
+          message="故事总纲候选已生成，确认后将覆盖总纲并标记旧卷纲/章纲待复核："
+          onAccepted={() => setCandidateId(undefined)}
+          onNavigateCandidates={onNavigateCandidates}
+          onDismiss={() => setCandidateId(undefined)}
+          className="mb-4"
+        />
+      )}
       <label className="field-label" htmlFor="story-outline">全书故事总纲</label>
       <textarea id="story-outline" className="field-input" rows={20} disabled={busy} value={project.storyOutline}
         onChange={e => onChange(updateStoryOutline(project, e.target.value))}
@@ -45,13 +58,15 @@ export function StoryOutlinePanel({ project, onChange }: Props) {
   </div>;
 }
 
-export function VolumeOutlinePanel({ project, onChange }: Props) {
+export function VolumeOutlinePanel({ project, onChange, onNavigateCandidates }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
   const [selectedId, setSelectedId] = useState(project.volumes[0]?.id || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
   const selected = project.volumes.find(v => v.id === selectedId) || project.volumes[0];
+  const staleSummary = getStaleOutlineSummary(project);
   const update = (patch: Partial<Volume>) => {
     if (selected) onChange(updateVolumePlan(project, selected.id, patch));
   };
@@ -71,10 +86,10 @@ export function VolumeOutlinePanel({ project, onChange }: Props) {
     if (!selected) return;
     const release = activity.begin();
     if (!release) return;
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setCandidateId(undefined);
     try {
       const result = await generateVolumeOutline(project, selected);
-      await createProjectSnapshotCandidate(session, updateVolumePlan(project, selected.id, result), 'volume_outline', selected.id);
+      setCandidateId(await createProjectSnapshotCandidate(session, updateVolumePlan(project, selected.id, result), 'volume_outline', selected.id));
     }
     catch (e) { setError(e instanceof Error ? e.message : '卷纲生成失败'); }
     finally { setBusy(false); release(); }
@@ -82,6 +97,11 @@ export function VolumeOutlinePanel({ project, onChange }: Props) {
   return <div className="flex h-full">
     <aside className="w-52 flex-shrink-0 border-r border-stone-200 p-3 overflow-auto bg-white">
       <div className="flex items-center justify-between mb-3"><h2 className="font-medium text-sm">分卷与卷纲</h2><button className="btn-ghost text-xs" disabled={busy} onClick={add}>添加卷</button></div>
+      {staleSummary.hasStale && (
+        <button className="w-full mb-3 text-xs px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 hover:bg-amber-100" disabled={busy} onClick={() => onChange(confirmAllOutlinesReviewed(project))}>
+          全部标记已复核
+        </button>
+      )}
       {project.volumes.map(v => <button key={v.id} disabled={busy} onClick={() => { setSelectedId(v.id); setError(''); }}
         className={`w-full text-left rounded-lg p-3 mb-2 text-sm ${selected?.id === v.id ? 'bg-rose-50 text-rose-700' : 'hover:bg-stone-100'}`}>
         <span className="block font-medium">第{v.number}卷 · {v.title}</span>
@@ -94,8 +114,22 @@ export function VolumeOutlinePanel({ project, onChange }: Props) {
           <button className="btn-primary" disabled={busy} onClick={generate}>{busy ? '生成中…' : selected.outline ? 'AI 重写本卷卷纲' : 'AI 生成本卷卷纲'}</button></div>
         <p className="text-sm text-stone-500 mb-5">每卷有独立的冲突、起承转合与卷末收束，同时推进故事总纲。手填和 AI 可以混合使用，编辑后自动保存。</p>
         {error && <p role="alert" className="text-sm text-rose-700 mb-3">{error}</p>}
-        {selected.outlineStale && <div role="status" className="text-sm text-amber-800 bg-amber-50 p-3 mb-4 rounded-lg">故事总纲已修改，请核对本卷卷纲，或用 AI 重写。已有章纲与正文会保留。
-          <button className="btn-ghost text-xs ml-2" disabled={busy} onClick={() => update({ outlineStale: false })}>已核对，卷纲符合当前总纲</button></div>}
+        {candidateId && (
+          <CandidateBanner
+            key={candidateId}
+            candidateId={candidateId}
+            message={`第${selected.number}卷卷纲候选已生成：`}
+            onAccepted={() => setCandidateId(undefined)}
+            onNavigateCandidates={onNavigateCandidates}
+            onDismiss={() => setCandidateId(undefined)}
+            className="mb-4"
+          />
+        )}
+        {selected.outlineStale && <div role="status" className="text-sm text-amber-800 bg-amber-50 p-3 mb-4 rounded-lg flex flex-wrap items-center gap-2">
+          <span>故事总纲已修改，请核对本卷卷纲，或用 AI 重写。已有章纲与正文会保留。</span>
+          <button className="btn-ghost text-xs" disabled={busy} onClick={() => update({ outlineStale: false })}>已核对，卷纲符合当前总纲</button>
+          <button className="btn-primary text-xs" disabled={busy} onClick={() => onChange(confirmVolumeOutlinesReviewed(project, selected.id, true))}>已核对，同时解除本卷章纲待复核</button>
+        </div>}
         <div className="grid grid-cols-2 gap-4 mb-4">
           <label className="text-sm">卷名<input aria-label="卷名" className="field-input mt-2" disabled={busy} value={selected.title} onChange={e => update({ title: e.target.value })} /></label>
           <label className="text-sm">本卷目标章节数<input aria-label="本卷目标章节数" className="field-input mt-2" type="number" min={Math.max(1, project.chapters.filter(c => c.volumeId === selected.id).length)} max={500} disabled={busy} value={selected.targetChapterCount} onChange={e => {

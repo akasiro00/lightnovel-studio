@@ -3,14 +3,15 @@ import { Chapter, Scene, Project } from '../types';
 import { newChapter, newScene } from '../storage';
 import { Plus, Trash2, BookOpen, Map, ChevronDown, ChevronRight } from 'lucide-react';
 import { generateVolumeChapterOutlines, generateSingleChapterOutline } from '../generation';
-import { mergeVolumeOutlines, orderChapters, volumeOutlineSlots } from '../planning';
+import { mergeVolumeOutlines, orderChapters, volumeOutlineSlots, confirmVolumeOutlinesReviewed } from '../planning';
 import { useAIActivity } from './AIActivity';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import CandidateBanner from './CandidateBanner';
 import { contextBuilder } from '../services/context-builder';
 import { taskRunner } from '../services/task-runner';
 
-interface Props { project: Project; onChange: (p: Project) => void; }
+interface Props { project: Project; onChange: (p: Project) => void; onNavigateCandidates?: () => void; }
 
 function Field({ label, value, onChange, placeholder, rows = 2 }: {
   label: string; value: string; onChange: (v: string) => void; placeholder?: string; rows?: number;
@@ -30,7 +31,7 @@ function Field({ label, value, onChange, placeholder, rows = 2 }: {
   );
 }
 
-export default function PlotPanel({ project, onChange }: Props) {
+export default function PlotPanel({ project, onChange, onNavigateCandidates }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
   const [selectedChapterId, setSelectedChapterId] = useState<string | null>(project.chapters[0]?.id ?? null);
@@ -39,9 +40,12 @@ export default function PlotPanel({ project, onChange }: Props) {
   const [volumeId, setVolumeId] = useState(project.volumes[0]?.id || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
   const [sceneDisclosure, setSceneDisclosure] = useState<'pov_only' | 'pov_plus_tagged' | 'omniscient'>('pov_plus_tagged');
   const volume = project.volumes.find(v => v.id === volumeId) || project.volumes[0];
   const volumeChapters = project.chapters.filter(c => c.volumeId === volume?.id);
+  const staleVolumeChapterCount = volumeChapters.filter(c => c.outlineStale).length;
 
   const selectedChapter = project.chapters.find(c => c.id === selectedChapterId);
   const selectedScene = selectedChapter?.scenes.find(s => s.id === selectedSceneId);
@@ -75,7 +79,7 @@ export default function PlotPanel({ project, onChange }: Props) {
     if (!volume) return;
     const release = activity.begin();
     if (!release) return;
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setNotice(''); setCandidateId(undefined);
     let working = project;
     try {
       const save = (outlines: { number: number; title: string; summary: string }[]) => {
@@ -92,7 +96,9 @@ export default function PlotPanel({ project, onChange }: Props) {
       } else {
         await generateVolumeChapterOutlines(project, volume, save, volumeOutlineSlots(project, volume.id));
       }
-      await createProjectSnapshotCandidate(session, working, rewriteChapterId ? 'chapter_outline_rewrite' : 'chapter_outlines', rewriteChapterId && rewriteChapterId !== 'all' ? rewriteChapterId : volume.id);
+      const id = await createProjectSnapshotCandidate(session, working, rewriteChapterId ? 'chapter_outline_rewrite' : 'chapter_outlines', rewriteChapterId && rewriteChapterId !== 'all' ? rewriteChapterId : volume.id);
+      setCandidateId(id);
+      setNotice('章纲候选已保存：');
       if (!selectedChapterId) setSelectedChapterId(working.chapters.find(c => c.volumeId === volume.id)?.id || null);
     } catch (e) { setError(e instanceof Error ? e.message : '章纲生成失败，已保留完成的批次'); }
     finally { setBusy(false); release(); }
@@ -127,7 +133,7 @@ export default function PlotPanel({ project, onChange }: Props) {
     if (!selectedScene || !selectedChapter) return;
     const release = activity.begin();
     if (!release) return;
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setNotice(''); setCandidateId(undefined);
     try {
       await session.saveNow();
       const context = await contextBuilder.buildContext({
@@ -147,8 +153,9 @@ export default function PlotPanel({ project, onChange }: Props) {
         disclosure: sceneDisclosure,
       });
       if (context.budgetExceeded) throw new Error('硬约束已超过上下文预算，请缩小场景范围');
-      await taskRunner.run('scene_plan', { context }, { projectId: project.id, signal: release.signal }, { targetType: 'scene', targetId: selectedScene.id });
-      setError('场景规划候选已保存，请到候选审核中确认。');
+      const run = await taskRunner.run('scene_plan', { context }, { projectId: project.id, signal: release.signal }, { targetType: 'scene', targetId: selectedScene.id });
+      setCandidateId(run.candidateId);
+      setNotice('场景规划候选已保存：');
     } catch (cause) {
       if (!release.signal.aborted) setError(cause instanceof Error ? cause.message : '场景规划失败');
     } finally { setBusy(false); release(); }
@@ -170,7 +177,7 @@ export default function PlotPanel({ project, onChange }: Props) {
             setSelectedChapterId(project.chapters.find(c => c.volumeId === e.target.value)?.id || null);
           }}>
             {!project.volumes.length && <option value="">请先创建分卷</option>}
-            {project.volumes.map(v => <option key={v.id} value={v.id}>第{v.number}卷 · {v.title}</option>)}
+            {project.volumes.map(v => <option key={v.id} value={v.id}>第{v.number}卷 · {v.title}{v.outlineStale ? '（待复核）' : ''}</option>)}
           </select>
           <button className="btn-primary text-xs mt-3 w-full" disabled={!volume} onClick={() => generate()}>AI 补全本卷章纲</button>
           {!!volumeChapters.length && <button className="btn-ghost text-xs mt-2 w-full" onClick={() => generate('all')}>AI 重写本卷全部章纲</button>}
@@ -191,6 +198,7 @@ export default function PlotPanel({ project, onChange }: Props) {
                 </span>
                 <BookOpen size={12} className="flex-shrstone-0" />
                 <span className="text-xs flex-1 truncate">第{ch.number}章 {ch.title}</span>
+                {ch.outlineStale && <span className="text-[10px] px-1 py-0.5 rounded bg-amber-100 text-amber-800 shrink-0">待复核</span>}
               </div>
               {expandedChapters.has(ch.id) && ch.scenes.map(s => (
                 <div
@@ -224,6 +232,13 @@ export default function PlotPanel({ project, onChange }: Props) {
       {/* 右侧详情 */}
       <div className="flex-1 flex flex-col overflow-hidden">
         {error && <p role="alert" className="p-4 text-sm text-rose-700 bg-rose-50">{error}</p>}
+        {(notice || candidateId) && <div className="p-3 bg-white border-b border-stone-100"><CandidateBanner key={candidateId ?? notice} candidateId={candidateId} message={notice} onAccepted={() => { setCandidateId(undefined); setNotice(''); }} onNavigateCandidates={onNavigateCandidates} onDismiss={() => { setCandidateId(undefined); setNotice(''); }} /></div>}
+        {volume && (volume.outlineStale || staleVolumeChapterCount > 0) && (
+          <div role="status" className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+            <span>本卷{volume.outlineStale ? '卷纲及 ' : ''}{staleVolumeChapterCount} 个章纲处于待复核状态（上层规划曾有修改）。</span>
+            <button className="btn-primary text-xs" onClick={() => { onChange(confirmVolumeOutlinesReviewed(project, volume.id, true)); setError(''); }}>一键确认本卷规划已复核</button>
+          </div>
+        )}
         {selectedScene && selectedChapter ? (
           /* 场景编辑 */
           <div className="flex-1 overflow-y-auto scrollbar-thin p-6">

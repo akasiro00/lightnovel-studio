@@ -1,4 +1,4 @@
-export type View = 'workshop' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'memory' | 'candidates' | 'context' | 'settings';
+export type View = 'workshop' | 'chat' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'prompts' | 'memory' | 'candidates' | 'context' | 'settings';
 export type Lang = 'zh' | 'ja';
 
 export type VersionReason =

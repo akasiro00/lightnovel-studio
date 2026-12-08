@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense } from 'react';
+import type { ChatScope } from './database/chat-store';
 import { Project, SaveState, View } from './types';
 import { attachProjectLifecycle, createProjectStore } from './store/project-store';
 import { initLLM, loadLLMConfig } from './llm';
@@ -23,7 +24,11 @@ import RecycleBin from './components/RecycleBin';
 import LegacyShelf from './components/LegacyShelf';
 import MemoryCenter from './components/MemoryCenter';
 import CandidateReview from './components/CandidateReview';
+import { candidateService } from './services/candidate-service';
 import ContextDebugger from './components/ContextDebugger';
+
+const ChatPanel = React.lazy(() => import('./components/ChatPanel'));
+const PromptStudioPanel = React.lazy(() => import('./components/PromptStudioPanel'));
 
 // ─── Icons (inline SVG to avoid library issues) ───────────────
 
@@ -40,10 +45,13 @@ const Icon = {
   plus: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>,
   trash: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>,
   book2: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>,
+  chat: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>,
+  sliders: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>,
 };
 
 const NAV: { key: View; label: string; icon: React.ReactNode; sub?: string }[] = [
   { key: 'workshop',   label: '创作引导', icon: Icon.zap,    sub: '从总纲到正文' },
+  { key: 'chat',       label: '创作讨论', icon: Icon.chat,   sub: '多轮讨论并应用' },
   { key: 'world',      label: '世界观',      icon: Icon.globe  },
   { key: 'characters', label: '角色',        icon: Icon.users  },
   { key: 'story',      label: '故事总纲',    icon: Icon.book   },
@@ -51,6 +59,7 @@ const NAV: { key: View; label: string; icon: React.ReactNode; sub?: string }[] =
   { key: 'plot',       label: '章节与章纲',  icon: Icon.book   },
   { key: 'write',      label: '写作台',      icon: Icon.pen    },
   { key: 'revise',     label: '推敲',        icon: Icon.shield },
+  { key: 'prompts',    label: '提示词与文风', icon: Icon.sliders, sub: '作家/审核/校验/Skill' },
   { key: 'memory',     label: '记忆中心',    icon: Icon.users },
   { key: 'candidates', label: '候选审核',    icon: Icon.shield },
   { key: 'context',    label: '上下文调试',  icon: Icon.globe },
@@ -119,6 +128,7 @@ function AppContent() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [view, setView] = useState<View>('workshop');
+  const [chatInitialScope, setChatInitialScope] = useState<ChatScope | undefined>(undefined);
   const [memoryEntry, setMemoryEntry] = useState<'entities' | 'proposals'>('entities');
   const [showApiModal, setShowApiModal] = useState(false);
   const [store] = useState(() => {
@@ -164,6 +174,21 @@ function AppContent() {
   const [backupReminder, setBackupReminder] = useState(false);
   const [shelfRefresh, setShelfRefresh] = useState(0);
   const [otherTab, setOtherTab] = useState(false);
+  const [pendingCandidates, setPendingCandidates] = useState(0);
+
+  const refreshPendingCandidates = useCallback(async () => {
+    if (!activeProject?.id) { setPendingCandidates(0); return; }
+    try {
+      const rows = await candidateService.list(activeProject.id, ['pending']);
+      setPendingCandidates(rows.length);
+    } catch {
+      setPendingCandidates(0);
+    }
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    void refreshPendingCandidates();
+  }, [refreshPendingCandidates, activeProject?.updatedAt, view]);
 
   useEffect(() => {
     if (!activeProject?.id || typeof BroadcastChannel === 'undefined') return;
@@ -429,10 +454,15 @@ function AppContent() {
                 onMouseLeave={e => { if (!active) (e.currentTarget as HTMLElement).style.background = 'transparent'; }}
               >
                 <span style={{ flexShrink: 0, opacity: active ? 1 : 0.55 }}>{n.icon}</span>
-                <div>
+                <div style={{ flex: 1 }}>
                   <p style={{ fontSize: 13, fontWeight: active ? 500 : 400, lineHeight: 1.2 }}>{n.label}</p>
                   {n.sub && <p style={{ fontSize: 11, opacity: 0.5, marginTop: 1 }}>{n.sub}</p>}
                 </div>
+                {n.key === 'candidates' && pendingCandidates > 0 && (
+                  <span style={{ fontSize: 10, fontWeight: 600, padding: '1px 6px', borderRadius: 999, background: '#e11d5a', color: '#fff', flexShrink: 0 }}>
+                    {pendingCandidates}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -512,21 +542,31 @@ function AppContent() {
         {/* 面板内容 */}
         <div key={activeProject.id} inert={aiBusy || operationPending || !ready || dbUnavailable} style={{ flex: 1, overflow: 'hidden' }}>
           {view === 'workshop'   && <CreativeWorkshop project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} />}
-          {view === 'world'      && <WorldPanel       project={activeProject} onChange={handleChange} />}
-          {view === 'characters' && <CharacterPanel   project={activeProject} onChange={handleChange} />}
-          {view === 'story'      && <StoryOutlinePanel project={activeProject} onChange={handleChange} />}
-          {view === 'volumes'    && <VolumeOutlinePanel project={activeProject} onChange={handleChange} />}
-          {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} />}
-          {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} />}
-          {view === 'revise'     && <RevisionPanel    project={activeProject} />}
+          {view === 'chat'       && (
+            <Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入创作讨论室…</div>}>
+              <ChatPanel project={activeProject} initialScope={chatInitialScope} onConsumeInitialScope={() => setChatInitialScope(undefined)} />
+            </Suspense>
+          )}
+          {view === 'world'      && <WorldPanel       project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+          {view === 'characters' && <CharacterPanel   project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+          {view === 'story'      && <StoryOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+          {view === 'volumes'    && <VolumeOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+          {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+          {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} onOpenChatForChapter={chapterId => { setChatInitialScope({ kind: 'chapter', targetId: chapterId }); setView('chat'); }} />}
+          {view === 'revise'     && <RevisionPanel    project={activeProject} onNavigate={v => setView(v as View)} />}
+          {view === 'prompts'    && (
+            <Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入提示词与文风工作台…</div>}>
+              <PromptStudioPanel project={activeProject} />
+            </Suspense>
+          )}
           {view === 'memory'     && <MemoryCenter projectId={activeProject.id} initialTab={memoryEntry} onNavigateCandidates={() => setView('candidates')} />}
-          {view === 'candidates' && <CandidateReview projectId={activeProject.id} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
+          {view === 'candidates' && <CandidateReview projectId={activeProject.id} afterChange={refreshPendingCandidates} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
           {view === 'context'    && <ContextDebugger projectId={activeProject.id} />}
           {view === 'settings'   && <SafetyPanel projectId={activeProject.id} onRefresh={refreshShelf} onImported={async id => { await store.load(id); }} />}
         </div>
       </main>
 
-      {aiBusy && <div role="status" className="fixed bottom-5 right-5 z-50 bg-white border border-rose-200 rounded-xl px-4 py-3 text-sm text-rose-700 shadow-panel">AI 正在生成，完成后可继续编辑或切换模块。</div>}
+
 
       {showApiModal && <ApiKeyModal onClose={() => setShowApiModal(false)} />}
     </div></ProjectSessionProvider>

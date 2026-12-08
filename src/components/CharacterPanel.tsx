@@ -6,8 +6,9 @@ import { useAIActivity } from './AIActivity';
 import { Plus, Trash2, User, Wand2, Loader2, Users } from 'lucide-react';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import CandidateBanner from './CandidateBanner';
 
-interface Props { project: Project; onChange: (p: Project) => void; }
+interface Props { project: Project; onChange: (p: Project) => void; onNavigateCandidates?: () => void; }
 
 const roles = ['主角', '女主', '反派', '配角', '其他'] as const;
 
@@ -43,13 +44,14 @@ function Group({ title, cols = 1, children }: { title: string; cols?: number; ch
   );
 }
 
-export default function CharacterPanel({ project, onChange }: Props) {
+export default function CharacterPanel({ project, onChange, onNavigateCandidates }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
   const [selectedId, setSelectedId] = useState<string | null>(project.characters[0]?.id ?? null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiResult, setAiResult] = useState('');
+  const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
 
   const selected = project.characters.find(c => c.id === selectedId);
 
@@ -72,17 +74,17 @@ export default function CharacterPanel({ project, onChange }: Props) {
     if (!aiPrompt.trim()) return;
     const release = activity.begin();
     if (!release) return;
-    setAiLoading(true); setAiResult('');
+    setAiLoading(true); setAiResult(''); setCandidateId(undefined);
     try {
       const result_obj = await fillCharacterFromConcept(project.summary, project.world.overview, aiPrompt);
       if (selected) {
         const next = { ...project, characters: project.characters.map(character => character.id === selected.id ? { ...character, ...result_obj } : character) };
-        await createProjectSnapshotCandidate(session, next, 'character_design', selected.id);
-        setAiResult('角色设定候选已保存，请到候选审核中确认。');
+        setCandidateId(await createProjectSnapshotCandidate(session, next, 'character_design', selected.id));
+        setAiResult('角色设定候选已保存：');
       } else {
         const c = { ...newCharacter(), ...result_obj, name: (result_obj as any).name || '新角色' };
-        await createProjectSnapshotCandidate(session, { ...project, characters: [...project.characters, c] }, 'character_design', c.id);
-        setAiResult('新角色候选已保存，请到候选审核中确认。');
+        setCandidateId(await createProjectSnapshotCandidate(session, { ...project, characters: [...project.characters, c] }, 'character_design', c.id));
+        setAiResult('新角色候选已保存：');
       }
     } catch (e: any) {
       setAiResult('错误：' + e.message);
@@ -206,8 +208,9 @@ export default function CharacterPanel({ project, onChange }: Props) {
                 AI 生成
               </button>
             </div>
-            {aiResult && (
-              <div style={{ marginTop: 8, padding: 10, background: '#fff', borderRadius: 8, border: '1px solid #ede9e3', fontSize: 12, color: '#57534e', lineHeight: 1.6 }}>{aiResult}</div>
+            {aiResult && (candidateId
+              ? <CandidateBanner key={candidateId} candidateId={candidateId} message={aiResult} onAccepted={() => { setCandidateId(undefined); setAiResult(''); }} onNavigateCandidates={onNavigateCandidates} onDismiss={() => { setCandidateId(undefined); setAiResult(''); }} className="mt-2" />
+              : <div style={{ marginTop: 8, padding: 10, background: '#fff', borderRadius: 8, border: '1px solid #ede9e3', fontSize: 12, color: '#57534e', lineHeight: 1.6 }}>{aiResult}</div>
             )}
           </div>
         </div>

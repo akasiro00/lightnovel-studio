@@ -229,6 +229,65 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
                 <p className="text-stone-700 leading-7 whitespace-pre-wrap bg-stone-50 rounded-lg p-3">{outlineSnapshot.storyOutline}</p>
               </div>
             )}
+            {Object.values(outlineSnapshot.world).some(v => v?.trim()) && (
+              <details className="bg-stone-50 rounded-lg p-3" open={outlineSummary.worldChanged > 0}>
+                <summary className="cursor-pointer text-xs font-medium text-stone-600">世界观详情（{outlineSummary.worldChanged} 项变更）</summary>
+                <div className="mt-2 space-y-1.5 text-xs text-stone-700 leading-6">
+                  {([
+                    ['overview', '世界概况'],
+                    ['era', '时代背景'],
+                    ['geography', '地理环境'],
+                    ['organizations', '势力组织'],
+                    ['magicSystem', '能力体系'],
+                    ['constraints', '禁用词汇'],
+                    ['notes', '其他备注'],
+                  ] as const).map(([key, label]) => outlineSnapshot.world[key]?.trim() ? (
+                    <p key={key} className="whitespace-pre-wrap"><strong className="text-stone-800">{label}：</strong>{outlineSnapshot.world[key]}</p>
+                  ) : null)}
+                </div>
+              </details>
+            )}
+            {outlineSnapshot.characters.length > 0 && (
+              <details className="bg-stone-50 rounded-lg p-3" open={outlineSummary.charactersAfter !== outlineSummary.charactersBefore}>
+                <summary className="cursor-pointer text-xs font-medium text-stone-600">角色列表预览（{outlineSnapshot.characters.length} 个）</summary>
+                <div className="mt-2 space-y-2 text-xs text-stone-700">
+                  {outlineSnapshot.characters.map(c => (
+                    <div key={c.id} className="bg-white rounded p-2 border border-stone-100">
+                      <span className="font-semibold text-stone-800">{c.name}</span>
+                      <span className="ml-2 text-stone-400">[{c.role}]</span>
+                      {c.personalityKeywords && <span className="ml-2 text-stone-500">{c.personalityKeywords}</span>}
+                      {c.motivation && <p className="mt-1 text-stone-600">动机：{c.motivation}{c.arc ? ` ｜ 弧线：${c.arc}` : ''}</p>}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+            {outlineSnapshot.volumes.some(v => v.outline.trim()) && (
+              <details className="bg-stone-50 rounded-lg p-3" open={outlineSummary.volumeOutlinesChanged > 0}>
+                <summary className="cursor-pointer text-xs font-medium text-stone-600">分卷卷纲预览（{outlineSnapshot.volumes.length} 卷）</summary>
+                <div className="mt-2 space-y-2 text-xs text-stone-700">
+                  {outlineSnapshot.volumes.map(v => (
+                    <div key={v.id} className="bg-white rounded p-2 border border-stone-100">
+                      <p className="font-semibold text-stone-800">第{v.number}卷 · {v.title}（{v.targetChapterCount} 章）</p>
+                      {v.outline.trim() && <p className="mt-1 whitespace-pre-wrap leading-6 text-stone-600">{v.outline}</p>}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+            {outlineSnapshot.chapters.some(c => c.summary.trim()) && (
+              <details className="bg-stone-50 rounded-lg p-3" open={outlineSummary.chapterSummariesChanged > 0}>
+                <summary className="cursor-pointer text-xs font-medium text-stone-600">章节章纲预览（{outlineSnapshot.chapters.length} 章）</summary>
+                <div className="mt-2 space-y-1.5 text-xs text-stone-700 max-h-80 overflow-auto">
+                  {outlineSnapshot.chapters.map(c => (
+                    <div key={c.id} className="bg-white rounded p-2 border border-stone-100">
+                      <p className="font-semibold text-stone-800">第{c.number}章 · {c.title}</p>
+                      {c.summary.trim() && <p className="mt-0.5 text-stone-600 leading-5">{c.summary}</p>}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
           </div>
         ) : (
           <pre className="whitespace-pre-wrap text-sm leading-7 bg-white border border-stone-200 rounded-lg p-5 font-sans">{preview(selected.payload)}</pre>
