@@ -94,10 +94,17 @@ export const registeredTasks = {
   },
   continuity_review: {
     id: 'continuity_review', schema: taskSchemas.continuity_review, repair: repairJSON,
-    buildPrompt: (input: { content: string; hardConstraints?: unknown[] }, ctx) => ({ maxTokens: 2048,
-      prompt: localized(ctx,
-        `审查正文的连续性与硬约束。只输出 {"issues":[{"severity":"low|medium|high|critical","category":"...","description":"...","suggestion":"..."}]} JSON。\n硬约束：${JSON.stringify(input.hardConstraints ?? [])}\n正文：\n${input.content}`,
-        `本文の連続性とハード制約を監査し、{"issues":[{"severity":"low|medium|high|critical","category":"...","description":"...","suggestion":"..."}]} JSON のみを出力してください。\nハード制約：${JSON.stringify(input.hardConstraints ?? [])}\n本文：\n${input.content}`) }),
+    buildPrompt: (input: { content: string; hardConstraints?: unknown[]; validatorPrompt?: string }, ctx) => {
+      const ruleBlock = input.validatorPrompt?.trim()
+        ? (ctx.lang === 'ja' ? `\n【追加検証ガイド】\n${input.validatorPrompt.trim()}` : `\n【本次重点校验规则】\n${input.validatorPrompt.trim()}`)
+        : '';
+      return {
+        maxTokens: 2048,
+        prompt: localized(ctx,
+          `审查正文的连续性与硬约束。只输出 {"issues":[{"severity":"low|medium|high|critical","category":"...","description":"...","suggestion":"..."}]} JSON。${ruleBlock}\n硬约束：${JSON.stringify(input.hardConstraints ?? [])}\n正文：\n${input.content}`,
+          `本文の連続性とハード制約を監査し、{"issues":[{"severity":"low|medium|high|critical","category":"...","description":"...","suggestion":"..."}]} JSON のみを出力してください。${ruleBlock}\nハード制約：${JSON.stringify(input.hardConstraints ?? [])}\n本文：\n${input.content}`),
+      };
+    },
   },
 } satisfies Record<string, LLMTask<any, any>>;
 

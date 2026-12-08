@@ -44,3 +44,39 @@ export function mergeVolumeOutlines(project: Project, volumeId: string,
   const updated = { ...project, chapters: [...project.chapters.filter(c => c.volumeId !== volumeId), ...chapters] };
   return { ...updated, chapters: orderChapters(updated) };
 }
+
+export function getStaleOutlineSummary(project: Project): {
+  staleVolumeIds: string[];
+  staleChapterIds: string[];
+  hasStale: boolean;
+} {
+  const staleVolumeIds = project.volumes.filter(v => v.outlineStale).map(v => v.id);
+  const staleChapterIds = project.chapters.filter(c => c.outlineStale).map(c => c.id);
+  return {
+    staleVolumeIds,
+    staleChapterIds,
+    hasStale: staleVolumeIds.length > 0 || staleChapterIds.length > 0,
+  };
+}
+
+export function confirmVolumeOutlinesReviewed(
+  project: Project,
+  volumeId: string,
+  includeChapters = true,
+): Project {
+  return {
+    ...project,
+    volumes: project.volumes.map(v => (v.id === volumeId ? { ...v, outlineStale: false } : v)),
+    chapters: includeChapters
+      ? project.chapters.map(c => (c.volumeId === volumeId ? { ...c, outlineStale: false } : c))
+      : project.chapters,
+  };
+}
+
+export function confirmAllOutlinesReviewed(project: Project): Project {
+  return {
+    ...project,
+    volumes: project.volumes.map(v => (v.outlineStale ? { ...v, outlineStale: false } : v)),
+    chapters: project.chapters.map(c => (c.outlineStale ? { ...c, outlineStale: false } : c)),
+  };
+}

@@ -13,7 +13,16 @@ export interface LLMConfig {
 }
 
 export type LLMOperation = 'models' | 'generate';
-export interface GenerationInput { prompt: string; maxTokens: number; }
+export interface LLMChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+export interface GenerationInput {
+  prompt?: string;
+  systemPrompt?: string;
+  messages?: LLMChatMessage[];
+  maxTokens: number;
+}
 
 export const isOpenAICompatible = (provider: Provider) => provider === 'openai' || provider === 'custom';
 
@@ -56,8 +65,27 @@ export function buildLLMRequest(config: LLMConfig, operation: LLMOperation, inpu
   const apiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : '';
   if (!apiKey || apiKey.length > 8192 || /[^\x21-\x7e]/.test(apiKey)) throw new Error('请填写有效的 API Key，不要包含空格或中文字符');
   if (operation === 'generate' && (typeof config.model !== 'string' || !config.model.trim() || config.model.length > 256)) throw new Error('请先获取并选择模型');
-  if (operation === 'generate' && (!input || typeof input.prompt !== 'string'
-    || !Number.isInteger(input.maxTokens) || input.maxTokens < 1 || input.maxTokens > 65536)) throw new Error('无效的生成参数');
+  if (operation === 'generate') {
+    if (!input || !Number.isInteger(input.maxTokens) || input.maxTokens < 1 || input.maxTokens > 65536) {
+      throw new Error('无效的生成参数');
+    }
+    const hasPrompt = input.prompt !== undefined;
+    const hasMessages = input.messages !== undefined;
+    if (!hasPrompt && !hasMessages) throw new Error('无效的生成参数');
+    if (hasPrompt && typeof input.prompt !== 'string') throw new Error('无效的生成参数');
+    if (input.systemPrompt !== undefined && typeof input.systemPrompt !== 'string') throw new Error('无效的生成参数');
+    if (hasMessages) {
+      if (!Array.isArray(input.messages) || input.messages.length === 0 || input.messages.length > 200) {
+        throw new Error('无效的对话消息列表');
+      }
+      for (const message of input.messages) {
+        if (!message || (message.role !== 'user' && message.role !== 'assistant')
+          || typeof message.content !== 'string' || !message.content.trim()) {
+          throw new Error('对话消息格式无效');
+        }
+      }
+    }
+  }
   const apiFormat = getAPIFormat(config);
   if (!['chat-completions', 'responses'].includes(apiFormat)) throw new Error('不支持的 API 协议');
   if (operation === 'generate') {
@@ -91,18 +119,47 @@ export function buildLLMRequest(config: LLMConfig, operation: LLMOperation, inpu
 
   let payload: Record<string, unknown> | undefined;
   if (operation === 'generate' && input) {
-    const { prompt, maxTokens } = input;
+    const { prompt, systemPrompt, messages, maxTokens } = input;
+    const useChatMessages = Array.isArray(messages) && messages.length > 0;
+    const cleanSystem = typeof systemPrompt === 'string' && systemPrompt.trim() ? systemPrompt : undefined;
     if (config.provider === 'gemini') {
-      payload = { contents: [{ parts: [{ text: prompt }] }], generationConfig: {
-        maxOutputTokens: maxTokens, ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
-      } };
+      payload = {
+        ...(cleanSystem ? { systemInstruction: { parts: [{ text: cleanSystem }] } } : {}),
+        contents: useChatMessages
+          ? messages.map(message => ({
+            role: message.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: message.content }],
+          }))
+          : [{ parts: [{ text: prompt ?? '' }] }],
+        generationConfig: {
+          maxOutputTokens: maxTokens, ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
+        },
+      };
     } else if (isOpenAICompatible(config.provider) && apiFormat === 'responses') {
-      payload = { model: config.model.trim(), input: prompt, max_output_tokens: maxTokens, store: false };
+      payload = {
+        model: config.model.trim(),
+        input: useChatMessages
+          ? messages.map(message => ({ role: message.role, content: message.content }))
+          : (prompt ?? ''),
+        max_output_tokens: maxTokens,
+        store: false,
+      };
+      if (cleanSystem) payload.instructions = cleanSystem;
       if (config.reasoningEffort !== undefined) payload.reasoning = { effort: config.reasoningEffort };
     } else {
-      payload = { model: config.model.trim(), messages: [{ role: 'user', content: prompt }] };
-      if (config.provider === 'claude') payload.max_tokens = maxTokens;
-      else {
+      const chatMessages = useChatMessages
+        ? messages.map(message => ({ role: message.role, content: message.content }))
+        : [{ role: 'user', content: prompt ?? '' }];
+      payload = {
+        model: config.model.trim(),
+        messages: config.provider === 'claude'
+          ? chatMessages
+          : [...(cleanSystem ? [{ role: 'system', content: cleanSystem }] : []), ...chatMessages],
+      };
+      if (config.provider === 'claude') {
+        payload.max_tokens = maxTokens;
+        if (cleanSystem) payload.system = cleanSystem;
+      } else {
         if (config.provider === 'openai' || /^(gpt-[56]|o\d)/.test(config.model)) payload.max_completion_tokens = maxTokens;
         else payload.max_tokens = maxTokens;
         if (config.reasoningEffort !== undefined) payload.reasoning_effort = config.reasoningEffort;

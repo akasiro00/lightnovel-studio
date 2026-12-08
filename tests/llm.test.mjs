@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
 import * as llm from '../src/llm.ts';
 import { buildLLMRequest } from '../src/llm-api.ts';
+import { readLLMStream } from '../src/llm-stream.ts';
 
 const requests = [];
 const upstream = createServer(async (req, res) => {
@@ -169,4 +170,129 @@ test('saving and reloading retains protocol and sampling settings used by prose 
     assert.equal(requests.at(-1).body.max_output_tokens, 6000);
     assert.deepEqual(requests.at(-1).body.reasoning, { effort: 'medium' });
   } finally { globalThis.localStorage = previous; }
+});
+
+test('multi-turn messages and systemPrompt adapt cleanly across all four LLM protocols and reject invalid roles', async () => {
+  const messages = [
+    { role: 'user', content: '主角为什么要拒绝加入公会？' },
+    { role: 'assistant', content: '因为她过去受过背叛。' },
+    { role: 'user', content: '那换成暗中合作呢？' },
+  ];
+
+  const chatReq = JSON.parse(buildLLMRequest(
+    { ...config(), model: 'gpt-5.5', apiFormat: 'chat-completions' },
+    'generate',
+    { systemPrompt: '你是小说策划编辑', messages, maxTokens: 2048 },
+  ).body);
+  assert.deepEqual(chatReq.messages, [
+    { role: 'system', content: '你是小说策划编辑' },
+    ...messages,
+  ]);
+
+  const respReq = JSON.parse(buildLLMRequest(
+    { ...config(), model: 'gpt-5.5', apiFormat: 'responses' },
+    'generate',
+    { systemPrompt: '你是小说策划编辑', messages, maxTokens: 2048 },
+  ).body);
+  assert.equal(respReq.instructions, '你是小说策划编辑');
+  assert.deepEqual(respReq.input, messages);
+
+  const claudeReq = JSON.parse(buildLLMRequest(
+    { provider: 'claude', apiKey: 'sk-ant', model: 'claude-sonnet-4-6' },
+    'generate',
+    { systemPrompt: '你是小说策划编辑', messages, maxTokens: 2048 },
+  ).body);
+  assert.equal(claudeReq.system, '你是小说策划编辑');
+  assert.deepEqual(claudeReq.messages, messages);
+
+  const geminiReq = JSON.parse(buildLLMRequest(
+    { provider: 'gemini', apiKey: 'AIzaTest', model: 'gemini-3.5-flash' },
+    'generate',
+    { systemPrompt: '你是小说策划编辑', messages, maxTokens: 2048 },
+  ).body);
+  assert.deepEqual(geminiReq.systemInstruction, { parts: [{ text: '你是小说策划编辑' }] });
+  assert.deepEqual(geminiReq.contents, [
+    { role: 'user', parts: [{ text: '主角为什么要拒绝加入公会？' }] },
+    { role: 'model', parts: [{ text: '因为她过去受过背叛。' }] },
+    { role: 'user', parts: [{ text: '那换成暗中合作呢？' }] },
+  ]);
+
+  assert.throws(() => buildLLMRequest(config(), 'generate', { messages: [], maxTokens: 1024 }), /对话消息/);
+  assert.throws(() => buildLLMRequest(config(), 'generate', { messages: [{ role: 'system', content: 'hi' }], maxTokens: 1024 }), /对话消息/);
+
+  const memory = new Map();
+  const previous = globalThis.localStorage;
+  globalThis.localStorage = { getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value) };
+  try {
+    llm.initLLM({ ...config(), apiFormat: 'chat-completions', model: 'custom-model' });
+    const reply = await llm.genChat(messages, { systemPrompt: '编辑', maxTokens: 1024 });
+    assert.equal(reply, 'OK');
+    assert.equal(requests.at(-1).body.messages[0].role, 'system');
+    assert.equal(requests.at(-1).body.messages.length, 4);
+  } finally { globalThis.localStorage = previous; }
+});
+
+test('formatStreamOrBodyError turns raw TimeoutError / signal timed out into clear Chinese guidance and masks API key', () => {
+  const timeoutErr = llm.formatStreamOrBodyError(new DOMException('signal timed out', 'TimeoutError'), {
+    apiKey: 'secret-key-123',
+  });
+  assert.match(timeoutErr.message, /超时.*10 分钟/);
+  assert.doesNotMatch(timeoutErr.message, /signal timed out/);
+
+  const abortedTimeout = AbortSignal.abort(new DOMException('signal timed out', 'TimeoutError'));
+  const signalTimeoutErr = llm.formatStreamOrBodyError(new Error('stream aborted'), {
+    timeout: abortedTimeout,
+    apiKey: 'secret-key-123',
+  });
+  assert.match(signalTimeoutErr.message, /思考强度/);
+
+  const userController = new AbortController();
+  userController.abort(new DOMException('生成已停止', 'AbortError'));
+  const userAbortErr = llm.formatStreamOrBodyError(new DOMException('signal timed out', 'TimeoutError'), {
+    signal: userController.signal,
+    timeout: abortedTimeout,
+    apiKey: 'secret-key-123',
+  });
+  assert.equal(userAbortErr.name, 'AbortError');
+
+  const maskedErr = llm.formatStreamOrBodyError(new Error('failed with secret-key-123 upstream'), {
+    apiKey: 'secret-key-123',
+  });
+  assert.doesNotMatch(maskedErr.message, /secret-key-123/);
+  assert.match(maskedErr.message, /\[密钥已隐藏\]/);
+});
+
+test('readLLMStream reports reasoning and streaming progress separately without leaking reasoning into prose', async () => {
+  const sseChunks = [
+    'data: {"choices":[{"delta":{"reasoning_content":"先分析角色动机"}}]}\n\n',
+    'data: {"choices":[{"delta":{"reasoning_content":"再决定节奏"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"雨夜"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"降临。"},"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n',
+  ];
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+  const response = new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  const deltas = [];
+  const progressEvents = [];
+  const result = await readLLMStream(
+    response,
+    (_delta, accumulated) => deltas.push(accumulated),
+    event => progressEvents.push(event),
+  );
+  assert.equal(result.output_text, '雨夜降临。');
+  assert.deepEqual(deltas, ['雨夜', '雨夜降临。']);
+  assert.equal(progressEvents.length, 4);
+  assert.deepEqual(progressEvents[0], { phase: 'reasoning', chars: 0, reasoningChars: 7 });
+  assert.deepEqual(progressEvents[1], { phase: 'reasoning', chars: 0, reasoningChars: 12 });
+  assert.equal(progressEvents[2].phase, 'streaming');
+  assert.equal(progressEvents[2].chars, 2);
+  assert.equal(progressEvents[2].reasoningChars, 12);
+  assert.equal(progressEvents[3].phase, 'streaming');
+  assert.equal(progressEvents[3].chars, 5);
 });

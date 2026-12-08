@@ -47,7 +47,7 @@ export async function handleLLMProxy(req: IncomingMessage, res: ServerResponse) 
   const controller = new AbortController();
   const onClose = () => { if (!res.writableEnded) controller.abort(); };
   res.on('close', onClose);
-  const timeout = AbortSignal.timeout(operation === 'models' ? 30000 : 180000);
+  const timeout = AbortSignal.timeout(operation === 'models' ? 30000 : 600000);
   try {
     const upstream = await fetch(request.url, { ...request, redirect: 'error', signal: AbortSignal.any([controller.signal, timeout]) });
     const reader = upstream.body?.getReader();
@@ -84,7 +84,7 @@ export async function handleLLMProxy(req: IncomingMessage, res: ServerResponse) 
     res.end(Buffer.concat(chunks));
   } catch {
     if (!controller.signal.aborted) {
-      const message = timeout.aborted ? '上游接口请求超时，请稍后重试'
+      const message = timeout.aborted ? '上游接口等待模型响应超时（超过 10 分钟），建议在「AI 接口」中调低思考强度或稍后重试'
         : '无法连接上游接口，请检查 Base URL、网络及 HTTPS 证书；如地址有重定向，请填写最终 API 地址';
       if (res.headersSent) { res.write(`data: ${JSON.stringify({ error: { message } })}\n\n`); res.end(); }
       else sendError(502, message);

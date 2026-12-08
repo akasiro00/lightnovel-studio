@@ -1,9 +1,9 @@
 import { buildLLMRequest, getAPIFormat, isOpenAICompatible } from './llm-api.ts';
-import { readLLMStream, type StreamDeltaCallback } from './llm-stream.ts';
-import type { GenerationInput, LLMConfig, LLMOperation, Provider } from './llm-api.ts';
+import { readLLMStream, type StreamDeltaCallback, type StreamProgressCallback, type StreamProgressEvent } from './llm-stream.ts';
+import type { GenerationInput, LLMChatMessage, LLMConfig, LLMOperation, Provider } from './llm-api.ts';
 import { tokenUsageCalibration } from './services/token-usage-calibration.ts';
-export type { APIFormat, LLMConfig, Provider, ReasoningEffort } from './llm-api.ts';
-export type { StreamDeltaCallback } from './llm-stream.ts';
+export type { APIFormat, LLMChatMessage, LLMConfig, Provider, ReasoningEffort } from './llm-api.ts';
+export type { StreamDeltaCallback, StreamProgressCallback, StreamProgressEvent } from './llm-stream.ts';
 
 export interface LLMModel { id: string; name: string; }
 export interface LLMUsage { inputTokens?: number; outputTokens?: number; }
@@ -33,10 +33,12 @@ export const PROVIDER_LABELS: Record<Provider, string> = {
 let _config: LLMConfig | null = null;
 let _defaultSignal: AbortSignal | undefined;
 let _generationResults: LLMResult[] = [];
+let _progressListener: StreamProgressCallback | undefined;
 
 // The UI allows only one generation at a time. Legacy helpers inherit its signal
 // so existing function signatures remain compatible while Stop cancels all fetches.
 export function setDefaultGenerationSignal(signal?: AbortSignal) { _defaultSignal = signal; }
+export function setGenerationProgressListener(listener?: StreamProgressCallback) { _progressListener = listener; }
 export function clearGenerationResults() { _generationResults = []; }
 export function consumeGenerationResults(): GenerationBatchMeta {
   const results = _generationResults;
@@ -74,6 +76,33 @@ export function loadLLMConfig(): LLMConfig | null {
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' ? value as Record<string, unknown> : {};
 
+const GENERATE_TIMEOUT_MS = 600_000;
+const MODELS_TIMEOUT_MS = 30_000;
+const GENERATE_TIMEOUT_MESSAGE = '等待模型响应超时（已超过 10 分钟）。如果使用了推理模型或高思考强度，建议在「AI 接口」中调低思考强度、换用更快模型或稍后重试。';
+
+export function isTimeoutError(error: unknown, timeout?: AbortSignal): boolean {
+  if (timeout?.aborted) return true;
+  if (error instanceof Error) {
+    return error.name === 'TimeoutError' || /signal timed out/i.test(error.message);
+  }
+  return false;
+}
+
+export function formatStreamOrBodyError(
+  error: unknown,
+  options: { signal?: AbortSignal; timeout?: AbortSignal; apiKey: string },
+): Error {
+  if (options.signal?.aborted) {
+    const reason = options.signal.reason;
+    return reason instanceof Error ? reason : new DOMException('生成已停止', 'AbortError');
+  }
+  if (isTimeoutError(error, options.timeout)) {
+    return new Error(GENERATE_TIMEOUT_MESSAGE);
+  }
+  const detail = error instanceof Error ? error.message : '流式请求失败';
+  return new Error(detail.split(options.apiKey.trim()).join('[密钥已隐藏]').slice(0, 400));
+}
+
 async function request(
   config: LLMConfig,
   operation: LLMOperation,
@@ -83,7 +112,10 @@ async function request(
 ) {
   const upstream = buildLLMRequest(config, operation, input);
   const useProxy = import.meta.env?.DEV === true;
-  const timeout = AbortSignal.timeout(operation === 'models' ? 30000 : 180000);
+  const timeout = AbortSignal.timeout(operation === 'models' ? MODELS_TIMEOUT_MS : GENERATE_TIMEOUT_MS);
+  if (operation === 'generate') {
+    _progressListener?.({ phase: 'waiting', chars: 0, reasoningChars: 0 });
+  }
   let response: Response;
   try {
     response = await fetch(useProxy ? '/api/llm' : upstream.url, {
@@ -94,20 +126,23 @@ async function request(
     });
   } catch (error) {
     if (signal?.aborted) throw error;
-    if (timeout.aborted) throw new Error('请求超时，请稍后重试或检查接口服务状态');
+    if (isTimeoutError(error, timeout)) throw new Error(GENERATE_TIMEOUT_MESSAGE);
     throw new Error(useProxy
       ? '无法连接本地代理，请确认开发服务器仍在运行，并重启 npm run dev 后再试'
       : '无法连接 AI 接口，请检查网络、HTTPS 地址及服务端跨域（CORS）配置；本机运行请使用 npm run dev');
   }
   if (response.ok && response.headers.get('content-type')?.includes('text/event-stream')) {
-    try { return await readLLMStream(response, onDelta); }
+    try { return await readLLMStream(response, onDelta, _progressListener); }
     catch (error) {
-      if (signal?.aborted) throw signal.reason ?? new DOMException('生成已停止', 'AbortError');
-      const detail = error instanceof Error ? error.message : '流式请求失败';
-      throw new Error(detail.split(config.apiKey.trim()).join('[密钥已隐藏]').slice(0, 400));
+      throw formatStreamOrBodyError(error, { signal, timeout, apiKey: config.apiKey });
     }
   }
-  const text = await response.text();
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (error) {
+    throw formatStreamOrBodyError(error, { signal, timeout, apiKey: config.apiKey });
+  }
   let data: Record<string, unknown> = {};
   try { data = object(JSON.parse(text)); }
   catch {
@@ -158,15 +193,14 @@ function normalizeFinishReason(value: unknown): LLMResult['finishReason'] {
   return 'other';
 }
 
-async function generate(
+async function generateWithInput(
   config: LLMConfig,
-  prompt: string,
-  maxTokens: number,
+  input: GenerationInput,
   signal?: AbortSignal,
   onDelta?: StreamDeltaCallback,
 ): Promise<LLMResult> {
   const started = performance.now();
-  const data = await request(config, 'generate', { prompt, maxTokens }, signal, onDelta);
+  const data = await request(config, 'generate', input, signal, onDelta);
   let content: unknown;
   let finishReason: LLMResult['finishReason'];
   if (config.provider === 'gemini') {
@@ -206,6 +240,16 @@ async function generate(
   };
 }
 
+async function generate(
+  config: LLMConfig,
+  prompt: string,
+  maxTokens: number,
+  signal?: AbortSignal,
+  onDelta?: StreamDeltaCallback,
+): Promise<LLMResult> {
+  return generateWithInput(config, { prompt, maxTokens }, signal, onDelta);
+}
+
 export async function testConnection(config: LLMConfig, signal?: AbortSignal): Promise<{ latencyMs: number; preview: string }> {
   const started = performance.now();
   const timeout = AbortSignal.timeout(30000);
@@ -242,4 +286,43 @@ export async function gen(
   onDelta?: StreamDeltaCallback,
 ): Promise<string> {
   return (await genWithMeta(prompt, maxTokens, signal, onDelta)).text;
+}
+
+export async function genChatWithMeta(
+  messages: LLMChatMessage[],
+  options?: {
+    systemPrompt?: string;
+    maxTokens?: number;
+    signal?: AbortSignal;
+    onDelta?: StreamDeltaCallback;
+  },
+): Promise<LLMResult> {
+  if (!_config) throw new Error('请先配置 AI API');
+  const maxTokens = options?.maxTokens ?? 4096;
+  const inherited = options?.signal ?? _defaultSignal;
+  const result = await generateWithInput(
+    _config,
+    { messages, systemPrompt: options?.systemPrompt, maxTokens },
+    inherited,
+    options?.onDelta,
+  );
+  _generationResults.push(result);
+  const promptText = [
+    options?.systemPrompt ?? '',
+    ...messages.map(message => `${message.role}:${message.content}`),
+  ].join('\n');
+  tokenUsageCalibration.record(promptText, result.usage?.inputTokens);
+  return result;
+}
+
+export async function genChat(
+  messages: LLMChatMessage[],
+  options?: {
+    systemPrompt?: string;
+    maxTokens?: number;
+    signal?: AbortSignal;
+    onDelta?: StreamDeltaCallback;
+  },
+): Promise<string> {
+  return (await genChatWithMeta(messages, options)).text;
 }

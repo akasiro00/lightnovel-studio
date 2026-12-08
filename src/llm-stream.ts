@@ -1,14 +1,24 @@
 export type StreamDeltaCallback = (delta: string, accumulated: string) => void;
 
+export interface StreamProgressEvent {
+  phase: 'waiting' | 'reasoning' | 'streaming';
+  chars: number;
+  reasoningChars: number;
+  preview?: string;
+}
+
+export type StreamProgressCallback = (event: StreamProgressEvent) => void;
+
 // 仅收集最终正文；推理事件和工具事件不会混入小说或JSON结果。
 export async function readLLMStream(
   response: Response,
   onDelta?: StreamDeltaCallback,
+  onProgress?: StreamProgressCallback,
 ): Promise<Record<string, unknown>> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('接口没有返回响应内容');
   const decoder = new TextDecoder();
-  let buffer = '', content = '', bytes = 0;
+  let buffer = '', content = '', bytes = 0, reasoningChars = 0;
   let completed = false, result: Record<string, unknown> | undefined;
   let usage: Record<string, unknown> | undefined;
   let finishReason: unknown;
@@ -21,9 +31,15 @@ export async function readLLMStream(
     if (value.error || value.type === 'error') throw new Error(value.error?.message || value.message || '流式生成失败');
     if (value.type === 'response.failed') throw new Error(value.response?.error?.message || '模型生成失败');
     if (value.type === 'response.incomplete') throw new Error('模型输出不完整或被截断，请降低思考强度或增加输出额度后重试');
+    if ((value.type === 'response.reasoning_summary_text.delta' || value.type === 'response.reasoning_text.delta')
+      && typeof value.delta === 'string' && value.delta.length > 0) {
+      reasoningChars += value.delta.length;
+      onProgress?.({ phase: 'reasoning', chars: content.length, reasoningChars });
+    }
     if (value.type === 'response.output_text.delta' && typeof value.delta === 'string' && value.delta.length > 0) {
       content += value.delta;
       onDelta?.(value.delta, content);
+      onProgress?.({ phase: 'streaming', chars: content.length, reasoningChars, preview: content.slice(-80) });
     }
     if (value.type === 'response.completed') {
       result = value.response;
@@ -33,9 +49,17 @@ export async function readLLMStream(
     }
     if (value.usage && typeof value.usage === 'object') usage = value.usage;
     for (const choice of Array.isArray(value.choices) ? value.choices : []) {
+      const reasoningChunk = typeof choice.delta?.reasoning_content === 'string'
+        ? choice.delta.reasoning_content
+        : (typeof choice.delta?.reasoning === 'string' ? choice.delta.reasoning : '');
+      if (reasoningChunk.length > 0) {
+        reasoningChars += reasoningChunk.length;
+        onProgress?.({ phase: 'reasoning', chars: content.length, reasoningChars });
+      }
       if (typeof choice.delta?.content === 'string' && choice.delta.content.length > 0) {
         content += choice.delta.content;
         onDelta?.(choice.delta.content, content);
+        onProgress?.({ phase: 'streaming', chars: content.length, reasoningChars, preview: content.slice(-80) });
       }
       if (choice.finish_reason) finishReason = choice.finish_reason;
       if (choice.finish_reason === 'length') throw new Error('模型输出被截断，请降低思考强度或增加输出额度后重试');

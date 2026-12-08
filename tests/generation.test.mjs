@@ -97,3 +97,116 @@ test('rewriteSelection validates non-empty selection, supports zh/ja prompts, an
   assert.match(seen[1], /改稿指示/);
   assert.match(seen[1], /元の文/);
 });
+
+test('extractJSON strips <think> blocks, repairs trailing commas and unescaped newlines inside strings', async () => {
+  const { extractJSON } = await loadGeneration(async () => '');
+
+  const withThinkAndComma = `<think>分析一下世界观设定...\n先输出推理过程。</think>
+这里附上设计结果：
+\`\`\`json
+{
+  "overview": "第一行描述
+第二行描述",
+  "era": "蒸汽时代",
+}
+\`\`\`
+以上。`;
+  const parsed = extractJSON(withThinkAndComma);
+  assert.equal(parsed.overview, '第一行描述\n第二行描述');
+  assert.equal(parsed.era, '蒸汽时代');
+
+  const unclosedThink = `<think>模型思考中，意外把 JSON 写在了未闭合标签里
+{"title":"第一卷","outline":"冲突升级"}`;
+  assert.deepEqual(extractJSON(unclosedThink), { title: '第一卷', outline: '冲突升级' });
+
+  assert.throws(() => extractJSON('<think>只有思考</think>这里没有大括号'), /原始片段/);
+});
+
+test('generateWorld repairs malformed JSON once and coerces array/missing fields cleanly', async () => {
+  let calls = 0;
+  const { generateWorld } = await loadGeneration(async prompt => {
+    calls++;
+    if (calls === 1) return '抱歉，先给你看一段非 JSON 介绍：这是一个浮空城世界。';
+    assert.match(prompt, /修复并转换为严格合法的 JSON/);
+    return JSON.stringify({
+      overview: '漂浮在云海之上的炼金都市群。',
+      geography: ['浮空王都', '下层矿坑', '迷雾航道'],
+      constraints: ['手机', '电脑'],
+    });
+  });
+
+  const world = await generateWorld('浮空城冒险', '奇幻', 'zh');
+  assert.equal(calls, 2);
+  assert.equal(world.overview, '漂浮在云海之上的炼金都市群。');
+  assert.equal(world.geography, '浮空王都\n下层矿坑\n迷雾航道');
+  assert.equal(world.constraints, '手机、电脑');
+  assert.equal(world.notes, '');
+});
+
+test('generateCharacterCast unwraps wrapper objects, normalizes arrays, and falls back unknown roles', async () => {
+  const { generateCharacterCast } = await loadGeneration(async () => JSON.stringify({
+    characters: [
+      {
+        name: '艾琳',
+        role: '女主角',
+        personalityKeywords: ['冷静', '傲娇', '毒舌'],
+        motivation: '寻回哥哥',
+      },
+      {
+        name: '卡恩',
+        role: '导师',
+        personalityKeywords: '沉稳、神秘',
+      },
+    ],
+  }));
+
+  const cast = await generateCharacterCast('浮空城', { overview: '云海', era: '蒸汽' }, 2, 'zh');
+  assert.equal(cast.length, 2);
+  assert.equal(cast[0].role, '女主');
+  assert.equal(cast[0].personalityKeywords, '冷静、傲娇、毒舌');
+  assert.equal(cast[1].role, '其他');
+});
+
+test('continueWriting, generateScene, generateDialogue and evaluateReaderExperience support Japanese and prompt directives', async () => {
+  const prompts = [];
+  const { continueWriting, generateScene, generateDialogue, evaluateReaderExperience } = await loadGeneration(async prompt => {
+    prompts.push(prompt);
+    return '生成されたテストテキスト';
+  });
+
+  const project = {
+    id: 'p-ja',
+    title: '星影の騎士',
+    genre: '異世界転生',
+    lang: 'ja',
+    theme: '絆と選択',
+    emotionCurve: '静→動→余韻',
+    summary: '',
+    storyOutline: '魔王討伐の裏にある真実を追う',
+    volumes: [{ id: 'v1', number: 1, title: '旅立ち', outline: '王都を出る', targetChapterCount: 5 }],
+    world: { overview: '剣と魔法の帝国', constraints: 'スマホ禁止', era: '', geography: '', organizations: '', magicSystem: '', notes: '' },
+    characters: [{
+      id: 'c1', name: 'レン', role: '主角', personalityKeywords: '冷静・皮肉屋',
+      publicFace: '無愛想', privateFace: '仲間想い', speech: '一人称は「俺」、ぶっきらぼう',
+      motivation: '妹を救う', goal: '真実の解明',
+    }],
+    chapters: [{ id: 'ch1', volumeId: 'v1', number: 1, title: '雨の夜', summary: '旅立ちの夜', scenes: [], content: '雨が降っていた。', wordCount: 8, createdAt: '' }],
+    foreshadowing: '',
+    createdAt: '',
+    updatedAt: '',
+  };
+
+  await continueWriting(project, project.chapters[0], '会話中心で', 'omniscient', undefined, undefined, undefined, '【採用文体：なろう系】');
+  await generateScene(project, '酒場での情報収集', project.chapters[0], 'omniscient', undefined, undefined, undefined, '【適用執筆スキル】組版厳守');
+  await generateDialogue(project, 'レン', '相棒を庇う', project.chapters[0], 'pov_only', undefined, undefined, '【人称・視点指定】俺');
+  await evaluateReaderExperience(project, 'テスト本文', '辛口編集者としてフックを評価');
+
+  assert.equal(prompts.length, 4);
+  assert.match(prompts[0], /あなたはプロのライトノベル作家です/);
+  assert.match(prompts[0], /【執筆スタイル・スキル指示】[\s\S]*【採用文体：なろう系】/);
+  assert.match(prompts[1], /臨場感のあるシーン本文/);
+  assert.match(prompts[1], /組版厳守/);
+  assert.match(prompts[2], /キャラクター：レン/);
+  assert.match(prompts[2], /【人称・視点指定】俺/);
+  assert.match(prompts[3], /【適用レビュー基準】[\s\S]*辛口編集者としてフックを評価/);
+});
