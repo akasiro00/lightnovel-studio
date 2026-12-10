@@ -1,8 +1,10 @@
 import { buildLLMRequest, getAPIFormat, isOpenAICompatible } from './llm-api.ts';
 import { readLLMStream, type StreamDeltaCallback, type StreamProgressCallback, type StreamProgressEvent } from './llm-stream.ts';
-import type { GenerationInput, LLMChatMessage, LLMConfig, LLMOperation, Provider } from './llm-api.ts';
+import type { GenerationInput, LLMChatMessage, LLMConfig, LLMRoutingConfig, LLMModuleKey, LLMOperation, LLMProfile, Provider } from './llm-api.ts';
+import { LLM_MODULE_META } from './llm-api.ts';
 import { tokenUsageCalibration } from './services/token-usage-calibration.ts';
-export type { APIFormat, LLMChatMessage, LLMConfig, Provider, ReasoningEffort } from './llm-api.ts';
+export type { APIFormat, LLMChatMessage, LLMConfig, LLMRoutingConfig, LLMModuleKey, LLMModuleMeta, LLMProfile, Provider, ReasoningEffort } from './llm-api.ts';
+export { LLM_MODULE_META };
 export type { StreamDeltaCallback, StreamProgressCallback, StreamProgressEvent } from './llm-stream.ts';
 
 export interface LLMModel { id: string; name: string; }
@@ -30,10 +32,214 @@ export const PROVIDER_LABELS: Record<Provider, string> = {
   custom: '自定义（OpenAI 兼容）',
 };
 
+export const LLM_PROFILES_STORAGE_KEY = 'ln_llm_profiles_v2';
+const LEGACY_LLM_STORAGE_KEY = 'ln_llm_config';
+
 let _config: LLMConfig | null = null;
 let _defaultSignal: AbortSignal | undefined;
 let _generationResults: LLMResult[] = [];
 let _progressListener: StreamProgressCallback | undefined;
+const _llmListeners = new Set<() => void>();
+
+function notifyLLMListeners() {
+  _llmListeners.forEach(listener => listener());
+}
+
+export function subscribeLLMConfig(listener: () => void): () => void {
+  _llmListeners.add(listener);
+  return () => { _llmListeners.delete(listener); };
+}
+
+function browserStorage(): Storage | undefined {
+  return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : undefined;
+}
+
+export function stripProfileMeta(profile: LLMConfig): LLMConfig {
+  return {
+    provider: profile.provider,
+    apiKey: profile.apiKey,
+    model: profile.model,
+    ...(profile.baseUrl !== undefined ? { baseUrl: profile.baseUrl } : {}),
+    ...(profile.apiFormat !== undefined ? { apiFormat: profile.apiFormat } : {}),
+    ...(profile.reasoningEffort !== undefined ? { reasoningEffort: profile.reasoningEffort } : {}),
+    ...(profile.temperature !== undefined ? { temperature: profile.temperature } : {}),
+  };
+}
+
+function makeProfileId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? `llm_${crypto.randomUUID()}`
+    : `llm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeRoutingConfig(raw: LLMRoutingConfig): LLMRoutingConfig {
+  const seen = new Set<string>();
+  const profiles: LLMProfile[] = [];
+  for (const item of raw.profiles ?? []) {
+    if (!item || typeof item.id !== 'string' || !item.id.trim() || seen.has(item.id)) continue;
+    seen.add(item.id);
+    profiles.push({
+      ...stripProfileMeta(item),
+      id: item.id.trim(),
+      name: (item.name || '').trim() || `${PROVIDER_LABELS[item.provider] ?? item.provider} (${item.model || '未选模型'})`,
+      model: item.model || DEFAULT_MODELS[item.provider],
+      ...(item.createdAt !== undefined ? { createdAt: item.createdAt } : {}),
+      ...(item.updatedAt !== undefined ? { updatedAt: item.updatedAt } : {}),
+    });
+  }
+  const defaultProfileId = raw.defaultProfileId && profiles.some(p => p.id === raw.defaultProfileId)
+    ? raw.defaultProfileId
+    : profiles[0]?.id ?? null;
+  const moduleRoutes: Partial<Record<LLMModuleKey, string>> = {};
+  for (const meta of LLM_MODULE_META) {
+    const targetId = raw.moduleRoutes?.[meta.key];
+    if (typeof targetId === 'string' && profiles.some(p => p.id === targetId)) {
+      moduleRoutes[meta.key] = targetId;
+    }
+  }
+  return { version: 2, defaultProfileId, profiles, moduleRoutes };
+}
+
+function parseLegacyLLMConfig(): LLMConfig | null {
+  try {
+    const raw = browserStorage()?.getItem(LEGACY_LLM_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LLMConfig>;
+    if (!parsed || typeof parsed !== 'object' || !parsed.provider || !parsed.apiKey) return null;
+    return stripProfileMeta({
+      provider: parsed.provider,
+      apiKey: parsed.apiKey,
+      model: parsed.model || DEFAULT_MODELS[parsed.provider],
+      baseUrl: parsed.baseUrl,
+      apiFormat: parsed.apiFormat,
+      reasoningEffort: parsed.reasoningEffort,
+      temperature: parsed.temperature,
+    });
+  } catch { return null; }
+}
+
+export function loadLLMRoutingConfig(): LLMRoutingConfig {
+  try {
+    const store = browserStorage();
+    const rawV2 = store?.getItem(LLM_PROFILES_STORAGE_KEY);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as Partial<LLMRoutingConfig>;
+      if (parsed && parsed.version === 2 && Array.isArray(parsed.profiles)) {
+        return normalizeRoutingConfig({
+          version: 2,
+          defaultProfileId: parsed.defaultProfileId ?? null,
+          profiles: parsed.profiles,
+          moduleRoutes: parsed.moduleRoutes ?? {},
+        });
+      }
+    }
+  } catch { /* 损坏的 v2 配置继续尝试兼容读取旧键 */ }
+
+  const legacy = parseLegacyLLMConfig();
+  if (legacy) {
+    const now = Date.now();
+    return {
+      version: 2,
+      defaultProfileId: 'default',
+      profiles: [{ id: 'default', name: '默认接口', ...legacy, createdAt: now, updatedAt: now }],
+      moduleRoutes: {},
+    };
+  }
+  return { version: 2, defaultProfileId: null, profiles: [], moduleRoutes: {} };
+}
+
+export function saveLLMRoutingConfig(next: LLMRoutingConfig): LLMRoutingConfig {
+  const normalized = normalizeRoutingConfig(next);
+  const store = browserStorage();
+  store?.setItem(LLM_PROFILES_STORAGE_KEY, JSON.stringify(normalized));
+  const defaultProfile = normalized.profiles.find(p => p.id === normalized.defaultProfileId) ?? normalized.profiles[0] ?? null;
+  if (defaultProfile) {
+    const plain = stripProfileMeta(defaultProfile);
+    _config = plain;
+    saveLLMConfig(plain);
+  } else {
+    _config = null;
+    if (store) {
+      if (typeof store.removeItem === 'function') store.removeItem(LEGACY_LLM_STORAGE_KEY);
+      else store.setItem(LEGACY_LLM_STORAGE_KEY, '');
+    }
+  }
+  notifyLLMListeners();
+  return normalized;
+}
+
+export function upsertLLMProfile(
+  profile: Omit<LLMProfile, 'id'> & { id?: string },
+  options?: { setAsDefault?: boolean },
+): LLMProfile {
+  const routing = loadLLMRoutingConfig();
+  const now = Date.now();
+  const existingIdx = profile.id ? routing.profiles.findIndex(p => p.id === profile.id) : -1;
+  const nextId = existingIdx >= 0 ? routing.profiles[existingIdx].id : (profile.id?.trim() || makeProfileId());
+  const nextProfile: LLMProfile = {
+    ...stripProfileMeta({ ...profile, model: profile.model || DEFAULT_MODELS[profile.provider] }),
+    id: nextId,
+    name: profile.name.trim() || `${PROVIDER_LABELS[profile.provider] ?? profile.provider} · ${profile.model || DEFAULT_MODELS[profile.provider]}`,
+    createdAt: existingIdx >= 0 ? (routing.profiles[existingIdx].createdAt ?? now) : now,
+    updatedAt: now,
+  };
+  const profiles = [...routing.profiles];
+  if (existingIdx >= 0) profiles[existingIdx] = nextProfile;
+  else profiles.push(nextProfile);
+
+  const defaultProfileId = options?.setAsDefault || !routing.defaultProfileId
+    ? nextProfile.id
+    : routing.defaultProfileId;
+  const saved = saveLLMRoutingConfig({ ...routing, profiles, defaultProfileId });
+  return saved.profiles.find(p => p.id === nextProfile.id) ?? nextProfile;
+}
+
+export function deleteLLMProfile(profileId: string): LLMRoutingConfig {
+  const routing = loadLLMRoutingConfig();
+  const profiles = routing.profiles.filter(p => p.id !== profileId);
+  return saveLLMRoutingConfig({ ...routing, profiles });
+}
+
+export function setDefaultLLMProfile(profileId: string): LLMRoutingConfig {
+  const routing = loadLLMRoutingConfig();
+  if (!routing.profiles.some(p => p.id === profileId)) return routing;
+  return saveLLMRoutingConfig({ ...routing, defaultProfileId: profileId });
+}
+
+export function setModuleLLMRoute(moduleKey: LLMModuleKey, profileId: string | null): LLMRoutingConfig {
+  const routing = loadLLMRoutingConfig();
+  const moduleRoutes = { ...routing.moduleRoutes };
+  if (profileId && routing.profiles.some(p => p.id === profileId)) {
+    moduleRoutes[moduleKey] = profileId;
+  } else {
+    delete moduleRoutes[moduleKey];
+  }
+  return saveLLMRoutingConfig({ ...routing, moduleRoutes });
+}
+
+export function resolveLLMProfile(moduleKey?: LLMModuleKey): LLMProfile | null {
+  const routing = loadLLMRoutingConfig();
+  if (routing.profiles.length > 0) {
+    const routedId = moduleKey ? routing.moduleRoutes[moduleKey] : undefined;
+    if (routedId) {
+      const routed = routing.profiles.find(p => p.id === routedId);
+      if (routed) return routed;
+    }
+    const def = routing.profiles.find(p => p.id === routing.defaultProfileId) ?? routing.profiles[0];
+    if (def) return def;
+  }
+  return null;
+}
+
+export function resolveLLMConfig(moduleKey?: LLMModuleKey): LLMConfig | null {
+  const profile = resolveLLMProfile(moduleKey);
+  if (profile) return stripProfileMeta(profile);
+  return _config ? stripProfileMeta(_config) : null;
+}
+
+export function hasConfiguredLLM(): boolean {
+  return resolveLLMConfig() !== null;
+}
 
 // The UI allows only one generation at a time. Legacy helpers inherit its signal
 // so existing function signatures remain compatible while Stop cancels all fetches.
@@ -56,21 +262,60 @@ export function consumeGenerationResults(): GenerationBatchMeta {
 }
 
 export function initLLM(config: LLMConfig) {
-  _config = { ...config, model: config.model || DEFAULT_MODELS[config.provider] };
-  saveLLMConfig(_config);
+  const clean = stripProfileMeta({ ...config, model: config.model || DEFAULT_MODELS[config.provider] });
+  _config = clean;
+  saveLLMConfig(clean);
+  const store = browserStorage();
+  if (store) {
+    let routing: LLMRoutingConfig | null = null;
+    try {
+      const rawV2 = store.getItem(LLM_PROFILES_STORAGE_KEY);
+      if (rawV2) {
+        const parsed = JSON.parse(rawV2) as Partial<LLMRoutingConfig>;
+        if (parsed && parsed.version === 2 && Array.isArray(parsed.profiles)) {
+          routing = normalizeRoutingConfig({
+            version: 2,
+            defaultProfileId: parsed.defaultProfileId ?? null,
+            profiles: parsed.profiles,
+            moduleRoutes: parsed.moduleRoutes ?? {},
+          });
+        }
+      }
+    } catch { routing = null; }
+    const now = Date.now();
+    if (!routing || routing.profiles.length === 0) {
+      store.setItem(LLM_PROFILES_STORAGE_KEY, JSON.stringify({
+        version: 2,
+        defaultProfileId: 'default',
+        profiles: [{ id: 'default', name: '默认接口', ...clean, createdAt: now, updatedAt: now }],
+        moduleRoutes: {},
+      } satisfies LLMRoutingConfig));
+    } else {
+      const targetId = routing.defaultProfileId ?? routing.profiles[0].id;
+      const updatedProfiles = routing.profiles.map(item => (
+        item.id === targetId ? { ...item, ...clean, updatedAt: now } : item
+      ));
+      store.setItem(LLM_PROFILES_STORAGE_KEY, JSON.stringify({
+        ...routing,
+        defaultProfileId: targetId,
+        profiles: updatedProfiles,
+      } satisfies LLMRoutingConfig));
+    }
+  }
+  notifyLLMListeners();
 }
 
 export function getConfig(): LLMConfig | null { return _config; }
 
 export function saveLLMConfig(config: LLMConfig) {
-  localStorage.setItem('ln_llm_config', JSON.stringify(config));
+  browserStorage()?.setItem(LEGACY_LLM_STORAGE_KEY, JSON.stringify(stripProfileMeta(config)));
 }
 
 export function loadLLMConfig(): LLMConfig | null {
-  try {
-    const raw = localStorage.getItem('ln_llm_config');
-    return raw ? JSON.parse(raw) : null;
-  } catch { return null; }
+  const routing = loadLLMRoutingConfig();
+  const def = routing.profiles.find(p => p.id === routing.defaultProfileId) ?? routing.profiles[0];
+  if (def) return stripProfileMeta(def);
+  return parseLegacyLLMConfig();
 }
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -270,10 +515,12 @@ export async function genWithMeta(
   maxTokens = 4096,
   signal?: AbortSignal,
   onDelta?: StreamDeltaCallback,
+  moduleKey?: LLMModuleKey,
 ): Promise<LLMResult> {
-  if (!_config) throw new Error('请先配置 AI API');
+  const activeConfig = resolveLLMConfig(moduleKey);
+  if (!activeConfig) throw new Error('请先配置 AI API');
   const inherited = signal ?? _defaultSignal;
-  const result = await generate(_config, prompt, maxTokens, inherited, onDelta);
+  const result = await generate(activeConfig, prompt, maxTokens, inherited, onDelta);
   _generationResults.push(result);
   tokenUsageCalibration.record(prompt, result.usage?.inputTokens);
   return result;
@@ -284,8 +531,9 @@ export async function gen(
   maxTokens = 4096,
   signal?: AbortSignal,
   onDelta?: StreamDeltaCallback,
+  moduleKey?: LLMModuleKey,
 ): Promise<string> {
-  return (await genWithMeta(prompt, maxTokens, signal, onDelta)).text;
+  return (await genWithMeta(prompt, maxTokens, signal, onDelta, moduleKey)).text;
 }
 
 export async function genChatWithMeta(
@@ -295,13 +543,15 @@ export async function genChatWithMeta(
     maxTokens?: number;
     signal?: AbortSignal;
     onDelta?: StreamDeltaCallback;
+    moduleKey?: LLMModuleKey;
   },
 ): Promise<LLMResult> {
-  if (!_config) throw new Error('请先配置 AI API');
+  const activeConfig = resolveLLMConfig(options?.moduleKey);
+  if (!activeConfig) throw new Error('请先配置 AI API');
   const maxTokens = options?.maxTokens ?? 4096;
   const inherited = options?.signal ?? _defaultSignal;
   const result = await generateWithInput(
-    _config,
+    activeConfig,
     { messages, systemPrompt: options?.systemPrompt, maxTokens },
     inherited,
     options?.onDelta,
@@ -322,6 +572,7 @@ export async function genChat(
     maxTokens?: number;
     signal?: AbortSignal;
     onDelta?: StreamDeltaCallback;
+    moduleKey?: LLMModuleKey;
   },
 ): Promise<string> {
   return (await genChatWithMeta(messages, options)).text;

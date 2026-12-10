@@ -500,7 +500,7 @@ export async function stageChatApplication(params: {
     const chapter = project.chapters.find(c => c.id === target.chapterId);
     if (!chapter) throw new Error('目标章节不存在');
     const prompt = buildExtractionPrompt(project, transcript, target, extraNote);
-    const raw = await gen(prompt, 4096, signal, onDelta);
+    const raw = await gen(prompt, 4096, signal, onDelta, 'chat');
     const generatedText = raw.trim();
     if (!generatedText) throw new Error('AI 未生成有效正文');
     const fullContent = target.kind === 'chapter_replace'
@@ -526,7 +526,7 @@ export async function stageChatApplication(params: {
   }
 
   const prompt = buildExtractionPrompt(project, transcript, target, extraNote);
-  const raw = await gen(prompt, 4096, signal, onDelta);
+  const raw = await gen(prompt, 4096, signal, onDelta, 'chat');
   const parsedPatch = extractJSON(raw);
   const { nextProject, summary, diffs } = applyChatPatchToProject(project, target, parsedPatch);
   const targetId = target.kind === 'character_update'

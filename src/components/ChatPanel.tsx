@@ -22,6 +22,7 @@ import {
 } from '../database/chat-store';
 import { genChat } from '../llm';
 import { useAIActivity } from './AIActivity';
+import ModuleModelPicker from './ModuleModelPicker';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { candidateService } from '../services/candidate-service';
 import { createChapterContentCandidate } from '../services/ai-candidate-helpers';
@@ -203,6 +204,7 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
         maxTokens: 4096,
         signal: release.signal,
         onDelta: (_delta, accumulated) => setStreamingReply(accumulated),
+        moduleKey: 'chat',
       });
       const assistantMessage: ChatMessageRecord = {
         id: crypto.randomUUID(),
@@ -476,14 +478,17 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
             )}
           </div>
 
-          <button
-            onClick={() => openApplyModal()}
-            disabled={!activeSession?.messages.some(m => m.role === 'assistant') || sending}
-            className="btn-primary"
-            style={{ fontSize: 12, padding: '6px 12px', opacity: !activeSession?.messages.some(m => m.role === 'assistant') ? 0.5 : 1 }}
-          >
-            <Sparkles size={13} /> 应用讨论结果
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <ModuleModelPicker moduleKey="chat" compact />
+            <button
+              onClick={() => openApplyModal()}
+              disabled={!activeSession?.messages.some(m => m.role === 'assistant') || sending}
+              className="btn-primary"
+              style={{ fontSize: 12, padding: '6px 12px', opacity: !activeSession?.messages.some(m => m.role === 'assistant') ? 0.5 : 1 }}
+            >
+              <Sparkles size={13} /> 应用讨论结果
+            </button>
+          </div>
         </div>
 
         {/* 消息流 */}

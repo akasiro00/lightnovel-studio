@@ -296,3 +296,84 @@ test('readLLMStream reports reasoning and streaming progress separately without 
   assert.equal(progressEvents[3].phase, 'streaming');
   assert.equal(progressEvents[3].chars, 5);
 });
+
+test('multi-profile configuration migrates legacy config, routes calls per module, strips metadata, and falls back cleanly', async () => {
+  const memory = new Map();
+  const previous = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: key => memory.get(key) ?? null,
+    setItem: (key, value) => memory.set(key, value),
+    removeItem: key => memory.delete(key),
+  };
+  try {
+    // 1. 旧版 ln_llm_config 自动迁移到 v2 多配置结构
+    const legacy = { ...config(), model: 'legacy-model', apiFormat: 'chat-completions' };
+    memory.set('ln_llm_config', JSON.stringify(legacy));
+    const migrated = llm.loadLLMRoutingConfig();
+    assert.equal(migrated.profiles.length, 1);
+    assert.equal(migrated.profiles[0].model, 'legacy-model');
+    assert.equal(migrated.defaultProfileId, migrated.profiles[0].id);
+
+    // 2. 同提供商创建 3 个自定义用处接口并绑定不同模块
+    const pWrite = llm.upsertLLMProfile({
+      name: '写作正文A',
+      provider: 'custom',
+      baseUrl: `${baseUrl}/route-write/v1`,
+      apiKey: 'test-key',
+      model: 'model-write',
+      apiFormat: 'chat-completions',
+    }, { setAsDefault: true });
+    const pReview = llm.upsertLLMProfile({
+      name: '审查校对B',
+      provider: 'custom',
+      baseUrl: `${baseUrl}/route-review/v1`,
+      apiKey: 'test-key',
+      model: 'model-review',
+      apiFormat: 'responses',
+    });
+    const pDeai = llm.upsertLLMProfile({
+      name: '去AI味C',
+      provider: 'custom',
+      baseUrl: `${baseUrl}/route-deai/v1`,
+      apiKey: 'test-key',
+      model: 'model-deai',
+      apiFormat: 'chat-completions',
+    });
+    llm.deleteLLMProfile(migrated.profiles[0].id);
+
+    llm.setModuleLLMRoute('writing', pWrite.id);
+    llm.setModuleLLMRoute('review', pReview.id);
+    llm.setModuleLLMRoute('deai', pDeai.id);
+
+    // 代理 / 请求载体不含 id/name 元数据
+    const resolvedWrite = llm.resolveLLMConfig('writing');
+    assert.equal('id' in resolvedWrite, false);
+    assert.equal('name' in resolvedWrite, false);
+
+    // 3. 分别按模块发起请求，验证各自命中对应路径与模型
+    await llm.gen('write chapter', 2048, undefined, undefined, 'writing');
+    assert.equal(requests.at(-1).path, '/route-write/v1/chat/completions');
+    assert.equal(requests.at(-1).body.model, 'model-write');
+
+    await llm.gen('review chapter', 2048, undefined, undefined, 'review');
+    assert.equal(requests.at(-1).path, '/route-review/v1/responses');
+    assert.equal(requests.at(-1).body.model, 'model-review');
+
+    await llm.gen('deai polish', 2048, undefined, undefined, 'deai');
+    assert.equal(requests.at(-1).path, '/route-deai/v1/chat/completions');
+    assert.equal(requests.at(-1).body.model, 'model-deai');
+
+    // 未绑定模块跟随默认接口（writing = pWrite）
+    await llm.genChat([{ role: 'user', content: '聊聊设定' }], { maxTokens: 1024, moduleKey: 'chat' });
+    assert.equal(requests.at(-1).path, '/route-write/v1/chat/completions');
+    assert.equal(requests.at(-1).body.model, 'model-write');
+
+    // 4. 删除已绑定模块接口后自动回退到默认接口
+    llm.deleteLLMProfile(pReview.id);
+    await llm.gen('review again', 2048, undefined, undefined, 'review');
+    assert.equal(requests.at(-1).path, '/route-write/v1/chat/completions');
+    assert.equal(requests.at(-1).body.model, 'model-write');
+  } finally {
+    globalThis.localStorage = previous;
+  }
+});

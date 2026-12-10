@@ -12,6 +12,38 @@ export interface LLMConfig {
   temperature?: number;
 }
 
+export type LLMModuleKey = 'writing' | 'review' | 'deai' | 'planning' | 'memory' | 'chat' | 'analysis';
+
+export interface LLMProfile extends LLMConfig {
+  id: string;
+  name: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface LLMRoutingConfig {
+  version: 2;
+  defaultProfileId: string | null;
+  profiles: LLMProfile[];
+  moduleRoutes: Partial<Record<LLMModuleKey, string>>;
+}
+
+export interface LLMModuleMeta {
+  key: LLMModuleKey;
+  label: string;
+  description: string;
+}
+
+export const LLM_MODULE_META: LLMModuleMeta[] = [
+  { key: 'writing', label: '写作正文', description: '章节正文生成、续写、场景展开、对话生成与选区改写' },
+  { key: 'review', label: '推敲与审查', description: '整合性校验、连续性审查、读者视角体验评估' },
+  { key: 'deai', label: '去 AI 味精修', description: '写作台与推敲页局部/整章去 AI 味润色' },
+  { key: 'planning', label: '构思与大纲规划', description: '世界观设定、角色群、总纲、分卷卷纲、章纲与场景规划' },
+  { key: 'memory', label: '记忆提取与审计', description: '章节记忆提案提取与记忆冲突 AI 审计' },
+  { key: 'chat', label: 'AI 创作顾问对话', description: '顾问对话交流与对话沉淀设定' },
+  { key: 'analysis', label: '已有稿件反向分析', description: '中途导入小说自动拆解并反推总纲、世界观与角色' },
+];
+
 export type LLMOperation = 'models' | 'generate';
 export interface LLMChatMessage {
   role: 'user' | 'assistant';
