@@ -1,5 +1,12 @@
 export type View = 'workshop' | 'chat' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'prompts' | 'memory' | 'candidates' | 'context' | 'settings';
 export type Lang = 'zh' | 'ja';
+export type WritingMode = 'bunko' | 'web';
+
+export interface WebSerialConfig {
+  episodeTargetLength?: number;
+  rollingCount?: number;
+  finaleUnlocked?: boolean;
+}
 
 export type VersionReason =
   | 'manual_snapshot' | 'auto_checkpoint' | 'before_ai_rewrite'
@@ -89,6 +96,8 @@ export interface Scene {
   locationEntityId?: string;
   timelineId?: string;
   storyOrder?: number;
+  targetLength?: number;
+  drafted?: boolean;
 }
 
 export interface Chapter {
@@ -137,6 +146,9 @@ export interface Project {
   emotionCurve: string;
   targetLength: string;
   targetChapterCount?: number;
+  writingMode?: WritingMode;
+  chapterTargetLength?: number;
+  webSerial?: WebSerialConfig;
   world: WorldBuilding;
   characters: Character[];
   chapters: Chapter[];

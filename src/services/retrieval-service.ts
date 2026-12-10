@@ -15,6 +15,7 @@ interface ParagraphDocument extends SourceExcerpt {
   entityIds: string[];
   timelineId?: string;
   storyOrder?: number;
+  chapterNumber?: number;
 }
 
 interface ProjectIndex {
@@ -31,6 +32,8 @@ export interface ExcerptSearchRequest {
   limit?: number;
   entityIds?: ID[];
   storyTime?: StoryTime;
+  strictStoryTimeCutoff?: boolean;
+  cutoffChapterNumber?: number;
 }
 
 export interface ScoredExcerpt extends SourceExcerpt {
@@ -75,7 +78,7 @@ function createIndex(lang: 'zh' | 'ja'): ProjectIndex {
       storeFields: [
         'projectId', 'recordType', 'text', 'chapterId', 'chapterTitle', 'sceneId',
         'documentVersionId', 'paragraphIndex', 'startOffset', 'endOffset', 'entityIds',
-        'timelineId', 'storyOrder',
+        'timelineId', 'storyOrder', 'chapterNumber',
       ],
       tokenize,
       processTerm: term => term.toLowerCase(),
@@ -133,6 +136,7 @@ export class RetrievalService {
         version,
         entities.map(entity => ({ id: entity.id, names: [entity.canonicalName, ...entity.aliases] })),
         scene?.timelineId && scene.storyOrder !== undefined ? { timelineId: scene.timelineId, storyOrder: scene.storyOrder } : undefined,
+        chapter.viewNumber ?? (chapter.order + 1),
       );
     }
     this.indexes.set(projectId, state);
@@ -145,6 +149,7 @@ export class RetrievalService {
     version: DocumentVersion,
     entities: Array<{ id: string; names: string[] }>,
     storyTime?: { timelineId: string; storyOrder: number },
+    chapterNumber?: number,
   ): void {
     const ids = new Set<string>();
     const documents = splitParagraphs(version.content).map(paragraph => {
@@ -165,6 +170,7 @@ export class RetrievalService {
         entityIds: entities.filter(entity => entity.names.some(name => name && paragraph.text.includes(name))).map(entity => entity.id),
         timelineId: storyTime?.timelineId,
         storyOrder: storyTime?.storyOrder,
+        chapterNumber,
       };
     });
     if (documents.length) state.index.addAll(documents);
@@ -207,6 +213,7 @@ export class RetrievalService {
       scene?.projectId === projectId && scene.timelineId && scene.storyOrder !== undefined
         ? { timelineId: scene.timelineId, storyOrder: scene.storyOrder }
         : undefined,
+      chapter.viewNumber ?? (chapter.order + 1),
     );
   }
 
@@ -229,6 +236,23 @@ export class RetrievalService {
     for (const result of raw) {
       const document = state.documents.get(String(result.id));
       if (!document || document.projectId !== request.projectId) continue;
+      if (request.strictStoryTimeCutoff) {
+        if (
+          request.storyTime
+          && document.timelineId === request.storyTime.timelineId
+          && document.storyOrder !== undefined
+          && document.storyOrder > request.storyTime.order
+        ) {
+          continue;
+        }
+        if (
+          request.cutoffChapterNumber !== undefined
+          && document.chapterNumber !== undefined
+          && document.chapterNumber > request.cutoffChapterNumber
+        ) {
+          continue;
+        }
+      }
       const entityOverlap = requestedEntities.size
         ? document.entityIds.filter(entityId => requestedEntities.has(entityId)).length / requestedEntities.size
         : 0;

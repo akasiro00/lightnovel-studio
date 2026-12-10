@@ -42,6 +42,10 @@ export default function ContextDebugger({ projectId, initialPack, onNavigateSour
   const [participantIds, setParticipantIds] = useState<Set<string>>(new Set());
   const [instruction, setInstruction] = useState('');
   const [disclosure, setDisclosure] = useState<ContextRequest['disclosure']>('pov_plus_tagged');
+  const [timelineId, setTimelineId] = useState('main');
+  const [storyOrderText, setStoryOrderText] = useState('');
+  const [cutoffChapterText, setCutoffChapterText] = useState('');
+  const [isFlashback, setIsFlashback] = useState(false);
   const [tokenBudget, setTokenBudget] = useState(6000);
   const [reserveForOutput, setReserveForOutput] = useState(1800);
   const [settings, setSettings] = useState(contextDebugHistory.getSettings());
@@ -71,10 +75,15 @@ export default function ContextDebugger({ projectId, initialPack, onNavigateSour
     setBusy(true);
     setError('');
     try {
+      const parsedOrder = storyOrderText.trim() !== '' ? Number(storyOrderText) : NaN;
+      const parsedCutoffChapter = cutoffChapterText.trim() !== '' ? Number(cutoffChapterText) : NaN;
       const request: ContextRequest = {
         projectId, taskType, chapterId: chapterId || undefined, povEntityId: povEntityId || undefined,
         participantEntityIds: [...participantIds], userInstruction: instruction.trim(), tokenBudget,
         reserveForOutput, disclosure,
+        storyTime: Number.isFinite(parsedOrder) ? { timelineId: timelineId.trim() || 'main', order: Math.trunc(parsedOrder) } : undefined,
+        isFlashback: isFlashback || undefined,
+        cutoffChapterNumber: Number.isFinite(parsedCutoffChapter) ? Math.trunc(parsedCutoffChapter) : undefined,
       };
       const next = await session.runExclusive(async () => {
         await session.saveNow();
@@ -118,6 +127,17 @@ export default function ContextDebugger({ projectId, initialPack, onNavigateSour
           const next = new Set(previous); if (event.target.checked) next.add(entity.id); else next.delete(entity.id); return next;
         })} /> {entity.name}</label>) : <p className="text-xs text-stone-400">尚无角色实体</p>}</div></fieldset>
         <label className="block"><span className="text-xs font-medium text-stone-600">披露模式</span><select value={disclosure} onChange={event => setDisclosure(event.target.value as ContextRequest['disclosure'])} className="mt-1 w-full border border-stone-300 rounded px-3 py-2 text-sm bg-white"><option value="pov_only">严格限知</option><option value="pov_plus_tagged">限知 + 未知标签</option><option value="omniscient">全知</option></select></label>
+        <div className="p-3 rounded border border-stone-200 bg-stone-50/70 space-y-2">
+          <label className="flex items-center gap-2 text-xs font-medium text-stone-700 cursor-pointer">
+            <input type="checkbox" checked={isFlashback} onChange={e => setIsFlashback(e.target.checked)} />
+            <span>回忆 / 时间点截断调试</span>
+          </label>
+          <div className="grid grid-cols-3 gap-2">
+            <input aria-label="时间线" value={timelineId} onChange={e => setTimelineId(e.target.value)} placeholder="main" className="border border-stone-300 rounded px-2 py-1 text-xs bg-white" />
+            <input aria-label="故事时刻序号" type="number" value={storyOrderText} onChange={e => setStoryOrderText(e.target.value)} placeholder="时刻序号" className="border border-stone-300 rounded px-2 py-1 text-xs bg-white" />
+            <input aria-label="截止章号" type="number" value={cutoffChapterText} onChange={e => setCutoffChapterText(e.target.value)} placeholder="截止章号" className="border border-stone-300 rounded px-2 py-1 text-xs bg-white" />
+          </div>
+        </div>
         <div className="grid grid-cols-2 gap-3"><label><span className="text-xs font-medium text-stone-600">提示预算</span><input type="number" min={256} step={256} value={tokenBudget} onChange={event => setTokenBudget(Number(event.target.value))} className="mt-1 w-full border border-stone-300 rounded px-2 py-2 text-sm" /></label><label><span className="text-xs font-medium text-stone-600">输出预留</span><input type="number" min={0} step={256} value={reserveForOutput} onChange={event => setReserveForOutput(Number(event.target.value))} className="mt-1 w-full border border-stone-300 rounded px-2 py-2 text-sm" /></label></div>
         <label className="block"><span className="text-xs font-medium text-stone-600">作者指令</span><textarea value={instruction} onChange={event => setInstruction(event.target.value)} rows={4} className="mt-1 w-full border border-stone-300 rounded px-3 py-2 text-sm resize-y" placeholder="说明这次生成要完成什么" /></label>
         <button type="button" onClick={() => void build()} disabled={busy || !instruction.trim() || (disclosure !== 'omniscient' && !povEntityId)} className="btn-primary w-full justify-center text-sm"><Play size={14} /> {busy ? '构建中…' : '构建上下文'}</button>

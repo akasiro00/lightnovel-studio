@@ -74,6 +74,8 @@ export async function projectViewToRows(project: Project, now = Date.now()): Pro
         locationEntityId: extra.locationEntityId,
         timelineId: extra.timelineId,
         storyOrder: extra.storyOrder,
+        ...(extra.targetLength === undefined ? {} : { targetLength: extra.targetLength }),
+        ...(extra.drafted === undefined ? {} : { drafted: extra.drafted }),
         createdAt: timestamp((scene as Scene & { createdAt?: string }).createdAt, createdAt),
         updatedAt,
       });
@@ -125,6 +127,9 @@ export async function projectViewToRows(project: Project, now = Date.now()): Pro
         foreshadowing: project.foreshadowing,
         targetLength: project.targetLength,
         targetChapterCount: project.targetChapterCount,
+        ...(project.writingMode === undefined ? {} : { writingMode: project.writingMode }),
+        ...(project.chapterTargetLength === undefined ? {} : { chapterTargetLength: project.chapterTargetLength }),
+        ...(project.webSerial === undefined ? {} : { webSerial: structuredClone(project.webSerial) }),
       },
       world: structuredClone(project.world),
       metadata: {},
@@ -193,6 +198,8 @@ export function rowsToProjectView(rows: AggregateRows): Project {
           ...(scene.locationEntityId === undefined ? {} : { locationEntityId: scene.locationEntityId }),
           ...(scene.timelineId === undefined ? {} : { timelineId: scene.timelineId }),
           ...(scene.storyOrder === undefined ? {} : { storyOrder: scene.storyOrder }),
+          ...(scene.targetLength === undefined ? {} : { targetLength: scene.targetLength }),
+          ...(scene.drafted === undefined ? {} : { drafted: scene.drafted }),
         } as Scene));
       return {
         id: chapter.id,
@@ -232,6 +239,9 @@ export function rowsToProjectView(rows: AggregateRows): Project {
     emotionCurve: record.planning.emotionCurve,
     targetLength: record.planning.targetLength,
     targetChapterCount: record.planning.targetChapterCount,
+    ...(record.planning.writingMode === undefined ? {} : { writingMode: record.planning.writingMode }),
+    ...(record.planning.chapterTargetLength === undefined ? {} : { chapterTargetLength: record.planning.chapterTargetLength }),
+    ...(record.planning.webSerial === undefined ? {} : { webSerial: structuredClone(record.planning.webSerial) }),
     world: structuredClone(record.world),
     characters,
     chapters,

@@ -21,10 +21,19 @@ const worldSchema = z.object({
   magicSystem: z.string(), constraints: z.string(), era: z.string(), notes: z.string(),
 }).strict();
 
+const webSerialSchema = z.object({
+  episodeTargetLength: z.number().int().min(300).max(50000).optional(),
+  rollingCount: z.number().int().min(1).max(30).optional(),
+  finaleUnlocked: z.boolean().optional(),
+}).strict();
+
 const planningSchema = z.object({
   storyOutline: z.string(), theme: z.string(), emotionCurve: z.string(),
   foreshadowing: z.string(), targetLength: z.string(),
   targetChapterCount: z.number().int().nonnegative().optional(),
+  writingMode: z.enum(['bunko', 'web']).optional(),
+  chapterTargetLength: z.number().int().min(300).max(100000).optional(),
+  webSerial: webSerialSchema.optional(),
 }).strict();
 
 const statisticsSchema = z.object({
@@ -69,6 +78,7 @@ export const sceneRecordSchema = z.object({
   objective: z.string().optional(), conflict: z.string().optional(), turn: z.string().optional(),
   outcome: z.string().optional(), povEntityId: id.optional(), participantEntityIds: z.array(id).optional(),
   locationEntityId: id.optional(), timelineId: z.string().optional(), storyOrder: z.number().int().optional(),
+  targetLength: z.number().int().positive().max(50000).optional(), drafted: z.boolean().optional(),
   ...timestamps,
 }).strict();
 

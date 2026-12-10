@@ -8,10 +8,14 @@ import type {
   ContextRequest,
   ID,
   KnowledgeDisclosure,
+  PlotThread,
+  Relationship,
+  RelationshipEvent,
   RetrievalTrace,
   SourceExcerpt,
   StoryEntity,
   StoryEvent,
+  StoryTime,
   WritingTaskType,
 } from '../v2-types';
 import { retrievalService, type ScoredExcerpt } from './retrieval-service';
@@ -112,6 +116,118 @@ function knowledgeIsAvailable(record: CharacterKnowledge, request: ContextReques
   return Boolean(record.acquiredAtStoryTime
     && record.acquiredAtStoryTime.timelineId === request.storyTime.timelineId
     && record.acquiredAtStoryTime.order <= request.storyTime.order);
+}
+
+function factActiveAtTime(fact: CanonFact, time?: StoryTime): { active: boolean; reason?: string } {
+  if (!time) return { active: true };
+  if (fact.validFrom) {
+    if (fact.validFrom.timelineId !== time.timelineId) {
+      return { active: false, reason: 'storyTime：事实属于其他时间线' };
+    }
+    if (fact.validFrom.order > time.order) {
+      return { active: false, reason: 'storyTime：事实在此刻之后才生效' };
+    }
+  }
+  if (fact.validUntil) {
+    if (fact.validUntil.timelineId !== time.timelineId) {
+      return { active: false, reason: 'storyTime：事实属于其他时间线' };
+    }
+    if (fact.validUntil.order < time.order) {
+      return { active: false, reason: 'storyTime：事实在此刻之前已失效' };
+    }
+  }
+  return { active: true };
+}
+
+function eventOccurredByTime(event: StoryEvent, time?: StoryTime): boolean {
+  if (!time) return true;
+  return event.storyTime.timelineId === time.timelineId && event.storyTime.order <= time.order;
+}
+
+function resolveRelationshipAtTime(
+  relationship: Relationship,
+  relEvents: RelationshipEvent[],
+  time?: StoryTime,
+): { include: boolean; snapshot: Relationship; reason?: string } {
+  if (!time || relEvents.length === 0) {
+    if (relationship.currentStatus === 'ended') {
+      return { include: false, snapshot: relationship, reason: '关系已结束' };
+    }
+    return { include: true, snapshot: relationship };
+  }
+  const sameTimeline = relEvents
+    .filter(ev => ev.storyTime.timelineId === time.timelineId)
+    .sort((a, b) => a.storyOrder - b.storyOrder);
+  if (!sameTimeline.length) {
+    return relationship.currentStatus === 'ended'
+      ? { include: false, snapshot: relationship, reason: '关系已结束' }
+      : { include: true, snapshot: relationship };
+  }
+  const pastEvents = sameTimeline.filter(ev => ev.storyOrder <= time.order);
+  if (pastEvents.length > 0) {
+    const latest = pastEvents[pastEvents.length - 1];
+    const state = latest.afterState ?? {};
+    const statusRaw = typeof state.currentStatus === 'string'
+      ? state.currentStatus
+      : typeof state.status === 'string' ? state.status : 'active';
+    const currentStatus = (statusRaw === 'ended' || statusRaw === 'unknown' ? statusRaw : 'active') as Relationship['currentStatus'];
+    if (currentStatus === 'ended') {
+      return { include: false, snapshot: relationship, reason: 'storyTime：关系在此刻已结束' };
+    }
+    const stageRaw = typeof state.currentStage === 'string'
+      ? state.currentStage
+      : typeof state.stage === 'string' ? state.stage : relationship.currentStage;
+    const strengthRaw = typeof state.strength === 'number' ? state.strength : relationship.strength;
+    return {
+      include: true,
+      snapshot: { ...relationship, currentStage: stageRaw, currentStatus, strength: strengthRaw },
+    };
+  }
+  const firstFuture = sameTimeline[0];
+  if (firstFuture.beforeState) {
+    const state = firstFuture.beforeState;
+    const statusRaw = typeof state.currentStatus === 'string'
+      ? state.currentStatus
+      : typeof state.status === 'string' ? state.status : 'active';
+    if (statusRaw === 'ended' || statusRaw === 'none') {
+      return { include: false, snapshot: relationship, reason: 'storyTime：关系在此时刻尚未建立' };
+    }
+    const currentStatus = (statusRaw === 'unknown' ? 'unknown' : 'active') as Relationship['currentStatus'];
+    const stageRaw = typeof state.currentStage === 'string'
+      ? state.currentStage
+      : typeof state.stage === 'string' ? state.stage : undefined;
+    const strengthRaw = typeof state.strength === 'number' ? state.strength : undefined;
+    return {
+      include: true,
+      snapshot: { ...relationship, currentStage: stageRaw, currentStatus, strength: strengthRaw },
+    };
+  }
+  return { include: false, snapshot: relationship, reason: 'storyTime：关系在此刻之后才建立' };
+}
+
+function resolvePlotThreadAtTime(
+  thread: PlotThread,
+  time?: StoryTime,
+): { include: boolean; historicalStatus: PlotThread['status']; reason?: string } {
+  if (!time) {
+    return {
+      include: ['open', 'developing'].includes(thread.status),
+      historicalStatus: thread.status,
+    };
+  }
+  if (thread.status === 'abandoned') {
+    return { include: false, historicalStatus: thread.status, reason: '剧情线已废弃' };
+  }
+  if (thread.introducedAt.timelineId !== time.timelineId || thread.introducedAt.order > time.order) {
+    return { include: false, historicalStatus: thread.status, reason: 'storyTime：伏笔在此刻之后才埋下' };
+  }
+  if (thread.status === 'resolved') {
+    if (thread.payoffAt && thread.payoffAt.timelineId === time.timelineId && thread.payoffAt.order > time.order) {
+      return { include: true, historicalStatus: 'open' };
+    }
+    return { include: false, historicalStatus: thread.status, reason: 'storyTime：伏笔在此刻之前已回收' };
+  }
+  return { include: true, historicalStatus: thread.status };
 }
 
 function privacyPrefix(disclosure: KnowledgeDisclosure, known: boolean, lang: 'zh' | 'ja'): string {
@@ -258,7 +374,7 @@ export class ContextBuilder {
     const trace: RetrievalTrace = { steps: [] };
     const dropped: ContextPack['dropped'] = [];
     const structuredStart = performance.now();
-    const [project, entityRows, facts, states, knowledge, events, relationships, threads, allSources, chapter, scene] = await Promise.all([
+    const [project, entityRows, facts, states, knowledge, events, relationships, relationshipEvents, threads, allSources, chapter, scene] = await Promise.all([
       db.projects.get(request.projectId),
       db.entities.where('projectId').equals(request.projectId).toArray(),
       db.canonFacts.where('projectId').equals(request.projectId).toArray(),
@@ -266,6 +382,7 @@ export class ContextBuilder {
       db.characterKnowledge.where('projectId').equals(request.projectId).toArray(),
       db.storyEvents.where('projectId').equals(request.projectId).toArray(),
       db.relationships.where('projectId').equals(request.projectId).toArray(),
+      db.relationshipEvents.where('projectId').equals(request.projectId).toArray(),
       db.plotThreads.where('projectId').equals(request.projectId).toArray(),
       db.memorySources.where('projectId').equals(request.projectId).toArray(),
       request.chapterId ? db.chapters.get(request.chapterId) : undefined,
@@ -293,23 +410,76 @@ export class ContextBuilder {
       if (!previous || state.storyOrder > previous.storyOrder) latestStateByCharacter.set(state.characterEntityId, state);
     }
     const confirmedStates = [...latestStateByCharacter.values()];
+    for (const entityId of requestedEntityIds) {
+      const state = latestStateByCharacter.get(entityId);
+      if (!state) continue;
+      if (state.locationEntityId && entities.has(state.locationEntityId)) {
+        relevantIds.add(state.locationEntityId);
+      }
+      for (const itemId of state.inventoryEntityIds) {
+        if (entities.has(itemId)) relevantIds.add(itemId);
+      }
+    }
     const confirmedEvents = events.filter(event => event.status === 'confirmed');
     const confirmedKnowledge = knowledge.filter(record => record.characterEntityId === request.povEntityId && knowledgeIsAvailable(record, request));
     const knownRecordIds = new Set(confirmedKnowledge.flatMap(record => [record.targetFactId, record.targetEventId].filter(Boolean) as ID[]));
 
-    const relatedFacts = confirmedFacts.filter(fact => relevantIds.has(fact.subjectEntityId) || Boolean(fact.objectEntityId && relevantIds.has(fact.objectEntityId)));
-    const relatedEvents = confirmedEvents.filter(event => event.participantEntityIds.some(id => relevantIds.has(id)) || event.locationEntityId === request.locationEntityId);
+    const candidateFacts = confirmedFacts.filter(fact => relevantIds.has(fact.subjectEntityId) || Boolean(fact.objectEntityId && relevantIds.has(fact.objectEntityId)));
+    const relatedFacts: CanonFact[] = [];
+    for (const fact of candidateFacts) {
+      const check = factActiveAtTime(fact, request.storyTime);
+      if (check.active) relatedFacts.push(fact);
+      else dropped.push({ itemId: `fact:${fact.id}`, title: `正典 · ${fact.predicate}`, tokens: estimateTokens(fact.objectValue), reason: check.reason ?? '超出故事时刻范围' });
+    }
+
+    const candidateEvents = confirmedEvents.filter(event => event.participantEntityIds.some(id => relevantIds.has(id))
+      || Boolean(event.locationEntityId && relevantIds.has(event.locationEntityId)));
+    const relatedEvents: StoryEvent[] = [];
+    for (const event of candidateEvents) {
+      if (eventOccurredByTime(event, request.storyTime)) relatedEvents.push(event);
+      else dropped.push({ itemId: `event:${event.id}`, title: `事件 · ${event.title}`, tokens: estimateTokens(event.summary), reason: 'storyTime：事件发生在此刻之后' });
+    }
     for (const event of relatedEvents) event.participantEntityIds.forEach(entityId => relevantIds.add(entityId));
+
+    const relEventsByRelId = new Map<ID, RelationshipEvent[]>();
+    for (const relEvent of relationshipEvents) {
+      const list = relEventsByRelId.get(relEvent.relationshipId) ?? [];
+      list.push(relEvent);
+      relEventsByRelId.set(relEvent.relationshipId, list);
+    }
+    const resolvedRelationships: Relationship[] = [];
     for (const relationship of relationships) {
-      if (relationship.projectId === request.projectId && (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId))) {
+      if (relationship.projectId !== request.projectId) continue;
+      const resolved = resolveRelationshipAtTime(relationship, relEventsByRelId.get(relationship.id) ?? [], request.storyTime);
+      if (!resolved.include) {
+        if (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId)) {
+          dropped.push({
+            itemId: `relationship:${relationship.id}`,
+            title: `${entityName(entities, relationship.fromEntityId)} → ${entityName(entities, relationship.toEntityId)}`,
+            tokens: estimateTokens(relationship.relationType),
+            reason: resolved.reason ?? '不在当前故事时刻',
+          });
+        }
+        continue;
+      }
+      resolvedRelationships.push(resolved.snapshot);
+      if (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId)) {
         relevantIds.add(relationship.fromEntityId);
         relevantIds.add(relationship.toEntityId);
       }
     }
     const relatedStates = confirmedStates.filter(state => relevantIds.has(state.characterEntityId));
-    const relatedRelationships = relationships.filter(relationship => relationship.currentStatus !== 'ended'
-      && (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId)));
-    const relatedThreads = threads.filter(thread => ['open', 'developing'].includes(thread.status));
+    const relatedRelationships = resolvedRelationships.filter(relationship =>
+      relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId));
+
+    const relatedThreads: Array<{ thread: PlotThread; historicalStatus: PlotThread['status'] }> = [];
+    for (const thread of threads) {
+      const resolved = resolvePlotThreadAtTime(thread, request.storyTime);
+      if (resolved.include) relatedThreads.push({ thread, historicalStatus: resolved.historicalStatus });
+      else if (resolved.reason) {
+        dropped.push({ itemId: `thread:${thread.id}`, title: `${thread.type} · ${thread.title}`, tokens: estimateTokens(thread.description), reason: resolved.reason });
+      }
+    }
     trace.steps.push({
       stage: 'structured',
       query: [...relevantIds].join(','),
@@ -349,6 +519,22 @@ export class ContextBuilder {
       id: 'pov-boundary', kind: 'hard_constraint', title: project.lang === 'ja' ? 'POV認識境界' : 'POV 知识边界', text: boundaryText,
       priority: 100, sourceIds: [], recordIds: [], knownToPov: true,
     })];
+    if (request.isFlashback) {
+      const timeLabel = storyTimeLabel(request.storyTime, project.lang);
+      const flashbackBoundaryText = project.lang === 'ja'
+        ? `回想・過去編モード（基準時刻：${timeLabel}）：回想内の人物状態・台詞・所持品・関係・知識はこの時刻までに確定した内容だけに厳密制限し、これより後の巻の展開や結末を場面内で先取りさせないこと。`
+        : `回忆/倒叙模式（时间截点：${timeLabel}）：回忆画面内人物的状态、认知、对话、关系与事件必须严格限定在此刻及之前；不得让当时角色知晓、提及或暗示此时间点之后的剧情发展。`;
+      hardConstraints.unshift(item({
+        id: 'flashback-boundary',
+        kind: 'hard_constraint',
+        title: project.lang === 'ja' ? '回想時刻境界' : '回忆时间边界',
+        text: flashbackBoundaryText,
+        priority: 100,
+        sourceIds: [],
+        recordIds: [],
+        knownToPov: true,
+      }));
+    }
     if (project.world.constraints.trim()) hardConstraints.push(item({
       id: 'world-constraints', kind: 'hard_constraint', title: project.lang === 'ja' ? '世界の制約' : '世界规则', text: project.world.constraints.trim(),
       priority: 100, sourceIds: [], recordIds: [], knownToPov: true,
@@ -396,11 +582,11 @@ export class ContextBuilder {
     })))
       .filter((entry): entry is ContextItem => Boolean(entry));
 
-    const threadItems = relatedThreads.map(thread => applyDisclosure(item({
+    const threadItems = relatedThreads.map(({ thread, historicalStatus }) => applyDisclosure(item({
       id: `thread:${thread.id}`, kind: 'plot_thread', title: `${thread.type} · ${thread.title}`,
       text: project.lang === 'ja'
-        ? `${thread.description}；状態：${thread.status}；導入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff ? `；想定回収：${thread.expectedPayoff}` : ''}`
-        : `${thread.description}；状态：${thread.status}；引入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff ? `；预期回收：${thread.expectedPayoff}` : ''}`,
+        ? `${thread.description}；状態：${historicalStatus}；導入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff && historicalStatus !== 'resolved' ? `；想定回収：${thread.expectedPayoff}` : ''}`
+        : `${thread.description}；状态：${historicalStatus}；引入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff && historicalStatus !== 'resolved' ? `；预期回收：${thread.expectedPayoff}` : ''}`,
       priority: 70, sourceIds: thread.sourceIds, recordIds: [thread.id],
     }))).filter((entry): entry is ContextItem => Boolean(entry));
 
@@ -413,6 +599,8 @@ export class ContextBuilder {
       limit: 24,
       entityIds: [...relevantIds],
       storyTime: request.storyTime,
+      strictStoryTimeCutoff: Boolean(request.storyTime || request.cutoffChapterNumber !== undefined),
+      cutoffChapterNumber: request.cutoffChapterNumber,
     }) : [];
     const includedSourceIds = new Set([
       ...hardConstraints, ...knowledgeItems, ...characterItems, ...eventItems, ...relationshipItems, ...threadItems,

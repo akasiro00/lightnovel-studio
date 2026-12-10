@@ -1,4 +1,4 @@
-import type { Character, Project as ProjectView } from './types';
+import type { Character, Project as ProjectView, WebSerialConfig, WritingMode } from './types';
 
 export type ID = string;
 export type Project = ProjectView;
@@ -26,6 +26,9 @@ export interface PlanningData {
   foreshadowing: string;
   targetLength: string;
   targetChapterCount?: number;
+  writingMode?: WritingMode;
+  chapterTargetLength?: number;
+  webSerial?: WebSerialConfig;
 }
 
 export interface ProjectStatistics {
@@ -124,6 +127,8 @@ export interface SceneRecord extends Timestamps {
   locationEntityId?: ID;
   timelineId?: string;
   storyOrder?: number;
+  targetLength?: number;
+  drafted?: boolean;
 }
 
 export type EntityType =
@@ -410,6 +415,8 @@ export interface ContextRequest {
   tokenBudget: number;
   reserveForOutput: number;
   disclosure: KnowledgeDisclosure;
+  isFlashback?: boolean;
+  cutoffChapterNumber?: number;
 }
 
 export interface ContextItem {
