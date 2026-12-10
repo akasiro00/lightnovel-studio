@@ -26,6 +26,20 @@ export interface ProjectSnapshotPayload {
   kind: 'project_snapshot';
   project: Project;
 }
+export interface BatchAcceptFailure {
+  candidateId: string;
+  taskType?: string;
+  status: 'stale' | 'failed';
+  reason: string;
+}
+export interface BatchAcceptResult {
+  accepted: AICandidate[];
+  stale: BatchAcceptFailure[];
+  failed: BatchAcceptFailure[];
+}
+export interface BatchAcceptOptions {
+  onProgress?: (progress: { completed: number; total: number; candidateId: string }) => void;
+}
 type CandidateTelemetry = Pick<CreateCandidateInput, 'modelInfo' | 'usage'>;
 
 interface ExtractedMemoryProposal {
@@ -309,6 +323,72 @@ export class CandidateService {
     }
 
     throw new Error('当前候选类型不能自动应用');
+  }
+
+  /**
+   * 串行批量接受指定作品的候选，按 createdAt 升序依次落库，避免并发事务与哈希竞态。
+   * 单条过期或失败不会中止其余候选的处理。
+   */
+  async acceptMany(
+    projectId: string,
+    candidateIds: string[],
+    options?: BatchAcceptOptions,
+  ): Promise<BatchAcceptResult> {
+    const uniqueIds = [...new Set(candidateIds)];
+    if (uniqueIds.length === 0) return { accepted: [], stale: [], failed: [] };
+
+    const records = await db.aiCandidates.bulkGet(uniqueIds);
+    const validRecords: AICandidate[] = [];
+    const invalidEntries: Array<{ candidateId: string; taskType?: string; reason: string }> = [];
+
+    uniqueIds.forEach((candidateId, index) => {
+      const record = records[index];
+      if (!record) {
+        invalidEntries.push({ candidateId, reason: '候选不存在' });
+      } else if (record.projectId !== projectId) {
+        invalidEntries.push({ candidateId, taskType: record.taskType, reason: '候选不属于当前作品' });
+      } else {
+        validRecords.push(record);
+      }
+    });
+
+    validRecords.sort((a, b) => a.createdAt - b.createdAt);
+
+    const accepted: AICandidate[] = [];
+    const stale: BatchAcceptFailure[] = [];
+    const failed: BatchAcceptFailure[] = [];
+    const total = validRecords.length + invalidEntries.length;
+    let completed = 0;
+
+    for (const record of validRecords) {
+      try {
+        accepted.push(await this.accept(record.id));
+      } catch (error) {
+        const latest = await this.get(record.id);
+        const reason = error instanceof Error ? error.message : '候选接受失败';
+        if (latest?.status === 'stale') {
+          stale.push({ candidateId: record.id, taskType: record.taskType, status: 'stale', reason });
+        } else {
+          failed.push({ candidateId: record.id, taskType: record.taskType, status: 'failed', reason });
+        }
+      } finally {
+        completed += 1;
+        options?.onProgress?.({ completed, total, candidateId: record.id });
+      }
+    }
+
+    for (const entry of invalidEntries) {
+      failed.push({
+        candidateId: entry.candidateId,
+        taskType: entry.taskType,
+        status: 'failed',
+        reason: entry.reason,
+      });
+      completed += 1;
+      options?.onProgress?.({ completed, total, candidateId: entry.candidateId });
+    }
+
+    return { accepted, stale, failed };
   }
 
   private async requirePending(candidateId: string): Promise<AICandidate> {

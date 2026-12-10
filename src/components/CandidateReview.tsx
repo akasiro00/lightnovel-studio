@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Check, Clock3, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import type { Project } from '../types';
 import type { AICandidate, CandidateStatus } from '../v2-types';
 import { db } from '../database/db';
-import { candidateService } from '../services/candidate-service';
+import { candidateService, type BatchAcceptResult } from '../services/candidate-service';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { computeParagraphDiff } from '../utils/text-diff';
 import { getWritingMode, unitLabels } from '../utils/writing-mode';
@@ -172,6 +172,9 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
   const [viewMode, setViewMode] = useState<'diff' | 'raw'>('diff');
   const [baseText, setBaseText] = useState<string>('');
   const [baseReady, setBaseReady] = useState(false);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+  const [batchProgress, setBatchProgress] = useState<{ completed: number; total: number } | null>(null);
+  const selectAllRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     const rows = await candidateService.list(projectId, status === 'all' ? undefined : [status]);
@@ -185,6 +188,28 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
 
   useEffect(() => { void load().catch(session.onError); }, [load, session]);
   const selected = items.find(item => item.id === selectedId);
+
+  const pendingItems = useMemo(() => items.filter(item => item.status === 'pending'), [items]);
+  const checkedPendingIds = useMemo(
+    () => pendingItems.filter(item => checkedIds.has(item.id)).map(item => item.id),
+    [checkedIds, pendingItems],
+  );
+  const allPendingChecked = pendingItems.length > 0 && checkedPendingIds.length === pendingItems.length;
+
+  useEffect(() => {
+    const validPendingIds = new Set(pendingItems.map(item => item.id));
+    setCheckedIds(prev => {
+      if (prev.size === 0) return prev;
+      const next = new Set([...prev].filter(id => validPendingIds.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [pendingItems]);
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = checkedPendingIds.length > 0 && !allPendingChecked;
+    }
+  }, [allPendingChecked, checkedPendingIds.length]);
 
   useEffect(() => {
     let cancelled = false;
@@ -241,6 +266,74 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
     } finally { setPending(false); }
   };
 
+  const toggleSelectAll = () => {
+    if (allPendingChecked) {
+      setCheckedIds(new Set());
+    } else {
+      setCheckedIds(new Set(pendingItems.map(item => item.id)));
+    }
+  };
+
+  const toggleItemChecked = (candidateId: string, checked: boolean) => {
+    setCheckedIds(prev => {
+      const next = new Set(prev);
+      if (checked) next.add(candidateId);
+      else next.delete(candidateId);
+      return next;
+    });
+  };
+
+  const batchAccept = async () => {
+    const targetIds = checkedPendingIds;
+    if (!targetIds.length) return;
+    setPending(true);
+    setError('');
+    setNotice('');
+    setBatchProgress({ completed: 0, total: targetIds.length });
+    try {
+      let result: BatchAcceptResult = { accepted: [], stale: [], failed: [] };
+      await session.runExclusive(async () => {
+        await session.saveNow();
+        result = await candidateService.acceptMany(projectId, targetIds, {
+          onProgress: progress => setBatchProgress({ completed: progress.completed, total: progress.total }),
+        });
+        await session.reload();
+      });
+      setCheckedIds(new Set());
+      await load();
+      await afterChange?.();
+
+      const acceptedCount = result.accepted.length;
+      const invalidCount = result.accepted.filter(item => item.status === 'invalid').length;
+      const staleCount = result.stale.length;
+      const failedCount = result.failed.length;
+      const hasMemoryExtract = result.accepted.some(item => item.targetType === 'memory' && item.taskType === 'memory_extract');
+
+      const summaryParts = [`批量接受完成：成功 ${acceptedCount} 条`];
+      if (invalidCount > 0) summaryParts.push(`其中 ${invalidCount} 条提案全部无效`);
+      if (staleCount > 0) summaryParts.push(`已过期跳过 ${staleCount} 条`);
+      if (failedCount > 0) summaryParts.push(`失败 ${failedCount} 条`);
+      const memoryHint = hasMemoryExtract ? '记忆提取结果已转入记忆中心，仍需逐条审核后才会成为正典。' : '';
+      setNotice(`${summaryParts.join('，')}。${memoryHint}`);
+
+      const issues = [...result.failed, ...result.stale];
+      if (issues.length > 0) {
+        const details = issues.slice(0, 3)
+          .map(item => `${item.taskType ? `${taskDisplayName(item.taskType)}：` : ''}${item.reason}`)
+          .join('；');
+        setError(issues.length > 3 ? `${details}（另有 ${issues.length - 3} 条未列出）` : details);
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '批量接受候选失败';
+      setError(message);
+      session.onError(cause);
+      await load();
+    } finally {
+      setBatchProgress(null);
+      setPending(false);
+    }
+  };
+
   return <div className="h-full flex bg-stone-50">
     <aside className="w-72 shrink-0 border-r border-stone-200 bg-white flex flex-col">
       <div className="p-4 border-b border-stone-200 flex items-center gap-2">
@@ -248,18 +341,64 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
           <option value="pending">待审核</option><option value="all">全部状态</option><option value="accepted">已接受</option>
           <option value="partially_accepted">部分接受</option><option value="rejected">已拒绝</option><option value="stale">已过期</option><option value="invalid">无效</option>
         </select>
-        <button className="btn-ghost p-2" title="刷新候选" onClick={() => void load()}><RefreshCw size={14} /></button>
+        <button className="btn-ghost p-2" title="刷新候选" disabled={pending} onClick={() => void load()}><RefreshCw size={14} /></button>
       </div>
       <div className="px-3 py-2 border-b border-stone-100 grid grid-cols-4 gap-1">
         {([['all', '全部'], ['prose', '正文'], ['planning', '规划'], ['memory', '记忆']] as const).map(([value, label]) => <button key={value} onClick={() => setKind(value)} className={`text-xs py-1.5 rounded ${kind === value ? 'bg-rose-50 text-rose-700' : 'text-stone-500 hover:bg-stone-50'}`}>{label}</button>)}
       </div>
+      {pendingItems.length > 0 && (
+        <div className="px-3 py-2 border-b border-stone-100 bg-stone-50/70 flex items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-1.5 text-xs text-stone-600 cursor-pointer select-none">
+            <input
+              ref={selectAllRef}
+              type="checkbox"
+              aria-label="全选待审核候选"
+              disabled={pending}
+              checked={allPendingChecked}
+              onChange={toggleSelectAll}
+              className="rounded border-stone-300 text-rose-600 focus:ring-rose-500"
+            />
+            <span>全选 ({checkedPendingIds.length}/{pendingItems.length})</span>
+          </label>
+          <button
+            type="button"
+            disabled={pending || checkedPendingIds.length === 0}
+            onClick={() => void batchAccept()}
+            className="btn-primary text-xs px-2.5 py-1 inline-flex items-center gap-1"
+          >
+            {pending && batchProgress
+              ? <><Loader2 size={12} className="animate-spin" /> {batchProgress.completed}/{batchProgress.total}</>
+              : <><Check size={12} /> 批量接受{checkedPendingIds.length > 0 ? ` (${checkedPendingIds.length})` : ''}</>}
+          </button>
+        </div>
+      )}
       <div className="flex-1 overflow-auto p-2">
         {!items.length && <p className="text-sm text-stone-400 p-5 text-center">没有符合条件的候选</p>}
-        {items.map(item => <button key={item.id} onClick={() => setSelectedId(item.id)}
-          className={`w-full text-left p-3 rounded-lg mb-1 border ${selectedId === item.id ? 'bg-rose-50 border-rose-200' : 'bg-white border-transparent hover:bg-stone-50'}`}>
-          <div className="flex justify-between gap-2"><strong className="text-sm text-stone-800">{taskDisplayName(item.taskType)}</strong><span className="text-[11px] text-stone-400">{STATUS_LABEL[item.status]}</span></div>
-          <p className="text-xs text-stone-400 mt-1">{new Date(item.createdAt).toLocaleString()}</p>
-        </button>)}
+        {items.map(item => {
+          const isPending = item.status === 'pending';
+          return (
+            <div key={item.id} className={`flex items-start gap-2 p-3 rounded-lg mb-1 border ${selectedId === item.id ? 'bg-rose-50 border-rose-200' : 'bg-white border-transparent hover:bg-stone-50'}`}>
+              {pendingItems.length > 0 && (
+                <input
+                  type="checkbox"
+                  aria-label={`选择候选 ${taskDisplayName(item.taskType)}`}
+                  disabled={!isPending || pending}
+                  checked={isPending && checkedIds.has(item.id)}
+                  onChange={event => toggleItemChecked(item.id, event.target.checked)}
+                  onClick={event => event.stopPropagation()}
+                  className="mt-1 shrink-0 rounded border-stone-300 text-rose-600 focus:ring-rose-500 disabled:opacity-40"
+                />
+              )}
+              <button type="button" onClick={() => setSelectedId(item.id)} className="flex-1 min-w-0 text-left">
+                <div className="flex justify-between gap-2">
+                  <strong className="text-sm text-stone-800 truncate">{taskDisplayName(item.taskType)}</strong>
+                  <span className="text-[11px] text-stone-400 shrink-0">{STATUS_LABEL[item.status]}</span>
+                </div>
+                <p className="text-xs text-stone-400 mt-1">{new Date(item.createdAt).toLocaleString()}</p>
+              </button>
+            </div>
+          );
+        })}
       </div>
     </aside>
     <section className="flex-1 min-w-0 p-6 overflow-auto">

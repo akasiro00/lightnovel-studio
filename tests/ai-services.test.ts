@@ -384,4 +384,157 @@ describe('AI candidates and task validation', () => {
     expect(savedProposals.every(p => p.status === 'pending')).toBe(true);
     expect(await db.memorySources.where('projectId').equals('p1').count()).toBe(40);
   });
+
+  it('acceptMany accepts multiple memory extraction candidates in chronological order and reports progress', async () => {
+    const content1 = '第一段：林夜收到了一封神秘邀请函。';
+    const content2 = '第二段：苏晴在图书馆发现了旧日日记。';
+    await db.projects.put(projectRecord());
+    await db.entities.bulkPut([
+      { id: 'linye', projectId: 'p1', type: 'character', canonicalName: '林夜', aliases: [], createdAt: 1, updatedAt: 1 },
+      { id: 'suqing', projectId: 'p1', type: 'character', canonicalName: '苏晴', aliases: [], createdAt: 1, updatedAt: 1 },
+    ]);
+    await db.documentVersions.bulkPut([
+      {
+        id: 'v1', projectId: 'p1', chapterId: 'c1', revision: 1, content: content1,
+        contentHash: sha256Sync(content1), wordCount: content1.length, reason: 'manual_snapshot', createdAt: 1, createdBy: 'user',
+      },
+      {
+        id: 'v2', projectId: 'p1', chapterId: 'c2', revision: 1, content: content2,
+        contentHash: sha256Sync(content2), wordCount: content2.length, reason: 'manual_snapshot', createdAt: 2, createdBy: 'user',
+      },
+    ]);
+
+    const older = await candidateService.create({
+      projectId: 'p1',
+      taskType: 'memory_extract',
+      targetType: 'memory',
+      targetId: 'v1',
+      baseVersionId: 'v1',
+      payload: {
+        proposals: [{
+          proposedRecordType: 'canon_fact',
+          proposedPayload: { subjectEntityId: 'linye', predicate: '持有', objectValue: '神秘邀请函' },
+          sources: [{
+            documentVersionId: 'v1', chapterId: 'c1', paragraphIndex: 0, startOffset: 0,
+            endOffset: content1.length, quote: content1, quoteHash: sha256Sync(content1),
+          }],
+        }],
+      },
+    });
+    await db.aiCandidates.update(older.id, { createdAt: 100 });
+
+    const newer = await candidateService.create({
+      projectId: 'p1',
+      taskType: 'memory_extract',
+      targetType: 'memory',
+      targetId: 'v2',
+      baseVersionId: 'v2',
+      payload: {
+        proposals: [{
+          proposedRecordType: 'canon_fact',
+          proposedPayload: { subjectEntityId: 'suqing', predicate: '发现', objectValue: '旧日日记' },
+          sources: [{
+            documentVersionId: 'v2', chapterId: 'c2', paragraphIndex: 0, startOffset: 0,
+            endOffset: content2.length, quote: content2, quoteHash: sha256Sync(content2),
+          }],
+        }],
+      },
+    });
+    await db.aiCandidates.update(newer.id, { createdAt: 200 });
+
+    const progressEvents: Array<{ completed: number; total: number; candidateId: string }> = [];
+    const result = await candidateService.acceptMany('p1', [newer.id, older.id], {
+      onProgress: progress => progressEvents.push(progress),
+    });
+
+    expect(result.accepted).toHaveLength(2);
+    expect(result.stale).toHaveLength(0);
+    expect(result.failed).toHaveLength(0);
+    expect(progressEvents).toEqual([
+      { completed: 1, total: 2, candidateId: older.id },
+      { completed: 2, total: 2, candidateId: newer.id },
+    ]);
+    expect((await db.aiCandidates.get(older.id))?.status).toBe('partially_accepted');
+    expect((await db.aiCandidates.get(newer.id))?.status).toBe('partially_accepted');
+    expect(await db.memoryProposals.where('projectId').equals('p1').count()).toBe(2);
+  });
+
+  it('acceptMany continues after stale conflicts without aborting remaining candidates', async () => {
+    const view = await projectService.saveAggregate(projectView());
+    const baseProjectHash = await projectService.getAggregateHash(view.id);
+    const content = '林夜确认了钟塔的约定。';
+    await db.entities.put({
+      id: 'linye', projectId: view.id, type: 'character', canonicalName: '林夜', aliases: [], createdAt: 1, updatedAt: 1,
+    });
+    await db.documentVersions.put({
+      id: 'v1', projectId: view.id, chapterId: 'c1', revision: 1, content,
+      contentHash: sha256Sync(content), wordCount: content.length, reason: 'manual_snapshot', createdAt: 1, createdBy: 'user',
+    });
+
+    const outline1 = await candidateService.create({
+      projectId: view.id,
+      taskType: 'story_outline',
+      targetType: 'outline',
+      targetId: view.id,
+      baseProjectHash,
+      payload: { kind: 'project_snapshot', project: { ...view, storyOutline: '方案一' } },
+    });
+    await db.aiCandidates.update(outline1.id, { createdAt: 100 });
+
+    const outline2 = await candidateService.create({
+      projectId: view.id,
+      taskType: 'story_outline',
+      targetType: 'outline',
+      targetId: view.id,
+      baseProjectHash,
+      payload: { kind: 'project_snapshot', project: { ...view, storyOutline: '方案二' } },
+    });
+    await db.aiCandidates.update(outline2.id, { createdAt: 200 });
+
+    const memory = await candidateService.create({
+      projectId: view.id,
+      taskType: 'memory_extract',
+      targetType: 'memory',
+      targetId: 'v1',
+      baseVersionId: 'v1',
+      payload: {
+        proposals: [{
+          proposedRecordType: 'canon_fact',
+          proposedPayload: { subjectEntityId: 'linye', predicate: '约定地点', objectValue: '钟塔' },
+          sources: [{
+            documentVersionId: 'v1', chapterId: 'c1', paragraphIndex: 0, startOffset: 0,
+            endOffset: content.length, quote: content, quoteHash: sha256Sync(content),
+          }],
+        }],
+      },
+    });
+    await db.aiCandidates.update(memory.id, { createdAt: 300 });
+
+    const result = await candidateService.acceptMany(view.id, [outline1.id, outline2.id, memory.id]);
+    expect(result.accepted.map(c => c.id)).toEqual([outline1.id, memory.id]);
+    expect(result.stale).toHaveLength(1);
+    expect(result.stale[0].candidateId).toBe(outline2.id);
+    expect(result.failed).toHaveLength(0);
+    expect((await db.aiCandidates.get(outline2.id))?.status).toBe('stale');
+    expect((await db.aiCandidates.get(memory.id))?.status).toBe('partially_accepted');
+    expect((await projectService.loadView(view.id))?.storyOutline).toBe('方案一');
+  });
+
+  it('acceptMany enforces project isolation and reports missing candidates as failed', async () => {
+    await db.projects.put(projectRecord());
+    await db.projects.put({ ...projectRecord(), id: 'p2', title: 'Other Project' });
+    const p2Candidate = await candidateService.create({
+      projectId: 'p2',
+      taskType: 'continuity_review',
+      targetType: 'memory',
+      payload: { issues: [] },
+    });
+
+    const result = await candidateService.acceptMany('p1', [p2Candidate.id, 'missing-id']);
+    expect(result.accepted).toHaveLength(0);
+    expect(result.stale).toHaveLength(0);
+    expect(result.failed).toHaveLength(2);
+    expect(result.failed.map(f => f.candidateId)).toEqual([p2Candidate.id, 'missing-id']);
+    expect((await db.aiCandidates.get(p2Candidate.id))?.status).toBe('pending');
+  });
 });
