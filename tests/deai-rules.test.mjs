@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   analyzeAiFlavor,
   buildDeaiPrompt,
+  buildTargetedDeaiPrompt,
   DEFAULT_DEAI_RULES,
   emptyDeaiRuleSet,
   extractWorldConstraintWords,
@@ -123,4 +124,43 @@ test('analyzeAiFlavor detects extended Japanese anti-slop patterns, ―― dashe
   assert.ok(analysis.punctuationHits >= 2);
   assert.ok(analysis.findings.some(item => item.label.includes('ダッシュ（――）')));
   assert.ok(analysis.findings.some(item => item.label.includes('三点リーダー（……）')));
+});
+
+test('buildTargetedDeaiPrompt isolates target SEG blocks with read-only context and enforces fidelity', () => {
+  const zhPrompt = buildTargetedDeaiPrompt({
+    paragraphs: [
+      {
+        index: 2,
+        text: '这不是一次意外，而是命运的齿轮。',
+        prevContext: '艾琳推开铁门。',
+        nextContext: '风从走廊尽头吹来。',
+        issues: ['禁用词：命运的齿轮'],
+      },
+    ],
+    lang: 'zh',
+    title: '星屑学园',
+    genre: '轻小说',
+    rules: DEFAULT_DEAI_RULES,
+    bannedWords: ['命运的齿轮'],
+  });
+  assert.match(zhPrompt, /\[SEG:2\]/);
+  assert.match(zhPrompt, /前文语境（只读参考，严禁输出）：艾琳推开铁门。/);
+  assert.match(zhPrompt, /禁用词：命运的齿轮/);
+
+  const jaPrompt = buildTargetedDeaiPrompt({
+    paragraphs: [
+      {
+        index: 0,
+        text: 'それは偶然だった。雨も降っていた。扉も閉まっていた。',
+        issues: ['連続語尾反復（〜た。×3）'],
+      },
+    ],
+    lang: 'ja',
+    title: '雨の図書館',
+    genre: '日常ミステリー',
+    rules: DEFAULT_DEAI_RULES,
+    bannedWords: [],
+  });
+  assert.match(jaPrompt, /\[SEG:0\]/);
+  assert.match(jaPrompt, /断定を勝手に推量/);
 });

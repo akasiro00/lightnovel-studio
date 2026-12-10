@@ -5,6 +5,7 @@ import { useAIActivity } from './AIActivity';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
 import CandidateBanner from './CandidateBanner';
+import { buildGenreWorldGuidance } from '../utils/genre-presets';
 
 interface Props { project: Project; onChange: (p: Project) => void; onNavigateCandidates?: () => void; }
 
@@ -48,7 +49,8 @@ export default function WorldPanel({ project, onChange, onNavigateCandidates }: 
     if (!release) return;
     setAiLoadingKey(key);
     try {
-      const result = await fillWorldField(project.summary, project.genre, label, value);
+      const worldGuidance = buildGenreWorldGuidance(project.genre, project.lang);
+      const result = await fillWorldField(project.summary, project.genre, label, value, worldGuidance);
       const next = { ...project, world: { ...project.world, [key]: result } };
       const id = await createProjectSnapshotCandidate(session, next, `world_${key}`, project.id);
       setCandidateId(id);

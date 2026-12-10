@@ -427,6 +427,7 @@ ${hitSummary ? `\n【今回検出された要修正箇所】\n${hitSummary}\n` :
 【出力ルール】
 1. 物語の事実関係・時系列・人物の知識境界・前後の文脈接続は絶対に変えないこと
 2. 改稿後の小説本文のみを直接出力し、解説・挨拶・見出し・前後の引用符は一切付けないこと
+3. 語尾の単調さを避ける際も、断定を推量（「かもしれない」「と思われる」等）へ弱めたり、重みの異なる文を強引に結合して元の意味・立場を歪めないこと
 
 【原文】
 ${params.text}`;
@@ -447,4 +448,91 @@ ${hitSummary ? `\n【本次本地体检命中的待清洗项（请重点替换�
 
 【待去 AI 味原文】
 ${params.text}`;
+}
+
+export interface TargetedParagraphInput {
+  index: number;
+  text: string;
+  prevContext?: string;
+  nextContext?: string;
+  issues: string[];
+}
+
+export function buildTargetedDeaiPrompt(params: {
+  paragraphs: TargetedParagraphInput[];
+  lang: Lang;
+  title: string;
+  genre: string;
+  rules: DeaiRule[];
+  bannedWords: string[];
+  extraInstruction?: string;
+}): string {
+  const activeRules = params.rules.filter(rule => rule.enabled);
+  const rulesText = activeRules.length
+    ? activeRules.map((rule, idx) => {
+      const text = getDeaiRuleText(rule, params.lang);
+      return `${idx + 1}. 【${text.title}】${text.instruction}`;
+    }).join('\n')
+    : params.lang === 'ja'
+      ? '自然な日本語ライトノベルの文体を保つこと。'
+      : '保持地道轻小说质感，去除机器套话。';
+  const bannedText = params.bannedWords.length
+    ? params.bannedWords.join('、')
+    : (params.lang === 'ja' ? 'なし' : '无');
+
+  const blocks = params.paragraphs.map(item => {
+    const issueLabel = item.issues.length ? item.issues.join(' / ') : (params.lang === 'ja' ? '表現の磨き直し' : '文风与节奏润色');
+    if (params.lang === 'ja') {
+      return [
+        `--- 対象段落 #${item.index}（検出問題：${issueLabel}） ---`,
+        item.prevContext ? `直前段落（参照のみ・出力不可）：${item.prevContext}` : '',
+        `[SEG:${item.index}]`,
+        item.text,
+        `[/SEG]`,
+        item.nextContext ? `直後段落（参照のみ・出力不可）：${item.nextContext}` : '',
+      ].filter(Boolean).join('\n');
+    }
+    return [
+      `--- 目标段落 #${item.index}（命中问题：${issueLabel}） ---`,
+      item.prevContext ? `前文语境（只读参考，严禁输出）：${item.prevContext}` : '',
+      `[SEG:${item.index}]`,
+      item.text,
+      `[/SEG]`,
+      item.nextContext ? `后文语境（只读参考，严禁输出）：${item.nextContext}` : '',
+    ].filter(Boolean).join('\n');
+  }).join('\n\n');
+
+  if (params.lang === 'ja') {
+    return `あなたは熟練の日本のライトノベル編集者兼作家です。指定された [SEG:番号] の対象段落だけを「脱AI・自然なラノベ文体」へピンポイントで書き直してください。周囲の緑段落（参照文）は絶対に出力に含めないでください。
+
+【作品】${params.title}（${params.genre}）
+【適用ルール】
+${rulesText}
+
+【使用禁止語句】
+${bannedText}
+${params.extraInstruction?.trim() ? `\n【作者からの追加指示】${params.extraInstruction.trim()}\n` : ''}
+【厳守事項】
+1. 必ず各対象と同じ番号の [SEG:番号] ... [/SEG] 形式で書き直し後のみを出力すること
+2. 物語の事実・数値・固有名詞・キャラクターの口調と人称を保ち、断定を勝手に推量（「かもしれない」等）へ弱めないこと
+3. 直前・直後の参照段落を混ぜたり、解説や感想を出力しないこと
+
+${blocks}`;
+  }
+
+  return `你是一位经验丰富的日系轻小说主编与作家。请仅对以下标记为 [SEG:编号] 的问题段落做局部「去 AI 味」改写，严禁改动或输出前后只读参考语境。
+
+【作品】${params.title}（${params.genre}）
+【必须执行的精修规则】
+${rulesText}
+
+【严格禁用词与套话】
+${bannedText}
+${params.extraInstruction?.trim() ? `\n【作者额外要求】${params.extraInstruction.trim()}\n` : ''}
+【输出格式与红线】
+1. 必须严格按对应编号的 [SEG:编号]\\n改写后段落\\n[/SEG] 格式逐条输出，不要遗漏任何编号
+2. 严守原意、已出场角色名、角色口调、关键数字与前后衔接，不新增设定也不删改事实
+3. 不要输出前后参考段落，也不要附加任何解释或 Markdown 标记
+
+${blocks}`;
 }

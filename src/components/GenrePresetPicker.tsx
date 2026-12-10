@@ -1,0 +1,269 @@
+import React, { useEffect, useState } from 'react';
+import type { Project } from '../types';
+import {
+  applyGenrePresetToProject,
+  findGenrePreset,
+  GENRE_CATEGORY_META,
+  getGenresByCategory,
+  type GenreCategory,
+  type GenrePreset,
+} from '../utils/genre-presets';
+
+interface Props {
+  project: Project;
+  onChange: (project: Project) => void;
+  onSyncPromptPreset?: (preset: GenrePreset) => void;
+  disabled?: boolean;
+}
+
+const CATEGORIES: GenreCategory[] = ['jp_core', 'jp_classic', 'general'];
+
+export default function GenrePresetPicker({
+  project,
+  onChange,
+  onSyncPromptPreset,
+  disabled = false,
+}: Props) {
+  const matchedPreset = findGenrePreset(project.genre);
+  const [activeCategory, setActiveCategory] = useState<GenreCategory>(
+    matchedPreset?.category ?? 'jp_core',
+  );
+  const [feedback, setFeedback] = useState('');
+
+  useEffect(() => {
+    if (matchedPreset) {
+      setActiveCategory(matchedPreset.category);
+    }
+  }, [matchedPreset?.id]);
+
+  const categoryPresets = getGenresByCategory(activeCategory);
+
+  const selectPreset = (preset: GenrePreset) => {
+    if (disabled) return;
+    setFeedback('');
+    onChange(applyGenrePresetToProject(project, preset));
+  };
+
+  const handleAppendSubversion = (preset: GenrePreset, op: string) => {
+    if (disabled) return;
+    const alreadyHas = project.summary.includes(op);
+    if (alreadyHas) {
+      setFeedback('作品概念中已包含该反套路设定。');
+      return;
+    }
+    onChange(applyGenrePresetToProject(project, preset, { appendSubversion: op }));
+    setFeedback('已将该反套路算子加入「作品概念」。');
+  };
+
+  const handleFillStarter = (preset: GenrePreset) => {
+    if (disabled) return;
+    const next = applyGenrePresetToProject(project, preset, { fillEmptyFields: true });
+    const filledNames: string[] = [];
+    if (next.theme !== project.theme) filledNames.push('主题');
+    if (next.emotionCurve !== project.emotionCurve) filledNames.push('情感曲线');
+    if (next.world.constraints !== project.world.constraints) filledNames.push('禁用词汇');
+
+    if (filledNames.length === 0) {
+      setFeedback('主题、情感曲线与禁用词汇均已有内容，未覆盖原有设定。');
+      return;
+    }
+    onChange(next);
+    setFeedback(`已自动补全空白字段：${filledNames.join('、')}。`);
+  };
+
+  return (
+    <div className="mb-5">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <span className="text-sm font-medium text-stone-700">题材分类库</span>
+        <div className="flex items-center gap-2 text-xs">
+          <label htmlFor="custom-genre-input" className="text-stone-500">
+            自定义题材
+          </label>
+          <input
+            id="custom-genre-input"
+            type="text"
+            disabled={disabled}
+            value={project.genre}
+            onChange={e => {
+              setFeedback('');
+              onChange({ ...project, genre: e.target.value });
+            }}
+            placeholder="或直接输入任意题材标签…"
+            className="field-input py-1 px-2.5 text-xs w-44"
+          />
+        </div>
+      </div>
+
+      {/* 分类切换 */}
+      <div className="flex flex-wrap gap-1.5 mb-2.5" role="tablist" aria-label="题材分类">
+        {CATEGORIES.map(cat => {
+          const count = getGenresByCategory(cat).length;
+          const active = activeCategory === cat;
+          return (
+            <button
+              key={cat}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              disabled={disabled}
+              onClick={() => setActiveCategory(cat)}
+              className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${
+                active
+                  ? 'border-rose-300 bg-rose-50 text-rose-700 font-medium'
+                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+              }`}
+            >
+              {GENRE_CATEGORY_META[cat].label}
+              <span className="ml-1 opacity-70">({count})</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <p className="text-xs text-stone-400 mb-3">
+        {GENRE_CATEGORY_META[activeCategory].description}
+      </p>
+
+      {/* 题材网格 */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mb-3">
+        {categoryPresets.map(preset => {
+          const selected = matchedPreset?.id === preset.id;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              disabled={disabled}
+              onClick={() => selectPreset(preset)}
+              className={`text-left rounded-xl border p-3 transition-all ${
+                selected
+                  ? 'border-rose-400 bg-rose-50/70 shadow-sm'
+                  : 'border-stone-200 bg-white hover:border-stone-300 hover:bg-stone-50/50'
+              }`}
+            >
+              <div className="flex items-center gap-2 mb-1">
+                <span
+                  aria-hidden="true"
+                  className="w-2.5 h-2.5 rounded-full flex-shrink-0"
+                  style={{ backgroundColor: preset.accentColor }}
+                />
+                <span className={`text-xs font-semibold truncate ${selected ? 'text-rose-800' : 'text-stone-800'}`}>
+                  {preset.name}
+                </span>
+              </div>
+              {preset.value !== preset.name && (
+                <p className="text-[11px] text-stone-400 mb-1 truncate">{preset.value}</p>
+              )}
+              <p className="text-[11px] text-stone-500 leading-relaxed line-clamp-2">
+                {preset.summary}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 选中题材的结构蓝图与快捷操作 */}
+      {matchedPreset && (
+        <div className="rounded-xl border border-stone-200 bg-white p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="w-2.5 h-2.5 rounded-full"
+                  style={{ backgroundColor: matchedPreset.accentColor }}
+                />
+                <h3 className="text-xs font-semibold text-stone-800">
+                  {matchedPreset.name} · 叙事蓝图
+                </h3>
+                {matchedPreset.tags.map(tag => (
+                  <span key={tag} className="text-[10px] px-1.5 py-0.5 rounded bg-stone-100 text-stone-500">
+                    {tag}
+                  </span>
+                ))}
+              </div>
+              <p className="text-xs text-stone-600 mt-1.5">
+                <span className="font-medium text-stone-700">情绪引擎：</span>
+                {matchedPreset.coreEngine}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid sm:grid-cols-2 gap-3 text-xs">
+            <div className="bg-stone-50 rounded-lg p-2.5">
+              <p className="font-medium text-stone-700 mb-1">核心剧情槽位</p>
+              <ul className="space-y-1 text-stone-600 list-disc pl-4">
+                {matchedPreset.plotSlots.map(slot => (
+                  <li key={slot}>{slot}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="bg-stone-50 rounded-lg p-2.5">
+              <p className="font-medium text-stone-700 mb-1">节拍器控制</p>
+              <p className="text-stone-600 leading-relaxed">{matchedPreset.pacingGuide}</p>
+            </div>
+          </div>
+
+          <div>
+            <p className="text-xs font-medium text-stone-700 mb-1.5">
+              反套路算子（点击可一键加入「作品概念」）
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {matchedPreset.subversionOps.map(op => {
+                const added = project.summary.includes(op);
+                return (
+                  <button
+                    key={op}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => handleAppendSubversion(matchedPreset, op)}
+                    className={`text-left text-[11px] px-2.5 py-1 rounded-lg border transition-colors ${
+                      added
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                        : 'border-stone-200 bg-stone-50 text-stone-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700'
+                    }`}
+                  >
+                    {added ? '✓ ' : '+ '}
+                    {op}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-100">
+            <div className="flex flex-wrap gap-2">
+              {(matchedPreset.starterTheme || matchedPreset.starterEmotionCurve || matchedPreset.starterWorldConstraints) && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => handleFillStarter(matchedPreset)}
+                  className="btn-ghost text-xs py-1 px-2.5"
+                >
+                  填入空白主题/情感曲线/禁用词
+                </button>
+              )}
+              {onSyncPromptPreset && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    onSyncPromptPreset(matchedPreset);
+                    setFeedback('已同步推荐写作文风、Skill 与叙事人称至本作配置。');
+                  }}
+                  className="btn-ghost text-xs py-1 px-2.5 text-rose-700"
+                >
+                  同步推荐文风与 Skill
+                </button>
+              )}
+            </div>
+            {feedback && (
+              <span role="status" className="text-[11px] text-emerald-700">
+                {feedback}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
