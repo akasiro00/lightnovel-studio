@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Check, Clock3, RefreshCw, Trash2 } from 'lucide-react';
+import { ArrowRight, Check, Clock3, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import type { Project } from '../types';
 import type { AICandidate, CandidateStatus } from '../v2-types';
 import { db } from '../database/db';
 import { candidateService } from '../services/candidate-service';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { computeParagraphDiff } from '../utils/text-diff';
+import { getWritingMode, unitLabels } from '../utils/writing-mode';
 
 interface Props { projectId: string; targetId?: string; afterChange?: () => void | Promise<void>; onNavigateMemory?: () => void; }
 
@@ -13,6 +14,35 @@ const STATUS_LABEL: Record<CandidateStatus, string> = {
   pending: '待审核', accepted: '已接受', partially_accepted: '部分接受', rejected: '已拒绝',
   stale: '已过期', invalid: '无效',
 };
+
+const TASK_LABEL: Record<string, string> = {
+  manuscript_reverse_analysis: '已有稿件反向分析',
+  one_click_planning: '一键全书规划',
+  story_outline: '故事总纲',
+  volume_outline: '分卷卷纲',
+  chapter_outlines: '批量章纲',
+  chapter_outline_rewrite: '章纲重写',
+  web_episode_outlines: '滚动话纲',
+  chapter_sections: '章节拆节',
+  section_draft: '按节写作',
+  world_design: '世界观设定',
+  character_cast: '角色群设定',
+  chapter_draft: '章节正文',
+  chapter_continue: '正文续写',
+  chapter_dialogue: '对话生成',
+  chapter_scene: '场景展开',
+  chapter_rewrite: '选区改写',
+  deai_polish: 'AI 润色',
+  memory_extract: '记忆提案提取',
+  memory_audit: '记忆审计',
+  scene_plan: '场景规划',
+  continuity_review: '连续性审查',
+  reader_review: '读者视角审稿',
+};
+
+function taskDisplayName(taskType: string): string {
+  return TASK_LABEL[taskType] ?? taskType;
+}
 
 function preview(payload: unknown): string {
   if (typeof payload === 'string') return payload;
@@ -35,6 +65,73 @@ function countWords(text: string): number {
   return text.replace(/\s/g, '').length;
 }
 
+interface MemoryProposalItemPreview {
+  proposedRecordType: string;
+  proposedPayload?: Record<string, unknown>;
+  sources?: Array<{ paragraphIndex?: number; quote?: string }>;
+}
+
+const MEMORY_TYPE_LABEL: Record<string, string> = {
+  canon_fact: '正典事实',
+  story_event: '剧情事件',
+  character_state: '人物状态',
+  character_knowledge: '人物认知',
+  relationship: '人物关系',
+  plot_thread: '伏笔线索',
+};
+
+const ENTITY_TYPE_LABEL: Record<string, string> = {
+  location: '地点',
+  item: '物品',
+  organization: '组织',
+  concept: '概念',
+  creature: '生物',
+};
+
+interface MemoryDeclaredEntityPreview {
+  name: string;
+  type: string;
+  aliases?: string[];
+}
+
+function memoryNewEntitiesFromPayload(payload: unknown): MemoryDeclaredEntityPreview[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const list = (payload as { newEntities?: unknown }).newEntities;
+  if (!Array.isArray(list)) return [];
+  return list.filter((item): item is MemoryDeclaredEntityPreview =>
+    Boolean(item) && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string');
+}
+
+function memoryProposalsFromPayload(payload: unknown): MemoryProposalItemPreview[] | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const list = (payload as { proposals?: unknown }).proposals;
+  if (!Array.isArray(list)) return undefined;
+  return list.filter((item): item is MemoryProposalItemPreview => Boolean(item) && typeof item === 'object');
+}
+
+function summarizeMemoryPayload(item: MemoryProposalItemPreview): string {
+  const p = item.proposedPayload ?? {};
+  if (item.proposedRecordType === 'canon_fact') {
+    return `${String(p.predicate ?? '')}：${String(p.objectValue ?? '')}`;
+  }
+  if (item.proposedRecordType === 'story_event') {
+    return `${String(p.title ?? '')}${p.summary ? ` — ${String(p.summary)}` : ''}`;
+  }
+  if (item.proposedRecordType === 'character_state') {
+    return [p.physicalCondition, p.emotionalCondition].filter(Boolean).map(String).join(' / ') || '状态变更';
+  }
+  if (item.proposedRecordType === 'character_knowledge') {
+    return `认知状态：${String(p.knowledgeStatus ?? '')}`;
+  }
+  if (item.proposedRecordType === 'relationship') {
+    return `${String(p.relationType ?? '')}${p.currentStage ? ` · ${String(p.currentStage)}` : ''}`;
+  }
+  if (item.proposedRecordType === 'plot_thread') {
+    return `${String(p.title ?? '')}${p.description ? ` — ${String(p.description)}` : ''}`;
+  }
+  return '';
+}
+
 function summarizeOutlineSnapshot(current: Project | null, next: Project) {
   const worldKeys = ['overview', 'era', 'geography', 'organizations', 'magicSystem', 'constraints', 'notes'] as const;
   const worldChanged = current
@@ -44,6 +141,8 @@ function summarizeOutlineSnapshot(current: Project | null, next: Project) {
   const volumeOutlinesChanged = next.volumes.filter(v => (currentVolumes.get(v.id)?.outline ?? '') !== v.outline).length;
   const currentChapters = new Map((current?.chapters ?? []).map(c => [c.id, c]));
   const chapterSummariesChanged = next.chapters.filter(c => (currentChapters.get(c.id)?.summary ?? '') !== c.summary).length;
+  const scenesBefore = (current?.chapters ?? []).reduce((sum, c) => sum + c.scenes.length, 0);
+  const scenesAfter = next.chapters.reduce((sum, c) => sum + c.scenes.length, 0);
 
   return {
     storyOutlineChanged: (current?.storyOutline ?? '') !== next.storyOutline,
@@ -56,6 +155,8 @@ function summarizeOutlineSnapshot(current: Project | null, next: Project) {
     chaptersBefore: current?.chapters.length ?? 0,
     chaptersAfter: next.chapters.length,
     chapterSummariesChanged,
+    scenesBefore,
+    scenesAfter,
   };
 }
 
@@ -111,6 +212,14 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
     () => (outlineSnapshot ? summarizeOutlineSnapshot(session.getCurrent(), outlineSnapshot) : undefined),
     [outlineSnapshot, session],
   );
+  const memoryProposals = useMemo(
+    () => (selected?.targetType === 'memory' && selected.taskType === 'memory_extract' ? memoryProposalsFromPayload(selected.payload) : undefined),
+    [selected],
+  );
+  const memoryNewEntities = useMemo(
+    () => (selected?.targetType === 'memory' && selected.taskType === 'memory_extract' ? memoryNewEntitiesFromPayload(selected.payload) : []),
+    [selected],
+  );
 
   const act = async (action: 'accept' | 'reject') => {
     if (!selected) return;
@@ -148,7 +257,7 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
         {!items.length && <p className="text-sm text-stone-400 p-5 text-center">没有符合条件的候选</p>}
         {items.map(item => <button key={item.id} onClick={() => setSelectedId(item.id)}
           className={`w-full text-left p-3 rounded-lg mb-1 border ${selectedId === item.id ? 'bg-rose-50 border-rose-200' : 'bg-white border-transparent hover:bg-stone-50'}`}>
-          <div className="flex justify-between gap-2"><strong className="text-sm text-stone-800">{item.taskType}</strong><span className="text-[11px] text-stone-400">{STATUS_LABEL[item.status]}</span></div>
+          <div className="flex justify-between gap-2"><strong className="text-sm text-stone-800">{taskDisplayName(item.taskType)}</strong><span className="text-[11px] text-stone-400">{STATUS_LABEL[item.status]}</span></div>
           <p className="text-xs text-stone-400 mt-1">{new Date(item.createdAt).toLocaleString()}</p>
         </button>)}
       </div>
@@ -157,15 +266,19 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
       {notice && <div role="status" className="max-w-3xl mx-auto mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-900 flex items-center justify-between gap-3"><span>{notice}</span>{onNavigateMemory && <button className="btn-ghost text-xs whitespace-nowrap" onClick={onNavigateMemory}>前往记忆中心 <ArrowRight size={12} /></button>}</div>}
       {selected ? <div className="max-w-3xl mx-auto">
         <div className="flex justify-between items-start gap-4 mb-4">
-          <div><h2 className="text-lg font-semibold">{selected.taskType}</h2><p className="text-xs text-stone-400 mt-1">模型 {selected.modelInfo?.model || '未知'} · 输入 {selected.usage?.inputTokens ?? '-'} / 输出 {selected.usage?.outputTokens ?? '-'} tokens</p></div>
+          <div><h2 className="text-lg font-semibold">{taskDisplayName(selected.taskType)}</h2><p className="text-xs text-stone-400 mt-1">模型 {selected.modelInfo?.model || '未知'} · 输入 {selected.usage?.inputTokens ?? '-'} / 输出 {selected.usage?.outputTokens ?? '-'} tokens</p></div>
           {selected.status === 'pending' && <div className="flex gap-2">
-            <button disabled={pending} className="btn-ghost text-sm" onClick={() => void act('reject')}><Trash2 size={13} /> 拒绝</button>
-            <button disabled={pending} className="btn-primary text-sm" onClick={() => void act('accept')}><Check size={13} /> 接受</button>
+            <button disabled={pending} className="btn-ghost text-sm" onClick={() => void act('reject')}>
+              {pending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />} {pending ? '处理中…' : '拒绝'}
+            </button>
+            <button disabled={pending} className="btn-primary text-sm" onClick={() => void act('accept')}>
+              {pending ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />} {pending ? '处理中…' : '接受'}
+            </button>
           </div>}
         </div>
         {error && <p role="alert" className="text-sm text-rose-700 bg-rose-50 p-3 rounded-lg mb-4">{error}</p>}
         {selected.status === 'stale' && <p className="text-sm text-amber-800 bg-amber-50 p-3 rounded-lg mb-4">生成后的正典内容已经变化。此候选不会覆盖新内容，请重新生成。</p>}
-        {(selected.targetType === 'chapter' || outlineSummary) && (
+        {(selected.targetType === 'chapter' || outlineSummary || memoryProposals) && (
           <div className="flex items-center justify-between gap-3 mb-3">
             {selected.targetType === 'chapter' ? (() => {
               const beforeWords = countWords(baseText);
@@ -176,10 +289,11 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
                   {baseReady ? `原文 ${beforeWords} 字 → 候选 ${afterWords} 字（${delta >= 0 ? `+${delta}` : delta} 字）` : '正在加载对比基准…'}
                 </p>
               );
-            })() : <p className="text-xs text-stone-500">规划快照变更概览</p>}
+            })() : memoryProposals ? <p className="text-xs text-stone-500">共提取 {memoryProposals.length} 条记忆提案（接受后将转入记忆中心逐条审核）</p>
+              : <p className="text-xs text-stone-500">规划快照变更概览</p>}
             <div className="inline-flex rounded-lg border border-stone-200 bg-white p-0.5 text-xs">
               <button onClick={() => setViewMode('diff')} className={`px-2.5 py-1 rounded-md ${viewMode === 'diff' ? 'bg-rose-50 text-rose-700 font-medium' : 'text-stone-500'}`}>
-                {selected.targetType === 'chapter' ? '差异对比' : '变更摘要'}
+                {selected.targetType === 'chapter' ? '差异对比' : memoryProposals ? '提案概览' : '变更摘要'}
               </button>
               <button onClick={() => setViewMode('raw')} className={`px-2.5 py-1 rounded-md ${viewMode === 'raw' ? 'bg-rose-50 text-rose-700 font-medium' : 'text-stone-500'}`}>
                 {selected.targetType === 'chapter' ? '完整内容' : '原始 JSON'}
@@ -199,11 +313,12 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
               </p>
             ))}
           </div>
-        ) : outlineSummary && viewMode === 'diff' && outlineSnapshot ? (
-          <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-4 text-sm">
+        ) : outlineSummary && viewMode === 'diff' && outlineSnapshot ? (() => {
+          const snapshotLabels = unitLabels(getWritingMode(outlineSnapshot));
+          return <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-4 text-sm">
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
-                <p className="text-xs text-stone-400">故事总纲</p>
+                <p className="text-xs text-stone-400">{snapshotLabels.storyTitle}</p>
                 <p className="font-medium text-stone-800 mt-1">{outlineSummary.storyOutlineChanged ? '已更新' : '未变化'}</p>
               </div>
               <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
@@ -215,17 +330,42 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
                 <p className="font-medium text-stone-800 mt-1">{outlineSummary.charactersBefore} → {outlineSummary.charactersAfter} 个</p>
               </div>
               <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
-                <p className="text-xs text-stone-400">分卷与卷纲</p>
-                <p className="font-medium text-stone-800 mt-1">{outlineSummary.volumesBefore} → {outlineSummary.volumesAfter} 卷（{outlineSummary.volumeOutlinesChanged} 卷更新）</p>
+                <p className="text-xs text-stone-400">{snapshotLabels.volumeTitle}</p>
+                <p className="font-medium text-stone-800 mt-1">{outlineSummary.volumesBefore} → {outlineSummary.volumesAfter} {snapshotLabels.volume}（{outlineSummary.volumeOutlinesChanged} {snapshotLabels.volume}更新）</p>
               </div>
-              <div className="p-3 rounded-lg bg-stone-50 border border-stone-100 sm:col-span-2">
-                <p className="text-xs text-stone-400">章节与章纲</p>
-                <p className="font-medium text-stone-800 mt-1">{outlineSummary.chaptersBefore} → {outlineSummary.chaptersAfter} 章（{outlineSummary.chapterSummariesChanged} 章章纲变化）</p>
+              <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
+                <p className="text-xs text-stone-400">{snapshotLabels.chapterTitle}</p>
+                <p className="font-medium text-stone-800 mt-1">{outlineSummary.chaptersBefore} → {outlineSummary.chaptersAfter} {snapshotLabels.chapter}（{outlineSummary.chapterSummariesChanged} {snapshotLabels.chapter}变化）</p>
+              </div>
+              <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
+                <p className="text-xs text-stone-400">分节 / 场景</p>
+                <p className="font-medium text-stone-800 mt-1">{outlineSummary.scenesBefore} → {outlineSummary.scenesAfter} 节</p>
               </div>
             </div>
+            {outlineSnapshot.chapters.some(c => c.scenes.length > 0 && selected?.taskType === 'chapter_sections' && (!selected.targetId || c.id === selected.targetId)) && (
+              <details className="bg-rose-50/50 border border-rose-100 rounded-lg p-3" open>
+                <summary className="cursor-pointer text-xs font-medium text-rose-800">拆节结果预览</summary>
+                <div className="mt-2 space-y-2 text-xs text-stone-700">
+                  {outlineSnapshot.chapters.filter(c => !selected?.targetId || c.id === selected.targetId).map(ch => (
+                    <div key={ch.id} className="space-y-1.5">
+                      <p className="font-semibold text-stone-800">第{ch.number}{snapshotLabels.chapter} · {ch.title}（共 {ch.scenes.length} 节）</p>
+                      {ch.scenes.map((s, idx) => (
+                        <div key={s.id} className="bg-white rounded p-2 border border-stone-100">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-stone-800">{idx + 1}. {s.title}</span>
+                            <span className="text-stone-400">{s.drafted ? '✓ 已写' : `待写 · 约 ${s.targetLength ?? '-'} 字`}</span>
+                          </div>
+                          {s.events && <p className="mt-1 text-stone-600">{s.events}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
             {outlineSnapshot.storyOutline && (
               <div>
-                <p className="text-xs text-stone-400 mb-1">候选总纲预览</p>
+                <p className="text-xs text-stone-400 mb-1">候选{snapshotLabels.storyTitle}预览</p>
                 <p className="text-stone-700 leading-7 whitespace-pre-wrap bg-stone-50 rounded-lg p-3">{outlineSnapshot.storyOutline}</p>
               </div>
             )}
@@ -264,11 +404,11 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
             )}
             {outlineSnapshot.volumes.some(v => v.outline.trim()) && (
               <details className="bg-stone-50 rounded-lg p-3" open={outlineSummary.volumeOutlinesChanged > 0}>
-                <summary className="cursor-pointer text-xs font-medium text-stone-600">分卷卷纲预览（{outlineSnapshot.volumes.length} 卷）</summary>
+                <summary className="cursor-pointer text-xs font-medium text-stone-600">{snapshotLabels.volumeOutline}预览（{outlineSnapshot.volumes.length} {snapshotLabels.volume}）</summary>
                 <div className="mt-2 space-y-2 text-xs text-stone-700">
                   {outlineSnapshot.volumes.map(v => (
                     <div key={v.id} className="bg-white rounded p-2 border border-stone-100">
-                      <p className="font-semibold text-stone-800">第{v.number}卷 · {v.title}（{v.targetChapterCount} 章）</p>
+                      <p className="font-semibold text-stone-800">第{v.number}{snapshotLabels.volume} · {v.title}（{v.targetChapterCount} {snapshotLabels.chapter}）</p>
                       {v.outline.trim() && <p className="mt-1 whitespace-pre-wrap leading-6 text-stone-600">{v.outline}</p>}
                     </div>
                   ))}
@@ -277,17 +417,64 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
             )}
             {outlineSnapshot.chapters.some(c => c.summary.trim()) && (
               <details className="bg-stone-50 rounded-lg p-3" open={outlineSummary.chapterSummariesChanged > 0}>
-                <summary className="cursor-pointer text-xs font-medium text-stone-600">章节章纲预览（{outlineSnapshot.chapters.length} 章）</summary>
+                <summary className="cursor-pointer text-xs font-medium text-stone-600">{snapshotLabels.chapterOutline}预览（{outlineSnapshot.chapters.length} {snapshotLabels.chapter}）</summary>
                 <div className="mt-2 space-y-1.5 text-xs text-stone-700 max-h-80 overflow-auto">
                   {outlineSnapshot.chapters.map(c => (
                     <div key={c.id} className="bg-white rounded p-2 border border-stone-100">
-                      <p className="font-semibold text-stone-800">第{c.number}章 · {c.title}</p>
+                      <p className="font-semibold text-stone-800">第{c.number}{snapshotLabels.chapter} · {c.title}</p>
                       {c.summary.trim() && <p className="mt-0.5 text-stone-600 leading-5">{c.summary}</p>}
                     </div>
                   ))}
                 </div>
               </details>
             )}
+          </div>;
+        })() : memoryProposals && viewMode === 'diff' ? (
+          <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-3 text-sm">
+            <div className="flex flex-wrap gap-2">
+              {Object.entries(memoryProposals.reduce<Record<string, number>>((acc, row) => {
+                acc[row.proposedRecordType] = (acc[row.proposedRecordType] ?? 0) + 1;
+                return acc;
+              }, {})).map(([type, count]) => (
+                <span key={type} className="px-2.5 py-1 rounded-full bg-stone-100 text-stone-700 text-xs font-medium">
+                  {MEMORY_TYPE_LABEL[type] ?? type} · {count}
+                </span>
+              ))}
+            </div>
+            {memoryNewEntities.length > 0 && (
+              <div className="p-2.5 rounded-lg bg-amber-50/70 border border-amber-200/80 space-y-1.5">
+                <p className="text-[11px] font-medium text-amber-900">将自动补建的非角色实体（{memoryNewEntities.length} 个）：</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {memoryNewEntities.map((ent, idx) => (
+                    <span key={`${ent.name}-${idx}`} className="px-2 py-0.5 rounded bg-white border border-amber-200 text-amber-900 text-[11px]">
+                      {ENTITY_TYPE_LABEL[ent.type] ?? ent.type} · {ent.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="space-y-2 max-h-[56vh] overflow-auto pr-1">
+              {memoryProposals.map((item, idx) => (
+                <div key={idx} className="p-3 rounded-lg border border-stone-100 bg-stone-50/70 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-stone-800">
+                      #{idx + 1} · {MEMORY_TYPE_LABEL[item.proposedRecordType] ?? item.proposedRecordType}
+                    </span>
+                    {item.sources?.[0]?.paragraphIndex !== undefined && (
+                      <span className="text-stone-400">第 {item.sources[0].paragraphIndex + 1} 段</span>
+                    )}
+                  </div>
+                  {summarizeMemoryPayload(item) && (
+                    <p className="text-xs text-stone-700 leading-relaxed">{summarizeMemoryPayload(item)}</p>
+                  )}
+                  {item.sources?.[0]?.quote && (
+                    <p className="text-[11px] text-stone-500 bg-white border border-stone-100 rounded px-2 py-1 italic">
+                      “{item.sources[0].quote}”
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         ) : (
           <pre className="whitespace-pre-wrap text-sm leading-7 bg-white border border-stone-200 rounded-lg p-5 font-sans">{preview(selected.payload)}</pre>

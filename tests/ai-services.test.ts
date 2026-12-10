@@ -7,7 +7,7 @@ vi.mock('../src/llm', () => ({
 
 import { genWithMeta } from '../src/llm';
 import { db } from '../src/database/db';
-import { sha256 } from '../src/database/hash';
+import { sha256, sha256Sync } from '../src/database/hash';
 import { candidateService } from '../src/services/candidate-service';
 import { taskRunner } from '../src/services/task-runner';
 import { projectService } from '../src/services/project-service';
@@ -124,5 +124,264 @@ describe('AI candidates and task validation', () => {
     spy.mockRestore();
     expect(await db.memoryProposals.count()).toBe(0);
     expect((await db.aiCandidates.get(candidate.id))?.status).toBe('pending');
+  });
+
+  it('auto-computes offsets, normalizes aliases, strips [P#] prefix, and tolerates punctuation variance across blank lines', async () => {
+    const content = '晨光中，林夜紧握「霜刃」，望向高塔。\n\n“我们必须阻止仪式。”苏晴低声说道。';
+    await db.projects.put(projectRecord());
+    await db.entities.put({
+      id: 'linye', projectId: 'p1', type: 'character', canonicalName: '林夜', aliases: [], createdAt: 1, updatedAt: 1,
+    });
+    await db.entities.put({
+      id: 'suqing', projectId: 'p1', type: 'character', canonicalName: '苏晴', aliases: [], createdAt: 1, updatedAt: 1,
+    });
+    await db.documentVersions.put({
+      id: 'v1', projectId: 'p1', chapterId: 'c1', revision: 1, content,
+      contentHash: await sha256(content), wordCount: content.length, reason: 'manual_snapshot', createdAt: 1, createdBy: 'user',
+    });
+
+    vi.mocked(genWithMeta).mockResolvedValueOnce({
+      text: JSON.stringify({
+        proposals: [
+          {
+            proposedRecordType: 'canon_fact',
+            proposedPayload: { subjectEntityId: 'linye', predicate: '持有武器', objectValue: '霜刃', importance: 'high' },
+            sources: [{ paragraphIndex: 0, quote: '[P0] 林夜紧握「霜刃」' }],
+          },
+          {
+            type: 'story_event',
+            payload: { title: '阻止仪式', summary: '两人决定阻止高塔仪式', storyTime: { timelineId: 'main', order: 1 }, participantEntityIds: ['suqing'] },
+            source: '"我们必须阻止仪式"苏晴低声说道',
+          },
+        ],
+      }),
+      model: 'fake', provider: 'custom' as const, durationMs: 1,
+    });
+
+    const result = await taskRunner.run(
+      'memory_extract',
+      { documentVersionId: 'v1', chapterId: 'c1', chapterNumber: 1, content },
+      { projectId: 'p1' },
+      { targetType: 'memory', targetId: 'v1', baseVersionId: 'v1' },
+    );
+
+    expect(genWithMeta).toHaveBeenCalledTimes(1);
+    const proposals = (result.output as any).proposals;
+    expect(proposals).toHaveLength(2);
+
+    const s0 = proposals[0].sources[0];
+    expect(s0.paragraphIndex).toBe(0);
+    expect(content.slice(s0.startOffset, s0.endOffset)).toBe(s0.quote);
+    expect(s0.quote).toBe('林夜紧握「霜刃」');
+    expect(s0.quoteHash).toBe(await sha256(s0.quote));
+
+    const s1 = proposals[1].sources[0];
+    expect(s1.paragraphIndex).toBe(1);
+    expect(content.slice(s1.startOffset, s1.endOffset)).toBe(s1.quote);
+    expect(s1.quote).toContain('我们必须阻止仪式');
+    expect(s1.quoteHash).toBe(await sha256(s1.quote));
+
+    await candidateService.accept(result.candidateId!);
+    const storedProposals = await db.memoryProposals.where('projectId').equals('p1').toArray();
+    expect(storedProposals).toHaveLength(2);
+    expect(storedProposals.every(p => p.status === 'pending')).toBe(true);
+    await expect(memoryService.validateEvidence('p1', s0)).resolves.toMatchObject({ valid: true });
+    await expect(memoryService.validateEvidence('p1', s1)).resolves.toMatchObject({ valid: true });
+  });
+
+  it('repairs missing sources with schema + text context, and formats human-readable error if retry still lacks sources', async () => {
+    const content = '第一段：少女在雨夜走进古宅。';
+    await db.projects.put(projectRecord());
+    await db.documentVersions.put({
+      id: 'v1', projectId: 'p1', chapterId: 'c1', revision: 1, content,
+      contentHash: await sha256(content), wordCount: content.length, reason: 'manual_snapshot', createdAt: 1, createdBy: 'user',
+    });
+    const broken = JSON.stringify({
+      proposals: [{
+        proposedRecordType: 'story_event',
+        proposedPayload: { title: '进入古宅', summary: '雨夜进入古宅', storyTime: { timelineId: 'main', order: 1 }, participantEntityIds: [] },
+      }],
+    });
+    const fixed = JSON.stringify({
+      proposals: [{
+        proposedRecordType: 'story_event',
+        proposedPayload: { title: '进入古宅', summary: '雨夜进入古宅', storyTime: { timelineId: 'main', order: 1 }, participantEntityIds: [] },
+        sources: [{ paragraphIndex: 0, quote: '少女在雨夜走进古宅。' }],
+      }],
+    });
+    const resultMeta = (text: string) => ({ text, model: 'fake', provider: 'custom' as const, durationMs: 1 });
+
+    // 首次失败 -> 第二次修复成功
+    vi.mocked(genWithMeta)
+      .mockResolvedValueOnce(resultMeta(broken))
+      .mockResolvedValueOnce(resultMeta(fixed));
+    const ok = await taskRunner.run('memory_extract', { documentVersionId: 'v1', chapterId: 'c1', content }, { projectId: 'p1' }, { targetType: 'memory' });
+    expect(genWithMeta).toHaveBeenCalledTimes(2);
+    const repairPrompt = vi.mocked(genWithMeta).mock.calls[1][0];
+    expect(repairPrompt).toContain('少女在雨夜走进古宅');
+    expect(repairPrompt).toContain('sources');
+    expect((ok.output as any).proposals[0].sources[0].quote).toBe('少女在雨夜走进古宅。');
+
+    // 连续两次都缺 sources -> 抛出可读中文报错，不暴露原始 invalid_type JSON 倾倒
+    vi.mocked(genWithMeta).mockReset();
+    vi.mocked(genWithMeta)
+      .mockResolvedValueOnce(resultMeta(broken))
+      .mockResolvedValueOnce(resultMeta(broken));
+    let caughtMessage = '';
+    try {
+      await taskRunner.run('memory_extract', { documentVersionId: 'v1', chapterId: 'c1', content }, { projectId: 'p1' }, { targetType: 'memory' });
+    } catch (error) {
+      caughtMessage = error instanceof Error ? error.message : String(error);
+    }
+    expect(caughtMessage).toContain('AI 输出结构校验失败');
+    expect(caughtMessage).toContain('proposals.0.sources');
+    expect(caughtMessage).not.toContain('"code": "invalid_type"');
+  });
+
+  it('filters partially hallucinated proposals with a warning, and triggers repair when all quotes are hallucinated', async () => {
+    const content = '真实段落：凯尔推开沉重的铁门。';
+    await db.projects.put(projectRecord());
+    await db.documentVersions.put({
+      id: 'v1', projectId: 'p1', chapterId: 'c1', revision: 1, content,
+      contentHash: await sha256(content), wordCount: content.length, reason: 'manual_snapshot', createdAt: 1, createdBy: 'user',
+    });
+    const resultMeta = (text: string) => ({ text, model: 'fake', provider: 'custom' as const, durationMs: 1 });
+
+    // 2 条中 1 条真实、1 条幻觉 -> 保留真实并提示 skipped warning
+    vi.mocked(genWithMeta).mockResolvedValueOnce(resultMeta(JSON.stringify({
+      proposals: [
+        {
+          proposedRecordType: 'canon_fact',
+          proposedPayload: { subjectEntityId: 'kyle', predicate: 'action', objectValue: 'push' },
+          sources: [{ quote: '凯尔推开沉重的铁门。' }],
+        },
+        {
+          proposedRecordType: 'canon_fact',
+          proposedPayload: { subjectEntityId: 'kyle', predicate: 'action', objectValue: 'fly' },
+          sources: [{ quote: '这段原文根本不存在于正文中' }],
+        },
+      ],
+    })));
+    const partial = await taskRunner.run('memory_extract', { documentVersionId: 'v1', chapterId: 'c1', content }, { projectId: 'p1' }, { targetType: 'memory' });
+    expect(genWithMeta).toHaveBeenCalledTimes(1);
+    expect((partial.output as any).proposals).toHaveLength(1);
+    expect(partial.warnings.some(w => w.includes('已跳过 1 条无法在正文精确定位的提取项'))).toBe(true);
+
+    // 全部幻觉 -> 触发自动 repair
+    vi.mocked(genWithMeta).mockReset();
+    vi.mocked(genWithMeta)
+      .mockResolvedValueOnce(resultMeta(JSON.stringify({
+        proposals: [{
+          proposedRecordType: 'canon_fact',
+          proposedPayload: { subjectEntityId: 'kyle', predicate: 'action', objectValue: 'fly' },
+          sources: [{ quote: '完全虚构的句子' }],
+        }],
+      })))
+      .mockResolvedValueOnce(resultMeta(JSON.stringify({
+        proposals: [{
+          proposedRecordType: 'canon_fact',
+          proposedPayload: { subjectEntityId: 'kyle', predicate: 'action', objectValue: 'push' },
+          sources: [{ quote: '凯尔推开沉重的铁门。' }],
+        }],
+      })));
+    const repaired = await taskRunner.run('memory_extract', { documentVersionId: 'v1', chapterId: 'c1', content }, { projectId: 'p1' }, { targetType: 'memory' });
+    expect(genWithMeta).toHaveBeenCalledTimes(2);
+    expect(repaired.warnings).toContain('模型首次输出未通过结构校验，已自动修复一次');
+    expect((repaired.output as any).proposals).toHaveLength(1);
+  });
+
+  it('includes full schema guide, [P0] indexed paragraphs, and flashback time rule in memory_extract prompt', async () => {
+    const content = '回忆起三年前的雪夜，他立下誓言。';
+    await db.projects.put(projectRecord());
+    await db.documentVersions.put({
+      id: 'v1', projectId: 'p1', chapterId: 'c1', revision: 1, content,
+      contentHash: await sha256(content), wordCount: content.length, reason: 'manual_snapshot', createdAt: 1, createdBy: 'user',
+    });
+    vi.mocked(genWithMeta).mockResolvedValueOnce({
+      text: JSON.stringify({
+        proposals: [{
+          proposedRecordType: 'story_event',
+          proposedPayload: { title: '雪夜立誓', summary: '回忆三年前立誓', storyTime: { timelineId: 'main', order: 1, label: '回忆·三年前' }, participantEntityIds: [] },
+          sources: [{ paragraphIndex: 0, quote: '回忆起三年前的雪夜，他立下誓言。' }],
+        }],
+      }),
+      model: 'fake', provider: 'custom' as const, durationMs: 1,
+    });
+
+    await taskRunner.run(
+      'memory_extract',
+      { documentVersionId: 'v1', chapterId: 'c1', chapterNumber: 6, content },
+      { projectId: 'p1' },
+      { targetType: 'memory' },
+    );
+
+    const prompt = vi.mocked(genWithMeta).mock.calls[0][0];
+    expect(prompt).toContain('proposedRecordType');
+    expect(prompt).toContain('proposedPayload');
+    expect(prompt).toContain('sources');
+    expect(prompt).toContain('[P0] 回忆起三年前的雪夜，他立下誓言。');
+    expect(prompt).toContain('回忆');
+  });
+
+  it('matches WebCrypto SHA-256 byte-for-byte in sha256Sync and accepts 20 multi-source memory proposals without transaction deadlock', async () => {
+    const samples = [
+      '',
+      'abc',
+      '轻小说记忆中心测试：林夜与苏晴。',
+      '時間逆行直前の年齢・職業・住居：29歳。',
+      '🌙✨🚀 surrogate pair test & repeated padding boundary 0123456789abcdef0123456789abcdef',
+      '长文本'.repeat(400),
+    ];
+    for (const sample of samples) {
+      const digestBuffer = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sample));
+      const expectedHex = [...new Uint8Array(digestBuffer)].map(b => b.toString(16).padStart(2, '0')).join('');
+      expect(sha256Sync(sample)).toBe(expectedHex);
+    }
+
+    const lines = Array.from({ length: 20 }, (_, i) => `第${i + 1}段：林夜在第${i + 1}次轮回获得了线索${i + 1}，并告知了苏晴。`);
+    const content = lines.join('\n\n');
+    await db.projects.put(projectRecord());
+    await db.entities.put({
+      id: 'linye', projectId: 'p1', type: 'character', canonicalName: '林夜', aliases: [], createdAt: 1, updatedAt: 1,
+    });
+    await db.documentVersions.put({
+      id: 'v1', projectId: 'p1', chapterId: 'c1', revision: 1, content,
+      contentHash: sha256Sync(content), wordCount: content.length, reason: 'manual_snapshot', createdAt: 1, createdBy: 'user',
+    });
+
+    const paragraphs = lines.map((textLine, i) => {
+      const startOffset = content.indexOf(textLine);
+      return {
+        documentVersionId: 'v1',
+        chapterId: 'c1',
+        paragraphIndex: i,
+        startOffset,
+        endOffset: startOffset + textLine.length,
+        quote: textLine,
+        quoteHash: sha256Sync(textLine),
+      };
+    });
+
+    const proposalsPayload = Array.from({ length: 20 }, (_, i) => ({
+      proposedRecordType: 'canon_fact' as const,
+      proposedPayload: { subjectEntityId: 'linye', predicate: `线索${i + 1}`, objectValue: `第${i + 1}次轮回获得` },
+      sources: [paragraphs[i], paragraphs[(i + 1) % 20]],
+    }));
+
+    const candidate = await candidateService.create({
+      projectId: 'p1',
+      taskType: 'memory_extract',
+      targetType: 'memory',
+      targetId: 'v1',
+      baseVersionId: 'v1',
+      payload: { proposals: proposalsPayload },
+    });
+
+    const accepted = await candidateService.accept(candidate.id);
+    expect(accepted.status).toBe('partially_accepted');
+    const savedProposals = await db.memoryProposals.where('projectId').equals('p1').toArray();
+    expect(savedProposals).toHaveLength(20);
+    expect(savedProposals.every(p => p.status === 'pending')).toBe(true);
+    expect(await db.memorySources.where('projectId').equals('p1').count()).toBe(40);
   });
 });

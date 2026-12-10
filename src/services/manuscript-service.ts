@@ -14,6 +14,7 @@ export interface CommitChapterInput {
   candidateId?: string;
   expectedBaseVersionId?: string;
   expectedBaseContentHash?: string;
+  markSceneDraftedId?: string;
 }
 
 export interface CommitChapterResult {
@@ -42,11 +43,14 @@ export class ManuscriptService {
     let stale = false;
     const result = await this.database.transaction(
       'rw',
-      this.database.chapters,
-      this.database.documentVersions,
-      this.database.aiCandidates,
-      this.database.projects,
-      this.database.volumes,
+      [
+        this.database.chapters,
+        this.database.documentVersions,
+        this.database.aiCandidates,
+        this.database.projects,
+        this.database.volumes,
+        this.database.scenes,
+      ],
       async () => {
         const chapter = await this.database.chapters.get(input.chapterId);
         if (!chapter || (input.projectId && chapter.projectId !== input.projectId)) {
@@ -120,6 +124,12 @@ export class ManuscriptService {
           status: nextStatus,
         };
         await this.database.chapters.update(chapter.id, updated);
+        if (input.markSceneDraftedId) {
+          const targetScene = await this.database.scenes.get(input.markSceneDraftedId);
+          if (targetScene && targetScene.projectId === chapter.projectId && targetScene.chapterId === chapter.id) {
+            await this.database.scenes.update(targetScene.id, { drafted: true, updatedAt: Date.now() });
+          }
+        }
         const project = await this.database.projects.get(chapter.projectId);
         if (!project) throw new Error('章节所属作品不存在。');
         const completedDelta = Number(nextStatus === 'complete') - Number(chapter.status === 'complete');

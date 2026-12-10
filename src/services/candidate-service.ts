@@ -4,6 +4,7 @@ import type { LLMResult } from '../llm';
 import { manuscriptService } from './manuscript-service';
 import { projectService, StaleAggregateError } from './project-service';
 import { memoryService } from './memory-service';
+import { resolveMemoryCandidateProposals, type DeclaredNewEntity } from './memory-entity-resolver';
 import { z } from 'zod';
 import { projectViewToRows } from '../database/view-mapper';
 import { chapterRecordSchema, projectRecordSchema, sceneRecordSchema, storyEntitySchema, volumeRecordSchema } from '../database/schemas';
@@ -35,7 +36,11 @@ interface ExtractedMemoryProposal {
 
 const now = () => Date.now();
 const id = () => crypto.randomUUID();
-const contentPayloadSchema = z.object({ content: z.string().min(1), generatedText: z.string().optional() }).passthrough();
+const contentPayloadSchema = z.object({
+  content: z.string().min(1),
+  generatedText: z.string().optional(),
+  sectionSceneId: z.string().min(1).optional(),
+}).passthrough();
 const projectSnapshotSchema = z.object({ kind: z.literal('project_snapshot'), project: z.unknown() }).strict();
 const structuredPayloadSchema = z.record(z.string(), z.unknown());
 const scenePlanPayloadSchema = z.object({ goal: z.string().min(1), conflict: z.string().min(1), turn: z.string().min(1), result: z.string().min(1) }).strict();
@@ -44,10 +49,17 @@ const finalSourceSchema = z.object({
   paragraphIndex: z.number().int().nonnegative(), startOffset: z.number().int().nonnegative(),
   endOffset: z.number().int().positive(), quote: z.string().min(1), quoteHash: z.string().regex(/^[a-f\d]{64}$/i),
 }).strict().refine(source => source.endOffset > source.startOffset, '来源结束偏移必须大于开始偏移');
-const memoryExtractPayloadSchema = z.object({ proposals: z.array(z.object({
-  proposedRecordType: z.enum(['canon_fact', 'story_event', 'character_state', 'character_knowledge', 'relationship', 'plot_thread']),
-  proposedPayload: z.record(z.string(), z.unknown()), sources: z.array(finalSourceSchema).min(1),
-}).strict()) }).strict();
+const memoryExtractPayloadSchema = z.object({
+  proposals: z.array(z.object({
+    proposedRecordType: z.enum(['canon_fact', 'story_event', 'character_state', 'character_knowledge', 'relationship', 'plot_thread']),
+    proposedPayload: z.record(z.string(), z.unknown()), sources: z.array(finalSourceSchema).min(1),
+  }).strict()),
+  newEntities: z.array(z.object({
+    name: z.string().trim().min(1),
+    type: z.enum(['location', 'organization', 'item', 'concept', 'creature']).default('concept'),
+    aliases: z.array(z.string().trim().min(1)).optional(),
+  }).strict()).optional(),
+}).strict();
 const auditPayloadSchema = z.object({ findings: z.array(z.object({ proposalIndex: z.number().int().nonnegative(), risk: z.enum(['low', 'medium', 'high', 'critical']), reason: z.string().min(1) }).strict()) }).strict();
 const continuityPayloadSchema = z.object({ issues: z.array(z.object({ severity: z.enum(['low', 'medium', 'high', 'critical']), category: z.string().min(1), description: z.string().min(1), suggestion: z.string().optional() }).strict()) }).strict();
 
@@ -196,6 +208,10 @@ export class CandidateService {
       if (!candidate.targetId) throw new Error('候选缺少目标章节');
       const content = candidateContent(candidate);
       if (!content?.trim()) throw new Error('候选没有可接受的正文');
+      const sectionSceneId = candidate.payload && typeof candidate.payload === 'object'
+        && typeof (candidate.payload as { sectionSceneId?: unknown }).sectionSceneId === 'string'
+        ? (candidate.payload as { sectionSceneId: string }).sectionSceneId
+        : undefined;
       try {
         const committed = await manuscriptService.commitChapter({
           projectId: candidate.projectId,
@@ -205,6 +221,7 @@ export class CandidateService {
           candidateId: candidate.id,
           expectedBaseVersionId: candidate.baseVersionId,
           expectedBaseContentHash: candidate.baseContentHash,
+          markSceneDraftedId: sectionSceneId,
         });
         void committed;
       } catch (error) {
@@ -258,15 +275,24 @@ export class CandidateService {
 
     // Memory extraction creates reviewable proposals; it never confirms canon.
     if (candidate.targetType === 'memory') {
-      const payload = candidate.payload as { proposals?: ExtractedMemoryProposal[] };
+      const payload = candidate.payload as { proposals?: ExtractedMemoryProposal[]; newEntities?: DeclaredNewEntity[] };
       if (!Array.isArray(payload?.proposals)) {
         // Reviews/audits are persisted AI artifacts but do not mutate canon.
         await db.aiCandidates.update(candidate.id, { status: 'accepted', acceptedAt: now(), updatedAt: now() });
         return (await this.get(candidate.id))!;
       }
       await db.transaction('rw', db.tables, async () => {
+        const { proposals: resolvedProposals } = await resolveMemoryCandidateProposals(
+          candidate.projectId,
+          payload.proposals!.map(item => ({
+            proposedRecordType: item.proposedRecordType,
+            proposedPayload: (item.proposedPayload && typeof item.proposedPayload === 'object' ? item.proposedPayload : {}) as Record<string, unknown>,
+            sources: item.sources,
+          })),
+          payload.newEntities,
+        );
         const proposals = [];
-        for (const proposal of payload.proposals!) {
+        for (const proposal of resolvedProposals) {
           proposals.push(await memoryService.createProposal({
             projectId: candidate.projectId,
             candidateId: candidate.id,

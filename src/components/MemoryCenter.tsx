@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, ArrowRight, Check, Code2, Database, ExternalLink, FileInput, Pencil, Plus, RefreshCw, ShieldAlert, Sparkles, X,
+  AlertTriangle, ArrowRight, Check, Code2, Database, ExternalLink, FileInput, Layers, Pencil, Plus, RefreshCw, ShieldAlert, Sparkles, X,
 } from 'lucide-react';
 import type { DocumentVersion, EntityType, MemoryProposal, ProposedRecordType, SourceExcerpt, StoryEntity } from '../v2-types';
 import { memoryService, type AuditFindingInput, type KnowledgeAtTimeResult, type MemoryCenterSnapshot } from '../services/memory-service';
@@ -9,6 +9,7 @@ import { useProjectSession } from '../store/ProjectStoreContext';
 import SourceViewer from './SourceViewer';
 import { useAIActivity } from './AIActivity';
 import { taskRunner } from '../services/task-runner';
+import ModuleModelPicker from './ModuleModelPicker';
 import {
   RECORD_TYPE_LABELS,
   buildManualProposalPayload,
@@ -17,6 +18,8 @@ import {
   formatVersionOptionLabel,
   type ManualFormState,
 } from '../utils/memory-form';
+
+const BatchMemoryExtractModal = lazy(() => import('./BatchMemoryExtractModal'));
 
 type Tab = 'entities' | 'facts' | 'events' | 'states' | 'knowledge' | 'relationships' | 'threads' | 'proposals';
 
@@ -75,6 +78,7 @@ export default function MemoryCenter({
   const [knowledgeResult, setKnowledgeResult] = useState<KnowledgeAtTimeResult>();
   const [versions, setVersions] = useState<DocumentVersion[]>([]);
   const [showManualForm, setShowManualForm] = useState(false);
+  const [showBatchModal, setShowBatchModal] = useState(false);
   const [extractVersionId, setExtractVersionId] = useState('');
   const [notice, setNotice] = useState('');
   const [noticeHasCandidates, setNoticeHasCandidates] = useState(false);
@@ -253,16 +257,19 @@ export default function MemoryCenter({
       const result = await taskRunner.run('memory_extract', {
         documentVersionId: version.id,
         chapterId: version.chapterId,
+        chapterNumber: chapterNumbers.get(version.chapterId)?.number,
         content: version.content,
-        entities: snapshot.entities.map(entity => ({ id: entity.id, type: entity.type, name: entity.canonicalName })),
-        confirmedFacts: snapshot.facts.filter(fact => fact.status === 'confirmed'),
+        entities: snapshot.entities.map(entity => ({ id: entity.id, type: entity.type, name: entity.canonicalName, aliases: entity.aliases })),
+        confirmedFacts: snapshot.facts.filter(fact => fact.status === 'confirmed').map(fact => ({
+          id: fact.id, subjectEntityId: fact.subjectEntityId, predicate: fact.predicate, objectValue: fact.objectValue,
+        })),
       }, { projectId, signal: release.signal }, { targetType: 'memory', targetId: version.id, baseVersionId: version.id });
-      setNotice(`提取候选已保存（${(result.output as { proposals: unknown[] }).proposals.length} 条），请到候选审核中确认后进入记忆提案审核。`);
+      const warningText = result.warnings.length ? `（${result.warnings.join('；')}）` : '';
+      setNotice(`提取候选已保存（${(result.output as { proposals: unknown[] }).proposals.length} 条）${warningText}，请到候选审核中确认后进入记忆提案审核。`);
       setNoticeHasCandidates(true);
     } catch (extractError) {
       if (!release.signal.aborted) {
         setError(extractError instanceof Error ? extractError.message : '记忆提取失败');
-        session.onError(extractError);
       }
     } finally { setBusy(false); release(); }
   };
@@ -286,11 +293,13 @@ export default function MemoryCenter({
           <div className="flex items-center gap-2"><Database size={18} className="text-rose-700" /><h2 className="font-semibold text-stone-900">记忆中心</h2></div>
           <p className="text-xs text-stone-500 mt-1">正典、角色认知与原文证据</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <ModuleModelPicker moduleKey="memory" compact />
           <select aria-label="AI 记忆提取版本" value={extractVersionId} onChange={event => setExtractVersionId(event.target.value)} className="field-input text-xs max-w-56">
             <option value="">选择正文版本</option>{versions.map(version => <option key={version.id} value={version.id}>{formatVersionOptionLabel(version, chapterNumbers)}</option>)}
           </select>
           <button type="button" disabled={loading || busy || !extractVersionId} onClick={() => void extractMemory()} className="btn-primary text-xs"><Sparkles size={13} /> AI 提取</button>
+          <button type="button" disabled={loading || busy} onClick={() => setShowBatchModal(true)} className="btn-ghost text-xs"><Layers size={13} /> 批量提取</button>
           <button type="button" title="刷新" onClick={() => void load()} disabled={loading || busy} className="btn-ghost p-2"><RefreshCw size={15} className={loading ? 'animate-spin' : ''} /></button>
         </div>
       </header>
@@ -513,6 +522,16 @@ export default function MemoryCenter({
       </div>}
 
       {sourcePreview && <SourceViewer source={sourcePreview} onClose={() => setSourcePreview(undefined)} />}
+      {showBatchModal && (
+        <Suspense fallback={null}>
+          <BatchMemoryExtractModal
+            projectId={projectId}
+            onClose={() => setShowBatchModal(false)}
+            onCompleted={load}
+            onNavigateCandidates={onNavigateCandidates}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

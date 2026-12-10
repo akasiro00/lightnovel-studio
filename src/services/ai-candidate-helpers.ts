@@ -38,6 +38,7 @@ export async function createChapterContentCandidate(
   taskType: string,
   content: string,
   generatedText?: string,
+  sectionSceneId?: string,
 ): Promise<string> {
   await session.saveNow();
   const telemetry = consumeGenerationResults();
@@ -50,7 +51,11 @@ export async function createChapterContentCandidate(
     targetId: chapterId,
     baseVersionId: chapter.currentVersionId,
     baseContentHash: chapter.contentHash,
-    payload: { content, ...(generatedText === undefined ? {} : { generatedText }) },
+    payload: {
+      content,
+      ...(generatedText === undefined ? {} : { generatedText }),
+      ...(sectionSceneId ? { sectionSceneId } : {}),
+    },
     ...telemetry,
   });
   return candidate.id;

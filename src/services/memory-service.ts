@@ -1,5 +1,7 @@
+import Dexie from 'dexie';
 import { z } from 'zod';
 import { db } from '../database/db';
+import { sha256Sync } from '../database/hash';
 import type {
   CanonFact,
   AICandidate,
@@ -207,9 +209,7 @@ export function splitParagraphs(content: string): DerivedParagraph[] {
 }
 
 export async function sha256(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  return sha256Sync(value);
 }
 
 function compareStoryTime(left: StoryTime, right: StoryTime): number | undefined {
@@ -405,14 +405,14 @@ export class MemoryService {
     if (version.chapterId !== anchor.chapterId || version.sceneId !== anchor.sceneId) {
       return { valid: false, reason: '来源的章节或场景与版本不匹配', anchor };
     }
-    if (await sha256(version.content) !== version.contentHash.toLowerCase()) {
+    if (sha256Sync(version.content) !== version.contentHash.toLowerCase()) {
       return { valid: false, reason: '来源版本正文哈希不匹配，版本可能已被修改', anchor };
     }
     const actual = version.content.slice(anchor.startOffset, anchor.endOffset);
     if (actual !== anchor.quote) {
       return { valid: false, reason: 'quote 与版本正文指定偏移不匹配', anchor };
     }
-    if (await sha256(anchor.quote) !== anchor.quoteHash.toLowerCase()) {
+    if (sha256Sync(anchor.quote) !== anchor.quoteHash.toLowerCase()) {
       return { valid: false, reason: 'quoteHash 与 quote 不匹配', anchor };
     }
     const paragraph = splitParagraphs(version.content)[anchor.paragraphIndex];
@@ -500,11 +500,16 @@ export class MemoryService {
       risk: maxRisk(conflicts),
       status: 'pending',
     } as MemoryProposal;
-    await db.transaction('rw', db.memorySources, db.memoryConflicts, db.memoryProposals, async () => {
+    const persist = async () => {
       await db.memorySources.bulkPut(sourceRows);
       if (conflicts.length) await db.memoryConflicts.bulkPut(conflicts);
       await db.memoryProposals.put(proposal);
-    });
+    };
+    if (Dexie.currentTransaction) {
+      await persist();
+    } else {
+      await db.transaction('rw', db.memorySources, db.memoryConflicts, db.memoryProposals, persist);
+    }
     return proposal;
   }
 
