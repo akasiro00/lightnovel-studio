@@ -1,0 +1,509 @@
+import { gen } from '../llm';
+import {
+  coerceText,
+  contextBuilderPrompt,
+  extractJSON,
+  genWithContext,
+  stripChapterHeading,
+  unwrapArray,
+  type StreamDeltaCallback,
+  type WritingTimeOverride,
+} from '../generation';
+import type { Chapter, Project, Scene } from '../types';
+import {
+  getEffectiveChapterTargetLength,
+  getRecommendedSectionCount,
+  getWritingMode,
+  promptUnitLabels,
+} from '../utils/writing-mode';
+
+export const SECTION_SEPARATOR = '\n\n◇\n\n';
+
+export interface SectionPlanItem {
+  title: string;
+  location: string;
+  time: string;
+  pov: string;
+  characters: string;
+  objective: string;
+  conflict: string;
+  turn: string;
+  outcome: string;
+  events: string;
+  emotion: string;
+  keyDialogue: string;
+  foreshadowing: string;
+  targetLength: number;
+}
+
+export interface DraftSectionOptions {
+  instruction?: string;
+  disclosure?: 'pov_only' | 'pov_plus_tagged' | 'omniscient';
+  povEntityId?: string;
+  prevChapterContent?: string;
+  recentChapterSummaries?: string[];
+  onDelta?: StreamDeltaCallback;
+  promptDirectives?: string;
+  timeOverride?: WritingTimeOverride;
+}
+
+export function stripSectionHeading(text: string): string {
+  return stripChapterHeading(text);
+}
+
+export function appendSectionContent(existingContent: string, sectionText: string): string {
+  const cleanSection = sectionText.trim();
+  const cleanExisting = existingContent.trimEnd();
+  if (!cleanExisting.trim()) return cleanSection;
+  if (!cleanSection) return cleanExisting;
+  return `${cleanExisting}${SECTION_SEPARATOR}${cleanSection}`;
+}
+
+function matchCharacterIds(project: Project, rawNames: string): { povEntityId?: string; participantEntityIds: string[] } {
+  const names = rawNames
+    .split(/[、，,/＆&]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const participantEntityIds: string[] = [];
+  for (const name of names) {
+    const matched = project.characters.find(c => c.name === name || c.name.includes(name) || name.includes(c.name));
+    if (matched && !participantEntityIds.includes(matched.id)) {
+      participantEntityIds.push(matched.id);
+    }
+  }
+  return { participantEntityIds };
+}
+
+export function mergeChapterSections(
+  project: Project,
+  chapterId: string,
+  plannedSections: SectionPlanItem[],
+): Project {
+  const targetChapter = project.chapters.find(c => c.id === chapterId);
+  if (!targetChapter) throw new Error('目标章节不存在，无法合并拆节结果');
+  const draftedScenes = (targetChapter.scenes || []).filter(scene => Boolean(scene.drafted));
+  const newScenes: Scene[] = plannedSections.map(item => {
+    const povName = item.pov.trim();
+    const povChar = povName
+      ? project.characters.find(c => c.name === povName || c.name.includes(povName))
+      : undefined;
+    const { participantEntityIds } = matchCharacterIds(project, `${item.characters}、${item.pov}`);
+    return {
+      id: crypto.randomUUID(),
+      title: item.title,
+      location: item.location,
+      time: item.time,
+      pov: item.pov,
+      characters: item.characters,
+      events: item.events,
+      emotion: item.emotion,
+      keyDialogue: item.keyDialogue,
+      foreshadowing: item.foreshadowing,
+      objective: item.objective,
+      conflict: item.conflict,
+      turn: item.turn,
+      outcome: item.outcome,
+      ...(povChar ? { povEntityId: povChar.id } : {}),
+      ...(participantEntityIds.length ? { participantEntityIds } : {}),
+      targetLength: item.targetLength,
+      drafted: false,
+    };
+  });
+
+  return {
+    ...project,
+    chapters: project.chapters.map(chapter => (
+      chapter.id === chapterId
+        ? { ...chapter, scenes: [...draftedScenes, ...newScenes] }
+        : chapter
+    )),
+  };
+}
+
+export function buildSectionPlanPrompt(
+  project: Project,
+  chapter: Chapter,
+  options?: { sectionCount?: number; chapterTargetLength?: number },
+): string {
+  const isJa = project.lang === 'ja';
+  const mode = getWritingMode(project);
+  const units = promptUnitLabels(mode, project.lang);
+  const volume = (project.volumes || []).find(v => v.id === chapter.volumeId);
+  const effectiveTarget = Math.max(
+    500,
+    Math.round(options?.chapterTargetLength ?? getEffectiveChapterTargetLength(project)),
+  );
+  const draftedScenes = (chapter.scenes || []).filter(s => Boolean(s.drafted));
+  const draftedTotal = draftedScenes.reduce((sum, s) => sum + (s.targetLength ?? 0), 0);
+  const remainingTarget = Math.max(500, effectiveTarget - draftedTotal);
+  const totalSectionTarget = Math.max(
+    1,
+    Math.min(12, Math.trunc(options?.sectionCount ?? getRecommendedSectionCount(effectiveTarget, project.lang))),
+  );
+  const neededCount = Math.max(1, totalSectionTarget - draftedScenes.length);
+  const avgLength = Math.max(400, Math.round(remainingTarget / neededCount));
+
+  const charList = project.characters
+    .map(c => `${c.name}（${c.role}）：${c.personalityKeywords}；${c.motivation}`)
+    .join('\n');
+
+  const draftedInfo = draftedScenes.length
+    ? draftedScenes.map((s, idx) => `${idx + 1}. 「${s.title}」（${s.targetLength ?? avgLength}字）：${s.events || s.outcome || '執筆済み'}`).join('\n')
+    : (isJa ? '（なし）' : '（无）');
+
+  if (isJa) {
+    return `あなたはプロのライトノベル構成編集者です。以下の第${chapter.number}${units.chapter}を、長文崩壊を防ぐため ${neededCount} 個の独立した「${units.section}（シーン）」に分割してください。
+
+【物語総綱／メインプロット】\n${project.storyOutline?.trim() || '（未設定）'}
+【現在の${units.volume}綱】\n${volume?.outline?.trim() || '（未設定）'}
+【第${chapter.number}${units.chapter}「${chapter.title}」のあらすじ】\n${chapter.summary?.trim() || '（未設定）'}
+【主要人物】\n${charList || '（未設定）'}
+【執筆済みの${units.section}（変更不可・これより続きのみ設計）】\n${draftedInfo}
+
+【分割ルール】
+1. これから新規に生成する ${neededCount} ${units.section} のみを出力すること（既執筆${units.section}は含めない）。
+2. 各${units.section}の targetLength の合計が約 ${remainingTarget} 字（1${units.section}あたり約 ${avgLength} 字目安、全体で約 ${effectiveTarget} 字）になるよう配分すること。
+3. 各${units.section}に必ず明確な目標（objective）・対立（conflict）・転換（turn）・到達点（outcome）を持たせ、次の${units.section}の内容を先取りしないこと。
+4. JSON配列のみ出力（${neededCount}件）：
+[{"title":"節タイトル","location":"場所","time":"時刻・時間帯","pov":"視点人物名","characters":"登場人物（、区切り）","objective":"この節の目的","conflict":"中心対立・障壁","turn":"転換点","outcome":"この節の到達状態（ここで止める）","events":"具体的な出来事","emotion":"感情の動き・山場","keyDialogue":"印象的な台詞案","foreshadowing":"伏線の設置または回収","targetLength":${avgLength}}]`;
+  }
+
+  return `你是专业轻小说结构编辑。为了防止 AI 一次性写太长导致后期注水或跑偏，请把第${chapter.number}${units.chapter}《${chapter.title}》拆分为 ${neededCount} 个依次推进的「${units.section}（场景）」。
+
+【${mode === 'web' ? '连载主线' : '故事总纲'}】\n${project.storyOutline?.trim() || '（未设置）'}
+【当前${units.volume}纲】\n${volume?.outline?.trim() || '（未设置）'}
+【第${chapter.number}${units.chapter}《${chapter.title}》${units.chapter}纲】\n${chapter.summary?.trim() || '（未设置）'}
+【主要角色】\n${charList || '（未设置）'}
+【已写完并锁定的${units.section}（只需拆分接下来的未写部分）】\n${draftedInfo}
+
+【拆节要求】
+1. 只输出剩余尚未写作的 ${neededCount} 个${units.section}，不要重复上面已写完的${units.section}。
+2. 这 ${neededCount} 个${units.section}的 targetLength 之和应接近 ${remainingTarget} 字（每${units.section}约 ${avgLength} 字，全${units.chapter}总目标约 ${effectiveTarget} 字）。
+3. 每${units.section}必须有清晰的起止边界：目标（objective）、冲突（conflict）、转折（turn）与落点（outcome），各${units.section}事件衔接紧密且边界清晰。
+4. 只输出严格合法的 JSON 数组（共 ${neededCount} 项）：
+[{"title":"节标题","location":"地点","time":"时间","pov":"视角人物","characters":"出场人物（用、分隔）","objective":"本节目标","conflict":"阻碍/冲突","turn":"转折点","outcome":"本节结束状态（写到这里停下）","events":"具体发生事件","emotion":"情绪起伏/高潮","keyDialogue":"关键台词参考","foreshadowing":"埋下或回收的伏笔","targetLength":${avgLength}}]`;
+}
+
+export async function generateChapterSections(
+  project: Project,
+  chapter: Chapter,
+  options?: { sectionCount?: number; chapterTargetLength?: number },
+): Promise<SectionPlanItem[]> {
+  if (!chapter.summary?.trim() && !(chapter.scenes?.length)) {
+    throw new Error('请先生成或填写本章节大纲，再进行 AI 拆节');
+  }
+  const effectiveTarget = Math.max(
+    500,
+    Math.round(options?.chapterTargetLength ?? getEffectiveChapterTargetLength(project)),
+  );
+  const draftedScenes = (chapter.scenes || []).filter(s => Boolean(s.drafted));
+  const totalSections = Math.max(
+    1,
+    Math.min(12, Math.trunc(options?.sectionCount ?? getRecommendedSectionCount(effectiveTarget, project.lang))),
+  );
+  const neededCount = Math.max(1, totalSections - draftedScenes.length);
+  const fallbackLength = Math.max(500, Math.round(Math.max(500, effectiveTarget - draftedScenes.reduce((s, item) => s + (item.targetLength ?? 0), 0)) / neededCount));
+
+  const prompt = buildSectionPlanPrompt(project, chapter, options);
+  const raw = await gen(prompt, 8192, undefined, undefined, 'planning');
+  const parsed = extractJSON(raw);
+  const list = unwrapArray(parsed, ['sections', 'scenes', 'items', 'data']);
+  if (!list || !list.length) {
+    throw new Error('AI 拆节结果为空或格式不正确，请重试');
+  }
+  return list.map((entry, idx) => {
+    const obj = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    const rawTarget = Number(obj.targetLength);
+    const targetLength = Number.isFinite(rawTarget) && rawTarget >= 300
+      ? Math.min(50000, Math.round(rawTarget))
+      : fallbackLength;
+    return {
+      title: coerceText(obj.title) || `第${draftedScenes.length + idx + 1}节`,
+      location: coerceText(obj.location),
+      time: coerceText(obj.time),
+      pov: coerceText(obj.pov),
+      characters: coerceText(obj.characters, '、'),
+      objective: coerceText(obj.objective),
+      conflict: coerceText(obj.conflict),
+      turn: coerceText(obj.turn),
+      outcome: coerceText(obj.outcome),
+      events: coerceText(obj.events),
+      emotion: coerceText(obj.emotion),
+      keyDialogue: coerceText(obj.keyDialogue),
+      foreshadowing: coerceText(obj.foreshadowing),
+      targetLength,
+    };
+  });
+}
+
+function buildWebPacingBlock(isJa: boolean): string {
+  if (isJa) {
+    return `
+【Web 連載リズム特別ルール（厳守）】
+1. 冒頭の掴み：最初の3行以内に出来事や会話に入り、長い状況説明や前回のおさらいを置かない。
+2. テンポ：スマートフォンでの読みやすさを意識し、段落を短めに保ち（1段落2〜3文目安）、会話と動きを多くする。
+3. 推進力：必ず明確な状況進展・情報の開示・カタルシス（小見せ場）を含める。
+4. 引き（クリフハンガー）：末尾は次の展開が気になる疑問・新事態・決定的な一言で切る。`;
+  }
+  return `
+【Web 连载节奏特别要求（必须遵守）】
+1. 黄金前三行：开头 3 行内必须进入具体动作、冲突或对话，禁止大段背景铺垫与前情回顾。
+2. 手机阅读排版：段落短小精悍（每段 1～3 句），对话与即时感官动作密度高，少用大段闷写。
+3. 推进与爽点：必须包含至少一个明确的剧情推进点、信息揭晓或情绪小高潮/爽点。
+4. 话末悬念（引き）：结尾必须落在未解的疑问、突然出现的变数或极具张力的台词上。`;
+}
+
+export function buildSectionDraftPrompt(params: {
+  project: Project;
+  chapter: Chapter;
+  sceneIndex: number;
+  contextPreview: string;
+  options?: DraftSectionOptions;
+}): { prompt: string; maxTokens: number; targetLength: number } {
+  const { project, chapter, sceneIndex, contextPreview, options } = params;
+  const scenes = chapter.scenes || [];
+  const currentScene = scenes[sceneIndex];
+  if (!currentScene) throw new Error('目标节索引无效');
+
+  const isJa = project.lang === 'ja';
+  const mode = getWritingMode(project);
+  const units = promptUnitLabels(mode, project.lang);
+  const effectiveChapterTarget = getEffectiveChapterTargetLength(project);
+  const defaultSectionTarget = Math.max(500, Math.round(effectiveChapterTarget / Math.max(1, scenes.length)));
+  const targetLength = Math.max(300, Math.round(currentScene.targetLength ?? defaultSectionTarget));
+  const maxTokens = Math.min(16000, Math.max(1500, Math.ceil(targetLength * 1.8)));
+  const isLastSection = sceneIndex === scenes.length - 1;
+
+  const roadmap = scenes.map((scene, idx) => {
+    if (idx < sceneIndex) {
+      return isJa
+        ? `${idx + 1}. 【執筆済み】「${scene.title}」：${scene.outcome || scene.events || '完了'}`
+        : `${idx + 1}. 【已写】《${scene.title}》：${scene.outcome || scene.events || '已写完'}`;
+    }
+    if (idx === sceneIndex) {
+      return isJa
+        ? `${idx + 1}. 【今回の執筆対象：この節のみ執筆】「${scene.title}」\n   場所：${scene.location || '未定'}｜時間：${scene.time || '未定'}｜視点：${scene.pov || '未定'}｜人物：${scene.characters || '未定'}\n   目標：${scene.objective || '未定'}｜対立：${scene.conflict || '未定'}｜転換：${scene.turn || '未定'}｜到達点：${scene.outcome || '未定'}\n   出来事：${scene.events || '未定'}\n   感情：${scene.emotion || '未定'}｜台詞案：${scene.keyDialogue || 'なし'}｜伏線：${scene.foreshadowing || 'なし'}`
+        : `${idx + 1}. 【当前目标：只写这一节】《${scene.title}》\n   地点：${scene.location || '未定'}｜时间：${scene.time || '未定'}｜视角：${scene.pov || '未定'}｜人物：${scene.characters || '未定'}\n   目标：${scene.objective || '未定'}｜冲突：${scene.conflict || '未定'}｜转折：${scene.turn || '未定'}｜本节落点：${scene.outcome || '未定'}\n   事件：${scene.events || '未定'}\n   情感：${scene.emotion || '未定'}｜关键台词：${scene.keyDialogue || '无'}｜伏笔：${scene.foreshadowing || '无'}`;
+    }
+    return isJa
+      ? `${idx + 1}. 【後続節——以下の展開は絶対に先取りしないこと】「${scene.title}」：${scene.events || scene.objective || '後続予定'}`
+      : `${idx + 1}. 【后续节——严格禁止提前写出以下情节】《${scene.title}》：${scene.events || scene.objective || '后续安排'}`;
+  }).join('\n');
+
+  const writtenInChapter = chapter.content.trim();
+  let continuityBlock: string;
+  if (writtenInChapter) {
+    continuityBlock = isJa
+      ? `【本${units.chapter}の直前までの本文末尾（自然に直結させること）】\n${writtenInChapter.slice(-1500)}`
+      : `【本${units.chapter}已写正文末尾（请从此处无缝衔接）】\n${writtenInChapter.slice(-1500)}`;
+  } else if (options?.prevChapterContent?.trim()) {
+    const recap = mode === 'web' && options.recentChapterSummaries?.length
+      ? (isJa
+        ? `\n直近のあらすじ（説明し直さず前提として把握）：\n${options.recentChapterSummaries.join('\n')}`
+        : `\n最近剧情摘要（仅供参考背景，严禁在开头复述前情）：\n${options.recentChapterSummaries.join('\n')}`)
+      : '';
+    continuityBlock = isJa
+      ? `【前${units.chapter}の末尾】\n${options.prevChapterContent.trim().slice(-600)}${recap}`
+      : `【上一${units.chapter}结尾】\n${options.prevChapterContent.trim().slice(-600)}${recap}`;
+  } else {
+    continuityBlock = isJa ? `（第${chapter.number}${units.chapter}の冒頭${units.section}）` : `（本${units.chapter}第 1 ${units.section}开篇）`;
+  }
+
+  const endingRule = isLastSection
+    ? (isJa
+      ? `本${units.section}は第${chapter.number}${units.chapter}の最終${units.section}です。本${units.chapter}の締めくくりと、次${units.chapter}へ繋がる強い引き・伏線を残して終えてください。`
+      : `本${units.section}是第${chapter.number}${units.chapter}的最后一${units.section}，请自然收束本${units.chapter}并在结尾留下吸引读者追看下一${units.chapter}的悬念钩子。`)
+    : (isJa
+      ? `【重要】本${units.section}は全${scenes.length}${units.section}中の第${sceneIndex + 1}${units.section}です。本${units.section}の到達点（outcome）に達した時点で筆を止め、${units.chapter}全体を完結させたり後続${units.section}の展開を先取りしたりしないでください。`
+      : `【重要边界】本${units.section}只是第${chapter.number}${units.chapter}的第 ${sceneIndex + 1}/${scenes.length} ${units.section}！写到本${units.section}的「本节落点（outcome）」即可收住，绝对不要提前收尾整${units.chapter}，也绝对不要抢写后续${units.section}的剧情！`);
+
+  const extraDirectives = [
+    mode === 'web' ? buildWebPacingBlock(isJa) : '',
+    options?.promptDirectives?.trim()
+      ? `\n\n${isJa ? '【執筆スタイル・スキル指示】' : '【写作风格与 Skill 指令】'}\n${options.promptDirectives.trim()}`
+      : '',
+    options?.instruction?.trim()
+      ? `\n\n${isJa ? '【作者からの追加指示】' : '【作者附加指令】'}\n${options.instruction.trim()}`
+      : '',
+  ].join('');
+
+  if (isJa) {
+    const prompt = `あなたはプロのライトノベル作家です。第${chapter.number}${units.chapter}「${chapter.title}」のうち、指定された第 ${sceneIndex + 1}/${scenes.length} ${units.section} の本文のみを執筆してください。
+
+【作品】${project.title}（${project.genre}）
+【世界観】${project.world.overview}
+【禁止事項】${project.world.constraints || 'なし'}
+${contextPreview}
+
+【本${units.chapter}の${units.section}構成表】
+${roadmap}
+
+${continuityBlock}
+
+【執筆ルール（厳守）】
+1. 文字数：目標は約 ${targetLength} 字（${Math.round(targetLength * 0.8)}〜${Math.round(targetLength * 1.2)} 字を目安に中身の濃い描写で書くこと）。
+2. ${endingRule}
+3. 感覚：視覚以外の感覚（聴覚・触覚・嗅覚など）を2つ以上含め、会話「」と心理描写（）を自然に生かすこと。
+4. インデント：段落頭は全角スペース「　」で始めること。${extraDirectives}
+
+見出しや節タイトルは書かず、この節の本文のみを直接出力してください：`;
+    return { prompt, maxTokens, targetLength };
+  }
+
+  const prompt = `你是专业轻小说作家。请专注于写作第${chapter.number}${units.chapter}《${chapter.title}》的第 ${sceneIndex + 1}/${scenes.length} ${units.section}正文，写深写透当前节的细节、感官、对话与人物互动。
+
+【作品】${project.title}（${project.genre}）
+【世界观】${project.world.overview}
+【禁用词汇】${project.world.constraints || '无'}
+${contextPreview}
+
+【本${units.chapter}分节路线图】
+${roadmap}
+
+${continuityBlock}
+
+【硬性要求——必须严格遵守】
+1. 字数要求：本${units.section}目标约 ${targetLength} 字（建议写在 ${Math.round(targetLength * 0.8)}～${Math.round(targetLength * 1.25)} 字之间，用丰富的细节、对话和动作撑起篇幅，切忌匆忙略写）。
+2. ${endingRule}
+3. 感官与细节：至少融入视觉以外的 2 种感官（听觉/触觉/嗅觉等）和至少 1 个新鲜比喻；对话用「」，心理活动用（）。
+4. 排版与禁用：每段首行用全角空格　缩进；禁用破折号——，用逗号或句号替代。${extraDirectives}
+
+不要输出章节标题或节标题，直接输出本节正文：`;
+
+  return { prompt, maxTokens, targetLength };
+}
+
+export async function draftSection(
+  project: Project,
+  chapter: Chapter,
+  sceneId: string,
+  options?: DraftSectionOptions,
+): Promise<string> {
+  const scenes = chapter.scenes || [];
+  const sceneIndex = scenes.findIndex(s => s.id === sceneId);
+  if (sceneIndex < 0) throw new Error('指定的节不存在于当前章节');
+  const scene = scenes[sceneIndex];
+  const hasPov = Boolean(options?.povEntityId || scene.povEntityId || project.characters.some(c => c.name === scene.pov));
+  const disclosure = options?.disclosure ?? (hasPov ? 'pov_plus_tagged' : 'omniscient');
+  const context = await contextBuilderPrompt(
+    project,
+    chapter,
+    'draft_scene',
+    disclosure,
+    scene.id,
+    scene.participantEntityIds ?? [],
+    options?.instruction || scene.events || `撰写第${sceneIndex + 1}节《${scene.title}》`,
+    options?.povEntityId ?? scene.povEntityId,
+    options?.timeOverride,
+  );
+  const { prompt, maxTokens } = buildSectionDraftPrompt({
+    project,
+    chapter,
+    sceneIndex,
+    contextPreview: context.promptPreview,
+    options,
+  });
+  return stripSectionHeading(await genWithContext(context, prompt, maxTokens, options?.onDelta));
+}
+
+export function buildWebEpisodePrompt(params: {
+  project: Project;
+  chapter: Chapter;
+  contextPreview: string;
+  options?: DraftSectionOptions;
+}): { prompt: string; maxTokens: number; targetLength: number } {
+  const { project, chapter, contextPreview, options } = params;
+  const isJa = project.lang === 'ja';
+  const targetLength = getEffectiveChapterTargetLength({ ...project, writingMode: 'web' });
+  const maxTokens = Math.min(16000, Math.max(1500, Math.ceil(targetLength * 1.8)));
+
+  const prevParts: string[] = [];
+  if (options?.recentChapterSummaries?.length) {
+    prevParts.push(
+      isJa
+        ? `【直近の展開メモ（説明し直さず前提として把握）】\n${options.recentChapterSummaries.join('\n')}`
+        : `【最近几话脉络（仅供衔接参考，严禁在开头复述前情）】\n${options.recentChapterSummaries.join('\n')}`,
+    );
+  }
+  if (options?.prevChapterContent?.trim()) {
+    prevParts.push(
+      isJa
+        ? `【前話の末尾】\n${options.prevChapterContent.trim().slice(-600)}`
+        : `【上一话结尾】\n${options.prevChapterContent.trim().slice(-600)}`,
+    );
+  }
+  const prevContext = prevParts.length
+    ? prevParts.join('\n\n')
+    : (isJa ? '（第1話・連載開始）' : '（第 1 话·连载开篇）');
+
+  const extraDirectives = [
+    buildWebPacingBlock(isJa),
+    options?.promptDirectives?.trim()
+      ? `\n\n${isJa ? '【執筆スタイル・スキル指示】' : '【写作风格与 Skill 指令】'}\n${options.promptDirectives.trim()}`
+      : '',
+    options?.instruction?.trim()
+      ? `\n\n${isJa ? '【作者からの追加指示】' : '【作者附加指令】'}\n${options.instruction.trim()}`
+      : '',
+  ].join('');
+
+  if (isJa) {
+    const prompt = `あなたは Web 小説（なろう・カクヨム系）の人気作家です。第${chapter.number}話「${chapter.title}」の本文を1話分まるごと執筆してください。
+
+【作品】${project.title}（${project.genre}）
+【世界観】${project.world.overview}
+【禁止事項】${project.world.constraints || 'なし'}
+${contextPreview}
+${prevContext}
+
+【基本ルール】
+1. 文字数：目標は約 ${targetLength} 字（${Math.round(targetLength * 0.8)}〜${Math.round(targetLength * 1.2)} 字を目安）。
+2. 会話は「」、心理描写は（）、段落頭は全角スペース「　」でインデント。${extraDirectives}
+
+話タイトルは書かず、第${chapter.number}話の本文のみを直接出力してください：`;
+    return { prompt, maxTokens, targetLength };
+  }
+
+  const prompt = `你是人气 Web 连载轻小说作家。请一次性写出第${chapter.number}话《${chapter.title}》的完整正文。
+
+【作品】${project.title}（${project.genre}）
+【世界观】${project.world.overview}
+【禁用词汇】${project.world.constraints || '无'}
+${contextPreview}
+${prevContext}
+
+【基本规范】
+1. 字数目标：约 ${targetLength} 字（建议控制在 ${Math.round(targetLength * 0.8)}～${Math.round(targetLength * 1.2)} 字）。
+2. 感官与格式：对话用「」，心理活动用（），每段首行全角空格　缩进；禁用破折号——。${extraDirectives}
+
+不要输出话标题或说明文字，直接输出本话正文：`;
+
+  return { prompt, maxTokens, targetLength };
+}
+
+export async function draftWebEpisode(
+  project: Project,
+  chapter: Chapter,
+  options?: DraftSectionOptions,
+): Promise<string> {
+  const firstScene = chapter.scenes?.[0];
+  const hasPov = Boolean(options?.povEntityId || firstScene?.povEntityId || project.characters.some(c => c.name === firstScene?.pov));
+  const disclosure = options?.disclosure ?? (hasPov ? 'pov_plus_tagged' : 'omniscient');
+  const context = await contextBuilderPrompt(
+    project,
+    chapter,
+    'draft_scene',
+    disclosure,
+    firstScene?.id,
+    firstScene?.participantEntityIds ?? [],
+    options?.instruction || chapter.summary || `撰写第${chapter.number}话正文`,
+    options?.povEntityId ?? firstScene?.povEntityId,
+    options?.timeOverride,
+  );
+  const { prompt, maxTokens } = buildWebEpisodePrompt({
+    project,
+    chapter,
+    contextPreview: context.promptPreview,
+    options,
+  });
+  return stripSectionHeading(await genWithContext(context, prompt, maxTokens, options?.onDelta));
+}

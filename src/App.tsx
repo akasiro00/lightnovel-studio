@@ -2,15 +2,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense } fr
 import type { ChatScope } from './database/chat-store';
 import { Project, SaveState, View } from './types';
 import { attachProjectLifecycle, createProjectStore } from './store/project-store';
-import { initLLM, loadLLMConfig } from './llm';
-import ApiKeyModal from './components/ApiKeyModal';
-import WorldPanel from './components/WorldPanel';
-import CharacterPanel from './components/CharacterPanel';
-import PlotPanel from './components/PlotPanel';
-import WritingPanel from './components/WritingPanel';
-import RevisionPanel from './components/RevisionPanel';
-import CreativeWorkshop from './components/CreativeWorkshop';
-import { StoryOutlinePanel, VolumeOutlinePanel } from './components/OutlinePanels';
+import { hasConfiguredLLM, initLLM, loadLLMConfig, loadLLMRoutingConfig, subscribeLLMConfig } from './llm';
 import { AIActivityProvider, useAIActivity } from './components/AIActivity';
 import { ProjectSessionProvider } from './store/ProjectStoreContext';
 import { projectService } from './services/project-service';
@@ -19,16 +11,29 @@ import { backupService } from './services/backup-service';
 import { migrationService } from './services/migration-service';
 import { inspectStorage, formatBytes, backupReminderDue, dismissBackupReminder, markBackup, type StorageHealth } from './services/storage-health';
 import type { ProjectSummary } from './v2-types';
-import SafetyPanel from './components/SafetyPanel';
 import RecycleBin from './components/RecycleBin';
 import LegacyShelf from './components/LegacyShelf';
-import MemoryCenter from './components/MemoryCenter';
-import CandidateReview from './components/CandidateReview';
 import { candidateService } from './services/candidate-service';
-import ContextDebugger from './components/ContextDebugger';
+import { getGenreAccentColor, getGenreDisplayLabel } from './utils/genre-presets';
+import { getWritingMode, unitLabels } from './utils/writing-mode';
+import type { ReverseAnalysisMergeMode } from './services/manuscript-analysis-service';
 
 const ChatPanel = React.lazy(() => import('./components/ChatPanel'));
 const PromptStudioPanel = React.lazy(() => import('./components/PromptStudioPanel'));
+const CreativeWorkshop = React.lazy(() => import('./components/CreativeWorkshop'));
+const WorldPanel = React.lazy(() => import('./components/WorldPanel'));
+const CharacterPanel = React.lazy(() => import('./components/CharacterPanel'));
+const StoryOutlinePanel = React.lazy(() => import('./components/OutlinePanels').then(m => ({ default: m.StoryOutlinePanel })));
+const VolumeOutlinePanel = React.lazy(() => import('./components/OutlinePanels').then(m => ({ default: m.VolumeOutlinePanel })));
+const PlotPanel = React.lazy(() => import('./components/PlotPanel'));
+const WritingPanel = React.lazy(() => import('./components/WritingPanel'));
+const RevisionPanel = React.lazy(() => import('./components/RevisionPanel'));
+const MemoryCenter = React.lazy(() => import('./components/MemoryCenter'));
+const CandidateReview = React.lazy(() => import('./components/CandidateReview'));
+const ContextDebugger = React.lazy(() => import('./components/ContextDebugger'));
+const SafetyPanel = React.lazy(() => import('./components/SafetyPanel'));
+const MidwayImportModal = React.lazy(() => import('./components/MidwayImportModal'));
+const ApiKeyModal = React.lazy(() => import('./components/ApiKeyModal'));
 
 // ─── Icons (inline SVG to avoid library issues) ───────────────
 
@@ -68,19 +73,12 @@ const NAV: { key: View; label: string; icon: React.ReactNode; sub?: string }[] =
 
 // ─── 项目卡片 ─────────────────────────────────────────────────
 
-// 类型对应的颜色条
-const GENRE_COLORS: Record<string, string> = {
-  '言情': '#e11d5a', '玄幻': '#7c3aed', '悬疑': '#1d4ed8', '科幻': '#0891b2',
-  '历史': '#92400e', '都市': '#065f46', '武侠': '#b45309', '奇幻': '#6d28d9',
-  'ラブコメ': '#e11d5a', '異世界転生': '#7c3aed', '魔法学園': '#0891b2',
-  '能力バトル': '#b45309', '悪役令嬢': '#be185d', 'チート無双': '#6d28d9',
-};
-
 function ProjectCard({ project, onOpen, onDelete, featured = false }: {
   project: ProjectSummary; onOpen: () => void; onDelete: () => void; featured?: boolean;
 }) {
   const totalWords = project.wordCount;
-  const accentColor = GENRE_COLORS[project.genre] || '#e11d5a';
+  const accentColor = getGenreAccentColor(project.genre);
+  const genreLabel = getGenreDisplayLabel(project.genre, project.lang);
   const isComplete = project.chapterCount > 0 && project.completedChapterCount === project.chapterCount;
 
   return (
@@ -93,7 +91,7 @@ function ProjectCard({ project, onOpen, onDelete, featured = false }: {
               {project.title}
             </h3>
             <div className="flex items-center gap-2 mt-1">
-              <span className="text-xs text-stone-400">{project.genre}</span>
+              <span className="text-xs text-stone-400">{genreLabel}</span>
               {project.lang === 'ja' && <span className="text-[10px] bg-stone-100 text-stone-500 px-1.5 py-0.5 rounded">日本語</span>}
               {isComplete && <span className="text-[10px] bg-green-50 text-green-600 px-1.5 py-0.5 rounded font-medium">完稿</span>}
             </div>
@@ -131,6 +129,10 @@ function AppContent() {
   const [chatInitialScope, setChatInitialScope] = useState<ChatScope | undefined>(undefined);
   const [memoryEntry, setMemoryEntry] = useState<'entities' | 'proposals'>('entities');
   const [showApiModal, setShowApiModal] = useState(false);
+  const [llmMeta, setLlmMeta] = useState(() => ({
+    configured: hasConfiguredLLM(),
+    count: loadLLMRoutingConfig().profiles.length,
+  }));
   const [store] = useState(() => {
     const checkpointContent = new Map<string, string>();
     return createProjectStore({
@@ -175,6 +177,14 @@ function AppContent() {
   const [shelfRefresh, setShelfRefresh] = useState(0);
   const [otherTab, setOtherTab] = useState(false);
   const [pendingCandidates, setPendingCandidates] = useState(0);
+  const [writingInitialChapterId, setWritingInitialChapterId] = useState<string | undefined>(undefined);
+  const [midwayModal, setMidwayModal] = useState<{
+    open: boolean;
+    initialTab?: 'import' | 'analyze_existing';
+    initialStep?: 'source' | 'preview' | 'analyze';
+    autoStartAnalysis?: boolean;
+    mergeMode?: ReverseAnalysisMergeMode;
+  }>({ open: false });
 
   const refreshPendingCandidates = useCallback(async () => {
     if (!activeProject?.id) { setPendingCandidates(0); return; }
@@ -239,7 +249,16 @@ function AppContent() {
 
   useEffect(() => {
     const cfg = loadLLMConfig();
-    if (cfg) initLLM(cfg);
+    const routing = loadLLMRoutingConfig();
+    const def = routing.profiles.find(p => p.id === routing.defaultProfileId) ?? routing.profiles[0];
+    if (def) initLLM(def);
+    else if (cfg) initLLM(cfg);
+    return subscribeLLMConfig(() => {
+      setLlmMeta({
+        configured: hasConfiguredLLM(),
+        count: loadLLMRoutingConfig().profiles.length,
+      });
+    });
   }, []);
 
   const runAction = async (action: () => Promise<void>) => {
@@ -323,6 +342,40 @@ function AppContent() {
     </div>
   );
 
+  const midwayModalNode = midwayModal.open ? (
+    <Suspense fallback={<div role="status" className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center text-white text-sm">正在载入导入向导…</div>}>
+      <MidwayImportModal
+        mode={activeProject ? 'existing_project' : 'new_project'}
+        project={activeProject ?? undefined}
+        initialTab={midwayModal.initialTab}
+        initialStep={midwayModal.initialStep}
+        autoStartAnalysis={midwayModal.autoStartAnalysis}
+        initialMergeMode={midwayModal.mergeMode}
+        onClose={() => setMidwayModal({ open: false })}
+        onProjectCreated={async (projectId, opts) => {
+          await store.load(projectId);
+          await refreshShelf();
+          setView('workshop');
+          if (opts.autoAnalyze) {
+            setMidwayModal({
+              open: true,
+              initialStep: 'analyze',
+              autoStartAnalysis: true,
+              mergeMode: opts.mergeMode,
+            });
+          } else {
+            setMidwayModal({ open: false });
+          }
+        }}
+        onOpenWriting={chapterId => {
+          if (chapterId) setWritingInitialChapterId(chapterId);
+          setView('write');
+        }}
+        onNavigate={nextView => setView(nextView)}
+      />
+    </Suspense>
+  ) : null;
+
   // ── 首页：书架 ──────────────────────────────────────────────
 
   if (!activeProject) {
@@ -343,7 +396,7 @@ function AppContent() {
             </div>
             <div className="flex items-center gap-2"><button className="btn-ghost text-[13px]" disabled={!ready} onClick={() => setShowSafety(true)}>备份与设置</button><button onClick={() => setShowApiModal(true)}
               className="btn-ghost text-[13px] gap-2">
-              {Icon.key} AI 接口配置
+              {Icon.key} AI 接口配置{llmMeta.count > 0 ? ` · ${llmMeta.count}` : ''}
             </button></div>
           </div>
 
@@ -355,8 +408,11 @@ function AppContent() {
           {showTrash && <RecycleBin onChange={refreshShelf} />}
 
           {/* 书架 */}
-          <div inert={!ready || operationPending || dbUnavailable} className="flex items-center justify-between mb-5">
-            <h2 className="text-sm font-medium text-stone-500">我的作品</h2>
+          <div inert={!ready || operationPending || dbUnavailable} className="flex items-center gap-2 mb-5">
+            <h2 className="text-sm font-medium text-stone-500 mr-auto">我的作品</h2>
+            <button onClick={() => setMidwayModal({ open: true, initialStep: 'source' })} className="btn-ghost text-[13px]">
+              导入已有小说
+            </button>
             <button onClick={createProject} className="btn-primary text-[13px]">
               {Icon.plus} 新建作品
             </button>
@@ -401,8 +457,9 @@ function AppContent() {
           </div>
           <div inert={!ready || dbUnavailable || operationPending}><LegacyShelf refreshKey={shelfRefresh} onConverted={async id => { await refreshShelf(); await openProject({ id }); }} /></div>
         </div>
-        {showApiModal && <ApiKeyModal onClose={() => setShowApiModal(false)} />}
-        {showSafety && <div role="dialog" aria-label="备份与设置" className="fixed inset-0 z-50 bg-black/30 p-8 overflow-auto"><div className="bg-paper-100 rounded-2xl max-w-3xl mx-auto bg-stone-50"><button className="btn-ghost m-3" onClick={() => setShowSafety(false)}>关闭设置</button><SafetyPanel databaseUnavailable={dbUnavailable} onImported={async id => { await store.load(id); setView('workshop'); setShowSafety(false); }} onRefresh={refreshShelf} /></div></div>}
+        {showApiModal && <Suspense fallback={null}><ApiKeyModal onClose={() => setShowApiModal(false)} /></Suspense>}
+        {showSafety && <div role="dialog" aria-label="备份与设置" className="fixed inset-0 z-50 bg-black/30 p-8 overflow-auto"><div className="bg-paper-100 rounded-2xl max-w-3xl mx-auto bg-stone-50"><button className="btn-ghost m-3" onClick={() => setShowSafety(false)}>关闭设置</button><Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入设置…</div>}><SafetyPanel databaseUnavailable={dbUnavailable} onImported={async id => { await store.load(id); setView('workshop'); setShowSafety(false); }} onRefresh={refreshShelf} /></Suspense></div></div>}
+        {midwayModalNode}
       </div></ProjectSessionProvider>
     );
   }
@@ -410,6 +467,14 @@ function AppContent() {
   // ── 编辑器 ──────────────────────────────────────────────────
 
   const totalWords = activeProject.chapters.reduce((s, c) => s + c.wordCount, 0);
+  const activeMode = getWritingMode(activeProject);
+  const activeLabels = unitLabels(activeMode);
+  const navItems = NAV.map(item => {
+    if (item.key === 'story') return { ...item, label: activeLabels.storyTitle };
+    if (item.key === 'volumes') return { ...item, label: activeLabels.volumeTitle };
+    if (item.key === 'plot') return { ...item, label: activeLabels.chapterTitle };
+    return item;
+  });
 
   return (
     <ProjectSessionProvider value={session}><div className="flex h-screen overflow-hidden" style={{ background: '#f9f7f4' }}>
@@ -430,14 +495,14 @@ function AppContent() {
                 style={{ fontSize: 13, fontWeight: 600, color: '#1c1917', background: 'transparent', border: 'none', outline: 'none', width: '100%', lineHeight: 1.2 }}
                 title="点击编辑作品名"
               />
-              <p style={{ fontSize: 11, color: '#a8a29e', marginTop: 2 }}>{activeProject.genre}</p>
+              <p style={{ fontSize: 11, color: '#a8a29e', marginTop: 2 }}>{getGenreDisplayLabel(activeProject.genre, activeProject.lang)}</p>
             </div>
           </div>
         </div>
 
         {/* 导航 */}
         <nav style={{ flex: 1, padding: '8px 8px', overflow: 'hidden auto' }}>
-          {NAV.map(n => {
+          {navItems.map(n => {
             const active = view === n.key;
             return (
               <button key={n.key} onClick={() => { if (n.key === 'memory') setMemoryEntry('entities'); setView(n.key); }}
@@ -473,7 +538,7 @@ function AppContent() {
           {/* 字数统计 */}
           <div style={{ padding: '8px 10px', marginBottom: 4 }}>
             <p style={{ fontSize: 11, color: '#a8a29e' }}>
-              {activeProject.chapters.length} 章 · {totalWords.toLocaleString()} 字
+              {activeProject.chapters.length} {activeLabels.chapter} · {totalWords.toLocaleString()} 字
             </p>
           </div>
 
@@ -497,7 +562,7 @@ function AppContent() {
             onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#f5f5f4'}
             onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
             style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', borderRadius: 8, border: 'none', cursor: 'pointer', background: 'transparent', color: '#78716c', fontSize: 13, textAlign: 'left', transition: 'all 0.12s' }}>
-            {Icon.key} AI 接口
+            {Icon.key} AI 接口{llmMeta.count > 0 ? ` · ${llmMeta.count}` : ''}
           </button>
 
           <button onClick={closeProject}
@@ -515,12 +580,12 @@ function AppContent() {
         {/* 顶部面包屑 */}
         <div style={{ height: 48, padding: '0 24px', borderBottom: '1px solid #ede9e3', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#fff', flexShrink: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ color: '#e11d5a', flexShrink: 0 }}>{NAV.find(n => n.key === view)?.icon}</span>
-            <span style={{ fontSize: 14, fontWeight: 500, color: '#1c1917' }}>{NAV.find(n => n.key === view)?.label}</span>
+            <span style={{ color: '#e11d5a', flexShrink: 0 }}>{navItems.find(n => n.key === view)?.icon}</span>
+            <span style={{ fontSize: 14, fontWeight: 500, color: '#1c1917' }}>{navItems.find(n => n.key === view)?.label}</span>{activeMode === 'web' && <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-medium">Web 连载</span>}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontSize: 12, color: '#a8a29e' }}>
             <span>{activeProject.characters.length} 角色</span>
-            <span>{activeProject.volumes.length} 卷 · {activeProject.chapters.length} 章</span>
+            <span>{activeProject.volumes.length} {activeLabels.volume} · {activeProject.chapters.length} {activeLabels.chapter}</span>
             <span style={{ color: '#78716c', fontWeight: 500 }}>{totalWords.toLocaleString()} 字</span>
           </div>
         </div>
@@ -529,7 +594,7 @@ function AppContent() {
         {otherTab && <div role="status" className="p-3 text-sm bg-amber-50 text-amber-800">该作品已在另一个标签页打开。同时编辑会以后保存的内容为准，请关闭另一处编辑页面。</div>}
 
         {/* API 未配置提示 */}
-        {!loadLLMConfig() && (
+        {!llmMeta.configured && (
           <div style={{ padding: '10px 24px', background: '#fef3c7', borderBottom: '1px solid #fde68a', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
             <span style={{ fontSize: 13, color: '#92400e' }}>AI 功能尚未配置，点击右侧按钮填入 API Key 才能使用生成功能</span>
             <button onClick={() => setShowApiModal(true)}
@@ -541,30 +606,25 @@ function AppContent() {
 
         {/* 面板内容 */}
         <div key={activeProject.id} inert={aiBusy || operationPending || !ready || dbUnavailable} style={{ flex: 1, overflow: 'hidden' }}>
-          {view === 'workshop'   && <CreativeWorkshop project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} />}
-          {view === 'chat'       && (
-            <Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入创作讨论室…</div>}>
-              <ChatPanel project={activeProject} initialScope={chatInitialScope} onConsumeInitialScope={() => setChatInitialScope(undefined)} />
-            </Suspense>
-          )}
-          {view === 'world'      && <WorldPanel       project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-          {view === 'characters' && <CharacterPanel   project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-          {view === 'story'      && <StoryOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-          {view === 'volumes'    && <VolumeOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-          {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-          {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} onOpenChatForChapter={chapterId => { setChatInitialScope({ kind: 'chapter', targetId: chapterId }); setView('chat'); }} />}
-          {view === 'revise'     && <RevisionPanel    project={activeProject} onNavigate={v => setView(v as View)} />}
-          {view === 'prompts'    && (
-            <Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入提示词与文风工作台…</div>}>
-              <PromptStudioPanel project={activeProject} />
-            </Suspense>
-          )}
-          {view === 'memory'     && <MemoryCenter projectId={activeProject.id} initialTab={memoryEntry} onNavigateCandidates={() => setView('candidates')} />}
-          {view === 'candidates' && <CandidateReview projectId={activeProject.id} afterChange={refreshPendingCandidates} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
-          {view === 'context'    && <ContextDebugger projectId={activeProject.id} />}
-          {view === 'settings'   && <SafetyPanel projectId={activeProject.id} onRefresh={refreshShelf} onImported={async id => { await store.load(id); }} />}
+          <Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入模块…</div>}>
+            {view === 'workshop'   && <CreativeWorkshop project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} onOpenMidwayImport={tab => setMidwayModal({ open: true, initialTab: tab ?? 'import', initialStep: 'source' })} onOpenWritingChapter={chapterId => { if (chapterId) setWritingInitialChapterId(chapterId); setView('write'); }} />}
+            {view === 'chat'       && <ChatPanel project={activeProject} initialScope={chatInitialScope} onConsumeInitialScope={() => setChatInitialScope(undefined)} />}
+            {view === 'world'      && <WorldPanel       project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+            {view === 'characters' && <CharacterPanel   project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+            {view === 'story'      && <StoryOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+            {view === 'volumes'    && <VolumeOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+            {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+            {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} initialChapterId={writingInitialChapterId} onConsumeInitialChapter={() => setWritingInitialChapterId(undefined)} onOpenChatForChapter={chapterId => { setChatInitialScope({ kind: 'chapter', targetId: chapterId }); setView('chat'); }} />}
+            {view === 'revise'     && <RevisionPanel    project={activeProject} onNavigate={v => setView(v as View)} />}
+            {view === 'prompts'    && <PromptStudioPanel project={activeProject} />}
+            {view === 'memory'     && <MemoryCenter projectId={activeProject.id} initialTab={memoryEntry} onNavigateCandidates={() => setView('candidates')} />}
+            {view === 'candidates' && <CandidateReview projectId={activeProject.id} afterChange={refreshPendingCandidates} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
+            {view === 'context'    && <ContextDebugger projectId={activeProject.id} />}
+            {view === 'settings'   && <SafetyPanel projectId={activeProject.id} onRefresh={refreshShelf} onImported={async id => { await store.load(id); }} />}
+          </Suspense>
         </div>
       </main>
+      {midwayModalNode}
 
 
 

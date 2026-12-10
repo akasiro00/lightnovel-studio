@@ -210,3 +210,26 @@ test('continueWriting, generateScene, generateDialogue and evaluateReaderExperie
   assert.match(prompts[2], /【人称・視点指定】俺/);
   assert.match(prompts[3], /【適用レビュー基準】[\s\S]*辛口編集者としてフックを評価/);
 });
+
+test('generateWorld injects optional genreGuidance when provided and remains backward compatible', async () => {
+  const prompts = [];
+  const { generateWorld } = await loadGeneration(async prompt => {
+    prompts.push(prompt);
+    return JSON.stringify({
+      overview: '现代迷宫与直播共存的都市',
+      era: '近未来现代',
+      geography: '新宿零号迷宫',
+      organizations: '探索者协会',
+      magicSystem: '迷宫契约技能',
+      constraints: '中世纪称谓',
+      notes: '直播延迟 3 秒',
+    });
+  });
+
+  await generateWorld('主播探险地下城', 'ダンジョン攻略', 'zh', '重点要素：异质副本轮替 / 直播弹幕交互');
+  await generateWorld('普通奇幻冒险', '奇幻', 'ja');
+
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /【题材世界观参考】[\s\S]*直播弹幕交互/);
+  assert.doesNotMatch(prompts[1], /【ジャンル世界観ガイド】/);
+});
