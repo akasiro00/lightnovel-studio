@@ -2,6 +2,7 @@ import Dexie from 'dexie';
 import { z } from 'zod';
 import { db } from '../database/db';
 import { sha256Sync } from '../database/hash';
+import { normalizeStoryOrder } from '../utils/memory-organizer';
 import type {
   CanonFact,
   AICandidate,
@@ -20,6 +21,7 @@ import type {
   StoryEvent,
   StoryTime,
   PlotThread,
+  RelationshipEvent,
 } from '../v2-types';
 
 const id = (prefix: string): string => `${prefix}_${crypto.randomUUID()}`;
@@ -109,6 +111,7 @@ const plotThreadSchema = z.object({
   expectedPayoff: z.string().optional(),
   payoffAt: storyTimeSchema.optional(),
   payoffSourceIds: z.array(z.string().min(1)).default([]),
+  resolvesThreadId: z.string().min(1).optional(),
 });
 
 const payloadSchemas = {
@@ -184,6 +187,17 @@ export interface ManualProposalInput {
   startOffset: number;
 }
 
+export interface BulkReviewOptions {
+  chunkSize?: number;
+  onProgress?: (progress: { completed: number; total: number }) => void;
+}
+
+interface VersionEvidenceCacheEntry {
+  version?: DocumentVersion;
+  contentHashValid: boolean;
+  paragraphs: DerivedParagraph[];
+}
+
 export interface MemoryCenterSnapshot {
   entities: StoryEntity[];
   facts: CanonFact[];
@@ -191,6 +205,7 @@ export interface MemoryCenterSnapshot {
   states: CharacterState[];
   knowledge: CharacterKnowledge[];
   relationships: Relationship[];
+  relationshipEvents: RelationshipEvent[];
   threads: PlotThread[];
   proposals: MemoryProposal[];
   conflicts: MemoryConflict[];
@@ -307,13 +322,19 @@ export class MemoryService {
     return errors;
   }
 
-  private async validateProposalSources(proposal: MemoryProposal): Promise<void> {
+  private async validateProposalSources(
+    proposal: MemoryProposal,
+    cache?: Map<ID, VersionEvidenceCacheEntry>,
+  ): Promise<void> {
     if (!proposal.sourceIds.length) throw new Error('提案没有有效来源');
     const sources = await db.memorySources.bulkGet(proposal.sourceIds);
     if (sources.some(source => !source || source.projectId !== proposal.projectId || source.recordId !== proposal.id)) {
       throw new Error('提案来源不存在、跨作品或已被其他记录占用');
     }
-    const validations = await Promise.all(sources.map(source => this.validateEvidence(proposal.projectId, source!.anchor)));
+    const validations: EvidenceValidation[] = [];
+    for (const source of sources) {
+      validations.push(await this.validateEvidenceWithCache(proposal.projectId, source!.anchor, cache));
+    }
     const invalid = validations.find(result => !result.valid);
     if (invalid) throw new Error(`提案来源已失效：${invalid.reason}`);
   }
@@ -392,20 +413,36 @@ export class MemoryService {
     });
   }
 
-  async validateEvidence(projectId: ID, anchorInput: SourceAnchor): Promise<EvidenceValidation> {
+  private async validateEvidenceWithCache(
+    projectId: ID,
+    anchorInput: SourceAnchor,
+    cache?: Map<ID, VersionEvidenceCacheEntry>,
+  ): Promise<EvidenceValidation> {
     const parsed = sourceAnchorSchema.safeParse(anchorInput);
     if (!parsed.success) {
       return { valid: false, reason: parsed.error.issues.map(issue => issue.message).join('；'), anchor: anchorInput };
     }
     const anchor = parsed.data;
-    const version = await db.documentVersions.get(anchor.documentVersionId);
+    let entry = cache?.get(anchor.documentVersionId);
+    if (!entry) {
+      const version = await db.documentVersions.get(anchor.documentVersionId);
+      entry = version
+        ? {
+          version,
+          contentHashValid: sha256Sync(version.content) === version.contentHash.toLowerCase(),
+          paragraphs: splitParagraphs(version.content),
+        }
+        : { version: undefined, contentHashValid: false, paragraphs: [] };
+      cache?.set(anchor.documentVersionId, entry);
+    }
+    const version = entry.version;
     if (!version || version.projectId !== projectId) {
       return { valid: false, reason: '来源版本不存在或属于其他作品', anchor };
     }
     if (version.chapterId !== anchor.chapterId || version.sceneId !== anchor.sceneId) {
       return { valid: false, reason: '来源的章节或场景与版本不匹配', anchor };
     }
-    if (sha256Sync(version.content) !== version.contentHash.toLowerCase()) {
+    if (!entry.contentHashValid) {
       return { valid: false, reason: '来源版本正文哈希不匹配，版本可能已被修改', anchor };
     }
     const actual = version.content.slice(anchor.startOffset, anchor.endOffset);
@@ -415,11 +452,15 @@ export class MemoryService {
     if (sha256Sync(anchor.quote) !== anchor.quoteHash.toLowerCase()) {
       return { valid: false, reason: 'quoteHash 与 quote 不匹配', anchor };
     }
-    const paragraph = splitParagraphs(version.content)[anchor.paragraphIndex];
+    const paragraph = entry.paragraphs[anchor.paragraphIndex];
     if (!paragraph || anchor.startOffset < paragraph.start || anchor.endOffset > paragraph.end) {
       return { valid: false, reason: 'paragraphIndex 与正文偏移不匹配', anchor };
     }
     return { valid: true, anchor };
+  }
+
+  async validateEvidence(projectId: ID, anchorInput: SourceAnchor): Promise<EvidenceValidation> {
+    return this.validateEvidenceWithCache(projectId, anchorInput);
   }
 
   async createProposal(input: CreateMemoryProposalInput): Promise<MemoryProposal> {
@@ -625,50 +666,119 @@ export class MemoryService {
     return conflicts;
   }
 
+  private reviewTransactionTables() {
+    return [
+      db.memoryProposals, db.memorySources, db.memoryConflicts, db.aiCandidates,
+      db.canonFacts, db.storyEvents, db.characterStates, db.characterKnowledge,
+      db.relationships, db.relationshipEvents, db.plotThreads, db.entities,
+      db.documentVersions, db.chapters, db.scenes,
+    ];
+  }
+
   async reviewProposal(proposalId: ID, input: ProposalReviewInput): Promise<MemoryProposal> {
     const before = await db.memoryProposals.get(proposalId);
     if (!before) throw new Error('记忆提案不存在');
     if (input.action !== 'reject') await this.validateProposalSources(before);
-    return db.transaction(
-      'rw',
-      [db.memoryProposals, db.memorySources, db.memoryConflicts, db.aiCandidates,
-        db.canonFacts, db.storyEvents, db.characterStates, db.characterKnowledge,
-        db.relationships, db.relationshipEvents, db.plotThreads, db.entities,
-        db.documentVersions, db.chapters, db.scenes],
-      async () => {
-        const proposal = await db.memoryProposals.get(proposalId);
-        if (!proposal) throw new Error('记忆提案不存在');
-        return this.reviewInTransaction(proposal, input);
-      },
-    );
+    return db.transaction('rw', this.reviewTransactionTables(), async () => {
+      const proposal = await db.memoryProposals.get(proposalId);
+      if (!proposal) throw new Error('记忆提案不存在');
+      return this.reviewInTransaction(proposal, input);
+    });
   }
 
-  async bulkAcceptLowRisk(projectId: ID, proposalIds: ID[]): Promise<MemoryProposal[]> {
+  private async runBulkProposalReview(
+    projectId: ID,
+    proposalIds: ID[],
+    input: ProposalReviewInput,
+    options: BulkReviewOptions | undefined,
+    assertEligibility: (rows: MemoryProposal[]) => void,
+    precheckSources: boolean,
+  ): Promise<MemoryProposal[]> {
     const uniqueIds = [...new Set(proposalIds)];
+    if (uniqueIds.length === 0) return [];
     const before = await db.memoryProposals.bulkGet(uniqueIds);
     if (before.some(proposal => !proposal || proposal.projectId !== projectId)) {
       throw new Error('批量审核包含不存在或属于其他作品的提案');
     }
-    await Promise.all((before as MemoryProposal[]).map(proposal => this.validateProposalSources(proposal)));
-    return db.transaction(
-      'rw',
-      [db.memoryProposals, db.memorySources, db.memoryConflicts, db.aiCandidates,
-        db.canonFacts, db.storyEvents, db.characterStates, db.characterKnowledge,
-        db.relationships, db.relationshipEvents, db.plotThreads, db.entities,
-        db.documentVersions, db.chapters, db.scenes],
-      async () => {
-        const proposals = await db.memoryProposals.bulkGet(uniqueIds);
+    const beforeRows = before as MemoryProposal[];
+    assertEligibility(beforeRows);
+    if (precheckSources) {
+      const versionCache = new Map<ID, VersionEvidenceCacheEntry>();
+      for (const proposal of beforeRows) {
+        await this.validateProposalSources(proposal, versionCache);
+      }
+    }
+
+    const chunkSize = options?.chunkSize && Number.isInteger(options.chunkSize) && options.chunkSize > 0
+      ? options.chunkSize
+      : uniqueIds.length;
+    const chunks: ID[][] = [];
+    for (let index = 0; index < uniqueIds.length; index += chunkSize) {
+      chunks.push(uniqueIds.slice(index, index + chunkSize));
+    }
+
+    const reviewed: MemoryProposal[] = [];
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+      const chunkIds = chunks[chunkIndex];
+      const chunkReviewed = await db.transaction('rw', this.reviewTransactionTables(), async () => {
+        const proposals = await db.memoryProposals.bulkGet(chunkIds);
         if (proposals.some(proposal => !proposal || proposal.projectId !== projectId)) {
           throw new Error('批量审核包含不存在或属于其他作品的提案');
         }
         const rows = proposals as MemoryProposal[];
+        assertEligibility(rows);
+        const batchResult: MemoryProposal[] = [];
+        const touchedCandidateIds = new Set<ID>();
+        for (const proposal of rows) {
+          batchResult.push(await this.reviewInTransaction(proposal, input, true));
+          touchedCandidateIds.add(proposal.candidateId);
+        }
+        for (const candidateId of touchedCandidateIds) {
+          await this.refreshCandidateStatus(candidateId);
+        }
+        return batchResult;
+      });
+      reviewed.push(...chunkReviewed);
+      options?.onProgress?.({ completed: reviewed.length, total: uniqueIds.length });
+      if (chunkIndex + 1 < chunks.length) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
+    }
+    return reviewed;
+  }
+
+  async bulkAcceptLowRisk(projectId: ID, proposalIds: ID[], options?: BulkReviewOptions): Promise<MemoryProposal[]> {
+    return this.runBulkProposalReview(
+      projectId,
+      proposalIds,
+      { action: 'accept' },
+      options,
+      rows => {
         if (rows.some(proposal => proposal.status !== 'pending' || proposal.risk !== 'low')) {
           throw new Error('批量接受仅限待审核的低风险提案');
         }
-        const reviewed: MemoryProposal[] = [];
-        for (const proposal of rows) reviewed.push(await this.reviewInTransaction(proposal, { action: 'accept' }));
-        return reviewed;
       },
+      true,
+    );
+  }
+
+  async bulkReject(
+    projectId: ID,
+    proposalIds: ID[],
+    note = '作者批量拒绝',
+    options?: BulkReviewOptions,
+  ): Promise<MemoryProposal[]> {
+    return this.runBulkProposalReview(
+      projectId,
+      proposalIds,
+      { action: 'reject', note },
+      options,
+      rows => {
+        if (rows.some(proposal => proposal.status !== 'pending')) {
+          throw new Error('批量拒绝仅限待审核提案');
+        }
+      },
+      false,
     );
   }
 
@@ -720,13 +830,17 @@ export class MemoryService {
     });
   }
 
-  private async reviewInTransaction(proposal: MemoryProposal, input: ProposalReviewInput): Promise<MemoryProposal> {
+  private async reviewInTransaction(
+    proposal: MemoryProposal,
+    input: ProposalReviewInput,
+    skipRefreshCandidate = false,
+  ): Promise<MemoryProposal> {
     if (proposal.status !== 'pending') throw new Error('只有待审核提案可以处理');
     const now = Date.now();
     if (input.action === 'reject') {
       const rejected = { ...proposal, status: 'rejected' as const, reviewNote: input.note, reviewedAt: now, updatedAt: now };
       await db.memoryProposals.put(rejected);
-      await this.refreshCandidateStatus(proposal.candidateId);
+      if (!skipRefreshCandidate) await this.refreshCandidateStatus(proposal.candidateId);
       return rejected;
     }
     if ((proposal.risk === 'high' || proposal.risk === 'critical') && proposal.sourceIds.length === 0) {
@@ -751,9 +865,109 @@ export class MemoryService {
         risk: maxRisk(conflicts),
       };
     }
-    const recordId = id(proposal.proposedRecordType);
-    const record = this.buildConfirmedRecord(reviewedProposal, recordId, parsed, now);
-    await this.putConfirmedRecord(proposal.proposedRecordType, record);
+    let recordId = id(proposal.proposedRecordType);
+    let sanitizedParsed: Record<string, unknown> = parsed as Record<string, unknown>;
+
+    if (proposal.proposedRecordType === 'plot_thread') {
+      const { resolvesThreadId, ...restPayload } = parsed as z.infer<typeof plotThreadSchema>;
+      sanitizedParsed = restPayload as Record<string, unknown>;
+      const projectThreads = await db.plotThreads.where('projectId').equals(proposal.projectId).toArray();
+      const targetById = resolvesThreadId
+        ? projectThreads.find(row => row.id === resolvesThreadId)
+        : undefined;
+      const targetByTitle = !targetById && (restPayload.status === 'resolved' || restPayload.status === 'developing')
+        ? projectThreads
+          .filter(row => row.title === restPayload.title && row.status !== 'resolved' && row.status !== 'abandoned')
+          .sort((a, b) => a.createdAt - b.createdAt)[0]
+        : undefined;
+      const existingThread = targetById ?? targetByTitle;
+
+      if (existingThread) {
+        recordId = existingThread.id;
+        const nextDescription = restPayload.description && !existingThread.description.includes(restPayload.description)
+          ? (existingThread.description ? `${existingThread.description}\n${restPayload.description}` : restPayload.description)
+          : existingThread.description;
+        const nextPayoffAt = restPayload.status === 'resolved'
+          ? (restPayload.payoffAt ?? restPayload.introducedAt)
+          : existingThread.payoffAt;
+        const nextPayoffSources = restPayload.status === 'resolved'
+          ? [...new Set([...existingThread.payoffSourceIds, ...proposal.sourceIds])]
+          : existingThread.payoffSourceIds;
+        const updatedThread: PlotThread = {
+          ...existingThread,
+          status: restPayload.status,
+          description: nextDescription,
+          sourceIds: [...new Set([...existingThread.sourceIds, ...proposal.sourceIds])],
+          payoffSourceIds: nextPayoffSources,
+          ...(restPayload.expectedPayoff ? { expectedPayoff: restPayload.expectedPayoff } : {}),
+          ...(nextPayoffAt ? { payoffAt: nextPayoffAt } : {}),
+          updatedAt: now,
+        };
+        if (restPayload.status !== 'resolved') delete updatedThread.payoffAt;
+        await db.plotThreads.put(updatedThread);
+      } else {
+        const record = this.buildConfirmedRecord(reviewedProposal, recordId, sanitizedParsed, now);
+        await this.putConfirmedRecord('plot_thread', record);
+      }
+    } else if (proposal.proposedRecordType === 'relationship') {
+      const relPayload = parsed as z.infer<typeof relationshipSchema>;
+      const existingRels = (await db.relationships.where('projectId').equals(proposal.projectId).toArray())
+        .filter(row => row.fromEntityId === relPayload.fromEntityId
+          && row.toEntityId === relPayload.toEntityId
+          && row.currentStatus !== 'ended')
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      const existingRel = existingRels[0];
+      if (existingRel) {
+        recordId = existingRel.id;
+        const boundSources = await db.memorySources.bulkGet(proposal.sourceIds);
+        const firstSource = boundSources.find((src): src is MemorySource => Boolean(src));
+        const chapter = firstSource ? await db.chapters.get(firstSource.chapterId) : undefined;
+        const chapterNumber = chapter ? (chapter.viewNumber ?? chapter.order + 1) : 1;
+        const label = chapter ? `第${chapterNumber}章` : '关系演进';
+        const storyTime: StoryTime = { timelineId: 'main', order: chapterNumber, label };
+        const eventRow: RelationshipEvent = {
+          id: id('relationship_event'),
+          projectId: proposal.projectId,
+          relationshipId: existingRel.id,
+          storyTime,
+          beforeState: {
+            relationType: existingRel.relationType,
+            ...(existingRel.currentStage !== undefined ? { currentStage: existingRel.currentStage } : {}),
+            ...(existingRel.strength !== undefined ? { strength: existingRel.strength } : {}),
+            currentStatus: existingRel.currentStatus,
+          },
+          afterState: {
+            relationType: relPayload.relationType,
+            ...(relPayload.currentStage !== undefined ? { currentStage: relPayload.currentStage } : {}),
+            ...(relPayload.strength !== undefined ? { strength: relPayload.strength } : {}),
+            currentStatus: relPayload.currentStatus,
+          },
+          sourceIds: proposal.sourceIds,
+          timelineId: storyTime.timelineId,
+          storyOrder: storyTime.order,
+          storyLabel: label,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await db.relationshipEvents.put(eventRow);
+        const updatedRel: Relationship = {
+          ...existingRel,
+          relationType: relPayload.relationType,
+          currentStage: relPayload.currentStage ?? existingRel.currentStage,
+          strength: relPayload.strength ?? existingRel.strength,
+          currentStatus: relPayload.currentStatus,
+          updatedAt: now,
+        };
+        await db.relationships.put(updatedRel);
+      } else {
+        const record = this.buildConfirmedRecord(reviewedProposal, recordId, sanitizedParsed, now);
+        await this.putConfirmedRecord('relationship', record);
+      }
+    } else {
+      const record = this.buildConfirmedRecord(reviewedProposal, recordId, sanitizedParsed, now);
+      await this.putConfirmedRecord(proposal.proposedRecordType, record);
+    }
+
     await db.memorySources.where('id').anyOf(proposal.sourceIds).modify({
       recordId,
       recordType: proposal.proposedRecordType,
@@ -761,7 +975,7 @@ export class MemoryService {
     });
     const reviewed = {
       ...reviewedProposal,
-      proposedPayload: parsed,
+      proposedPayload: sanitizedParsed,
       status: input.action === 'edit' ? 'edited' as const : 'accepted' as const,
       acceptedRecordId: recordId,
       reviewNote: input.note,
@@ -769,7 +983,7 @@ export class MemoryService {
       updatedAt: now,
     };
     await db.memoryProposals.put(reviewed);
-    await this.refreshCandidateStatus(proposal.candidateId);
+    if (!skipRefreshCandidate) await this.refreshCandidateStatus(proposal.candidateId);
     return reviewed;
   }
 
@@ -869,6 +1083,495 @@ export class MemoryService {
     return { created, skipped, unresolvedNames };
   }
 
+  async updatePlotThreadStatus(
+    projectId: ID,
+    threadId: ID,
+    input: {
+      status: PlotThread['status'];
+      payoffAt?: StoryTime;
+      expectedPayoff?: string;
+      descriptionAppend?: string;
+      payoffSourceIds?: ID[];
+    },
+  ): Promise<PlotThread> {
+    return db.transaction('rw', [db.plotThreads], async () => {
+      const existing = await db.plotThreads.get(threadId);
+      if (!existing || existing.projectId !== projectId) {
+        throw new Error('伏笔不存在或属于其他作品');
+      }
+      const now = Date.now();
+      const appendText = input.descriptionAppend?.trim();
+      const nextDescription = appendText && !existing.description.includes(appendText)
+        ? (existing.description ? `${existing.description}\n${appendText}` : appendText)
+        : existing.description;
+      const nextPayoffSources = input.payoffSourceIds?.length
+        ? [...new Set([...existing.payoffSourceIds, ...input.payoffSourceIds])]
+        : existing.payoffSourceIds;
+      const updated: PlotThread = {
+        ...existing,
+        status: input.status,
+        description: nextDescription,
+        payoffSourceIds: nextPayoffSources,
+        ...(input.expectedPayoff !== undefined ? { expectedPayoff: input.expectedPayoff } : {}),
+        updatedAt: now,
+      };
+      if (input.status === 'resolved') {
+        if (input.payoffAt) updated.payoffAt = input.payoffAt;
+      } else if (input.status === 'open' || input.status === 'developing') {
+        delete updated.payoffAt;
+      }
+      await db.plotThreads.put(updated);
+      return updated;
+    });
+  }
+
+  async mergePlotThreads(
+    projectId: ID,
+    keepThreadId: ID,
+    duplicateThreadIds: ID[],
+    options?: {
+      status?: PlotThread['status'];
+      payoffAt?: StoryTime;
+      descriptionAppend?: string;
+    },
+  ): Promise<PlotThread> {
+    const dupIds = [...new Set(duplicateThreadIds)].filter(dupId => dupId !== keepThreadId);
+    return db.transaction('rw', [db.plotThreads, db.memorySources], async () => {
+      const keep = await db.plotThreads.get(keepThreadId);
+      if (!keep || keep.projectId !== projectId) {
+        throw new Error('保留的目标伏笔不存在或属于其他作品');
+      }
+      const duplicates = dupIds.length ? await db.plotThreads.bulkGet(dupIds) : [];
+      if (duplicates.some(row => !row || row.projectId !== projectId)) {
+        throw new Error('待合并的重复伏笔不存在或属于其他作品');
+      }
+      const validDups = duplicates as PlotThread[];
+      const mergedSourceIds = new Set(keep.sourceIds);
+      const mergedPayoffSourceIds = new Set(keep.payoffSourceIds);
+      let nextStatus = options?.status ?? keep.status;
+      let nextPayoffAt = options?.payoffAt ?? keep.payoffAt;
+
+      for (const dup of validDups) {
+        dup.sourceIds.forEach(sid => mergedSourceIds.add(sid));
+        dup.payoffSourceIds.forEach(sid => mergedPayoffSourceIds.add(sid));
+        if (!options?.status && dup.status === 'resolved') nextStatus = 'resolved';
+        if (!nextPayoffAt && dup.payoffAt) nextPayoffAt = dup.payoffAt;
+      }
+
+      if (validDups.length) {
+        const allSources = await db.memorySources.where('projectId').equals(projectId).toArray();
+        const dupIdSet = new Set(validDups.map(d => d.id));
+        const now = Date.now();
+        for (const source of allSources) {
+          if (source.recordType === 'plot_thread' && dupIdSet.has(source.recordId)) {
+            await db.memorySources.update(source.id, { recordId: keep.id, updatedAt: now });
+          }
+        }
+        await db.plotThreads.bulkDelete(validDups.map(d => d.id));
+      }
+
+      const appendText = options?.descriptionAppend?.trim();
+      const nextDescription = appendText && !keep.description.includes(appendText)
+        ? (keep.description ? `${keep.description}\n${appendText}` : appendText)
+        : keep.description;
+      const updated: PlotThread = {
+        ...keep,
+        status: nextStatus,
+        description: nextDescription,
+        sourceIds: [...mergedSourceIds],
+        payoffSourceIds: [...mergedPayoffSourceIds],
+        updatedAt: Date.now(),
+      };
+      if (nextStatus === 'resolved' && nextPayoffAt) {
+        updated.payoffAt = nextPayoffAt;
+      } else if (nextStatus === 'open' || nextStatus === 'developing') {
+        delete updated.payoffAt;
+      }
+      await db.plotThreads.put(updated);
+      return updated;
+    });
+  }
+
+  private async consolidateDirectionRelationshipsInTx(
+    projectId: ID,
+    rels: Relationship[],
+    chapterOrderById: Map<ID, number>,
+    sourcesByRelId: Map<ID, MemorySource[]>,
+    eventsByRelId: Map<ID, RelationshipEvent[]>,
+    now: number,
+  ): Promise<{ removedRelationships: number; createdEvents: number; primaryId: ID }> {
+    const minChapterForRel = (relId: ID): number | undefined => {
+      let minCh: number | undefined;
+      for (const source of sourcesByRelId.get(relId) ?? []) {
+        const num = chapterOrderById.get(source.chapterId);
+        if (num !== undefined && (minCh === undefined || num < minCh)) minCh = num;
+      }
+      return minCh;
+    };
+
+    const sorted = [...rels].sort((a, b) => {
+      const aCh = minChapterForRel(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const bCh = minChapterForRel(b.id) ?? Number.MAX_SAFE_INTEGER;
+      if (aCh !== bCh) return aCh - bCh;
+      return a.createdAt - b.createdAt;
+    });
+
+    const primary = sorted[sorted.length - 1];
+    const duplicates = sorted.slice(0, -1);
+    let createdEvents = 0;
+
+    // 把旧重复关系已有的 RelationshipEvent 改挂到主关系
+    for (const dup of duplicates) {
+      for (const ev of eventsByRelId.get(dup.id) ?? []) {
+        await db.relationshipEvents.update(ev.id, { relationshipId: primary.id, updatedAt: now });
+      }
+    }
+
+    // 为缺少事件节点的历史阶段关系补齐 RelationshipEvent 时间线节点
+    let previousState: Record<string, unknown> | undefined;
+    for (const rel of sorted) {
+      const existingEvents = eventsByRelId.get(rel.id) ?? [];
+      if (existingEvents.length > 0) {
+        const lastEv = existingEvents[existingEvents.length - 1];
+        previousState = lastEv.afterState;
+        continue;
+      }
+      const sources = sourcesByRelId.get(rel.id) ?? [];
+      const chapterNum = minChapterForRel(rel.id) ?? 1;
+      const label = minChapterForRel(rel.id) !== undefined ? `第${chapterNum}章` : '归并阶段';
+      const storyTime: StoryTime = { timelineId: 'main', order: chapterNum, label };
+      const afterState: Record<string, unknown> = {
+        relationType: rel.relationType,
+        ...(rel.currentStage !== undefined ? { currentStage: rel.currentStage } : {}),
+        ...(rel.strength !== undefined ? { strength: rel.strength } : {}),
+        currentStatus: rel.currentStatus,
+      };
+      const eventRow: RelationshipEvent = {
+        id: id('relationship_event'),
+        projectId,
+        relationshipId: primary.id,
+        storyTime,
+        ...(previousState ? { beforeState: previousState } : {}),
+        afterState,
+        sourceIds: sources.map(s => s.id),
+        timelineId: storyTime.timelineId,
+        storyOrder: storyTime.order,
+        storyLabel: label,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await db.relationshipEvents.put(eventRow);
+      createdEvents += 1;
+      previousState = afterState;
+    }
+
+    for (const dup of duplicates) {
+      for (const source of sourcesByRelId.get(dup.id) ?? []) {
+        await db.memorySources.update(source.id, { recordId: primary.id, updatedAt: now });
+      }
+    }
+    await db.relationships.bulkDelete(duplicates.map(d => d.id));
+    await db.relationships.update(primary.id, { updatedAt: now });
+
+    return { removedRelationships: duplicates.length, createdEvents, primaryId: primary.id };
+  }
+
+  async consolidatePairRelationships(
+    projectId: ID,
+    fromEntityId: ID,
+    toEntityId: ID,
+  ): Promise<{ removedRelationships: number; createdEvents: number; primaryId?: ID }> {
+    return db.transaction(
+      'rw',
+      [db.relationships, db.relationshipEvents, db.memorySources, db.chapters],
+      async () => {
+        const [allRels, allEvents, allSources, chapters] = await Promise.all([
+          db.relationships.where('projectId').equals(projectId).toArray(),
+          db.relationshipEvents.where('projectId').equals(projectId).toArray(),
+          db.memorySources.where('projectId').equals(projectId).toArray(),
+          db.chapters.where('projectId').equals(projectId).toArray(),
+        ]);
+        const target = allRels.filter(r => r.fromEntityId === fromEntityId && r.toEntityId === toEntityId);
+        if (target.length < 2) return { removedRelationships: 0, createdEvents: 0, primaryId: target[0]?.id };
+        const chapterOrderById = new Map(chapters.map(c => [c.id, c.viewNumber ?? (c.order + 1)]));
+        const sourcesByRelId = new Map<ID, MemorySource[]>();
+        for (const s of allSources) {
+          if (s.recordType === 'relationship') {
+            sourcesByRelId.set(s.recordId, [...(sourcesByRelId.get(s.recordId) ?? []), s]);
+          }
+        }
+        const eventsByRelId = new Map<ID, RelationshipEvent[]>();
+        for (const ev of allEvents) {
+          eventsByRelId.set(ev.relationshipId, [...(eventsByRelId.get(ev.relationshipId) ?? []), ev]);
+        }
+        return this.consolidateDirectionRelationshipsInTx(
+          projectId,
+          target,
+          chapterOrderById,
+          sourcesByRelId,
+          eventsByRelId,
+          Date.now(),
+        );
+      },
+    );
+  }
+
+  async consolidateAllDuplicateRelationships(
+    projectId: ID,
+  ): Promise<{ consolidatedPairs: number; removedRelationships: number; createdEvents: number }> {
+    return db.transaction(
+      'rw',
+      [db.relationships, db.relationshipEvents, db.memorySources, db.chapters],
+      async () => {
+        const [allRels, allEvents, allSources, chapters] = await Promise.all([
+          db.relationships.where('projectId').equals(projectId).toArray(),
+          db.relationshipEvents.where('projectId').equals(projectId).toArray(),
+          db.memorySources.where('projectId').equals(projectId).toArray(),
+          db.chapters.where('projectId').equals(projectId).toArray(),
+        ]);
+        const byDirection = new Map<string, Relationship[]>();
+        for (const rel of allRels) {
+          const key = `${rel.fromEntityId}::${rel.toEntityId}`;
+          byDirection.set(key, [...(byDirection.get(key) ?? []), rel]);
+        }
+        const chapterOrderById = new Map(chapters.map(c => [c.id, c.viewNumber ?? (c.order + 1)]));
+        const sourcesByRelId = new Map<ID, MemorySource[]>();
+        for (const s of allSources) {
+          if (s.recordType === 'relationship') {
+            sourcesByRelId.set(s.recordId, [...(sourcesByRelId.get(s.recordId) ?? []), s]);
+          }
+        }
+        const eventsByRelId = new Map<ID, RelationshipEvent[]>();
+        for (const ev of allEvents) {
+          eventsByRelId.set(ev.relationshipId, [...(eventsByRelId.get(ev.relationshipId) ?? []), ev]);
+        }
+        const now = Date.now();
+        let consolidatedPairs = 0;
+        let removedRelationships = 0;
+        let createdEvents = 0;
+        for (const group of byDirection.values()) {
+          if (group.length < 2) continue;
+          const res = await this.consolidateDirectionRelationshipsInTx(
+            projectId,
+            group,
+            chapterOrderById,
+            sourcesByRelId,
+            eventsByRelId,
+            now,
+          );
+          consolidatedPairs += 1;
+          removedRelationships += res.removedRelationships;
+          createdEvents += res.createdEvents;
+        }
+        return { consolidatedPairs, removedRelationships, createdEvents };
+      },
+    );
+  }
+
+  async repairAnomalousStoryOrders(projectId: ID): Promise<{
+    updatedStates: number;
+    updatedEvents: number;
+    updatedFacts: number;
+    updatedKnowledge: number;
+    updatedThreads: number;
+    totalUpdated: number;
+  }> {
+    return db.transaction(
+      'rw',
+      [
+        db.chapters,
+        db.memorySources,
+        db.characterStates,
+        db.storyEvents,
+        db.canonFacts,
+        db.characterKnowledge,
+        db.plotThreads,
+      ],
+      async () => {
+        const [chapters, sources, states, events, facts, knowledge, threads] = await Promise.all([
+          db.chapters.where('projectId').equals(projectId).toArray(),
+          db.memorySources.where('projectId').equals(projectId).toArray(),
+          db.characterStates.where('projectId').equals(projectId).toArray(),
+          db.storyEvents.where('projectId').equals(projectId).toArray(),
+          db.canonFacts.where('projectId').equals(projectId).toArray(),
+          db.characterKnowledge.where('projectId').equals(projectId).toArray(),
+          db.plotThreads.where('projectId').equals(projectId).toArray(),
+        ]);
+
+        const chapterOrderById = new Map(chapters.map(c => [c.id, c.viewNumber ?? (c.order + 1)]));
+        const sourcesById = new Map(sources.map(s => [s.id, s]));
+        const sourcesByRecordId = new Map<ID, MemorySource[]>();
+        for (const src of sources) {
+          const list = sourcesByRecordId.get(src.recordId);
+          if (list) list.push(src);
+          else sourcesByRecordId.set(src.recordId, [src]);
+        }
+
+        const resolveChapterRange = (recordId: ID, explicitIds?: ID[]): { min?: number; max?: number } => {
+          const seen = new Set<ID>();
+          let min: number | undefined;
+          let max: number | undefined;
+          const inspect = (src: MemorySource) => {
+            if (seen.has(src.id)) return;
+            seen.add(src.id);
+            const chNum = chapterOrderById.get(src.chapterId);
+            if (chNum === undefined) return;
+            if (min === undefined || chNum < min) min = chNum;
+            if (max === undefined || chNum > max) max = chNum;
+          };
+          for (const src of sourcesByRecordId.get(recordId) ?? []) inspect(src);
+          for (const sid of explicitIds ?? []) {
+            const src = sourcesById.get(sid);
+            if (src) inspect(src);
+          }
+          return { min, max };
+        };
+
+        const now = Date.now();
+        const dirtyStates: CharacterState[] = [];
+        for (const row of states) {
+          const { min, max } = resolveChapterRange(row.id, row.sourceIds);
+          if (min === undefined) continue;
+          const timelineId = row.storyTime.timelineId.trim() || 'main';
+          const { order, normalized } = normalizeStoryOrder(row.storyTime.order, {
+            timelineId,
+            sourceChapterNumber: min,
+            maxSourceChapterNumber: max,
+          });
+          if (!normalized) continue;
+          dirtyStates.push({
+            ...row,
+            storyTime: { ...row.storyTime, timelineId, order },
+            timelineId,
+            storyOrder: order,
+            updatedAt: now,
+          });
+        }
+
+        const dirtyEvents: StoryEvent[] = [];
+        for (const row of events) {
+          const { min, max } = resolveChapterRange(row.id, row.sourceIds);
+          if (min === undefined) continue;
+          const timelineId = row.storyTime.timelineId.trim() || 'main';
+          const { order, normalized } = normalizeStoryOrder(row.storyTime.order, {
+            timelineId,
+            sourceChapterNumber: min,
+            maxSourceChapterNumber: max,
+          });
+          if (!normalized) continue;
+          dirtyEvents.push({
+            ...row,
+            storyTime: { ...row.storyTime, timelineId, order },
+            timelineId,
+            storyOrder: order,
+            updatedAt: now,
+          });
+        }
+
+        const dirtyFacts: CanonFact[] = [];
+        for (const row of facts) {
+          if (!row.validFrom) continue;
+          const { min, max } = resolveChapterRange(row.id, row.sourceIds);
+          if (min === undefined) continue;
+          const timelineId = row.validFrom.timelineId.trim() || 'main';
+          const { order, normalized } = normalizeStoryOrder(row.validFrom.order, {
+            timelineId,
+            sourceChapterNumber: min,
+            maxSourceChapterNumber: max,
+          });
+          if (!normalized) continue;
+          dirtyFacts.push({
+            ...row,
+            validFrom: { ...row.validFrom, timelineId, order },
+            updatedAt: now,
+          });
+        }
+
+        const dirtyKnowledge: CharacterKnowledge[] = [];
+        for (const row of knowledge) {
+          if (!row.acquiredAtStoryTime) continue;
+          const { min, max } = resolveChapterRange(row.id, row.sourceIds);
+          if (min === undefined) continue;
+          const timelineId = row.acquiredAtStoryTime.timelineId.trim() || 'main';
+          const { order, normalized } = normalizeStoryOrder(row.acquiredAtStoryTime.order, {
+            timelineId,
+            sourceChapterNumber: min,
+            maxSourceChapterNumber: max,
+          });
+          if (!normalized) continue;
+          dirtyKnowledge.push({
+            ...row,
+            acquiredAtStoryTime: { ...row.acquiredAtStoryTime, timelineId, order },
+            updatedAt: now,
+          });
+        }
+
+        const dirtyThreads: PlotThread[] = [];
+        for (const row of threads) {
+          let changed = false;
+          let nextIntroduced = row.introducedAt;
+          let nextPayoff = row.payoffAt;
+          const introRange = resolveChapterRange(row.id, row.sourceIds);
+          if (introRange.min !== undefined) {
+            const timelineId = row.introducedAt.timelineId.trim() || 'main';
+            const res = normalizeStoryOrder(row.introducedAt.order, {
+              timelineId,
+              sourceChapterNumber: introRange.min,
+              maxSourceChapterNumber: introRange.max,
+            });
+            if (res.normalized) {
+              nextIntroduced = { ...row.introducedAt, timelineId, order: res.order };
+              changed = true;
+            }
+          }
+          if (row.payoffAt) {
+            const payRange = resolveChapterRange(`${row.id}:payoff`, row.payoffSourceIds);
+            if (payRange.min !== undefined) {
+              const timelineId = row.payoffAt.timelineId.trim() || 'main';
+              const res = normalizeStoryOrder(row.payoffAt.order, {
+                timelineId,
+                sourceChapterNumber: payRange.min,
+                maxSourceChapterNumber: payRange.max,
+              });
+              if (res.normalized) {
+                nextPayoff = { ...row.payoffAt, timelineId, order: res.order };
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            dirtyThreads.push({
+              ...row,
+              introducedAt: nextIntroduced,
+              ...(nextPayoff ? { payoffAt: nextPayoff } : {}),
+              updatedAt: now,
+            });
+          }
+        }
+
+        if (dirtyStates.length) await db.characterStates.bulkPut(dirtyStates);
+        if (dirtyEvents.length) await db.storyEvents.bulkPut(dirtyEvents);
+        if (dirtyFacts.length) await db.canonFacts.bulkPut(dirtyFacts);
+        if (dirtyKnowledge.length) await db.characterKnowledge.bulkPut(dirtyKnowledge);
+        if (dirtyThreads.length) await db.plotThreads.bulkPut(dirtyThreads);
+
+        const totalUpdated = dirtyStates.length
+          + dirtyEvents.length
+          + dirtyFacts.length
+          + dirtyKnowledge.length
+          + dirtyThreads.length;
+        return {
+          updatedStates: dirtyStates.length,
+          updatedEvents: dirtyEvents.length,
+          updatedFacts: dirtyFacts.length,
+          updatedKnowledge: dirtyKnowledge.length,
+          updatedThreads: dirtyThreads.length,
+          totalUpdated,
+        };
+      },
+    );
+  }
+
   async listEntities(projectId: ID): Promise<StoryEntity[]> {
     return db.entities.where('projectId').equals(projectId).toArray();
   }
@@ -882,19 +1585,20 @@ export class MemoryService {
   }
 
   async getSnapshot(projectId: ID): Promise<MemoryCenterSnapshot> {
-    const [entities, facts, events, states, knowledge, relationships, threads, proposals, conflicts, sources] = await Promise.all([
+    const [entities, facts, events, states, knowledge, relationships, relationshipEvents, threads, proposals, conflicts, sources] = await Promise.all([
       db.entities.where('projectId').equals(projectId).toArray(),
       db.canonFacts.where('projectId').equals(projectId).toArray(),
       db.storyEvents.where('projectId').equals(projectId).toArray(),
       db.characterStates.where('projectId').equals(projectId).toArray(),
       db.characterKnowledge.where('projectId').equals(projectId).toArray(),
       db.relationships.where('projectId').equals(projectId).toArray(),
+      db.relationshipEvents.where('projectId').equals(projectId).toArray(),
       db.plotThreads.where('projectId').equals(projectId).toArray(),
       db.memoryProposals.where('projectId').equals(projectId).reverse().sortBy('createdAt'),
       db.memoryConflicts.where('projectId').equals(projectId).toArray(),
       db.memorySources.where('projectId').equals(projectId).toArray(),
     ]);
-    return { entities, facts, events, states, knowledge, relationships, threads, proposals, conflicts, sources };
+    return { entities, facts, events, states, knowledge, relationships, relationshipEvents, threads, proposals, conflicts, sources };
   }
 }
 

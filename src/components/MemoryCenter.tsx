@@ -1,8 +1,8 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowRight, Check, Code2, Database, ExternalLink, FileInput, Layers, Pencil, Plus, RefreshCw, ShieldAlert, Sparkles, X,
+  AlertTriangle, ArrowRight, Check, Code2, Database, ExternalLink, Layers, Loader2, Pencil, Plus, RefreshCw, Search, ShieldAlert, Sparkles, X,
 } from 'lucide-react';
-import type { DocumentVersion, EntityType, MemoryProposal, ProposedRecordType, SourceExcerpt, StoryEntity } from '../v2-types';
+import type { DocumentVersion, EntityType, MemoryProposal, PlotThread, ProposedRecordType, SourceExcerpt, StoryEntity, StoryTime } from '../v2-types';
 import { memoryService, type AuditFindingInput, type KnowledgeAtTimeResult, type MemoryCenterSnapshot } from '../services/memory-service';
 import { retrievalService } from '../services/retrieval-service';
 import { useProjectSession } from '../store/ProjectStoreContext';
@@ -10,6 +10,11 @@ import SourceViewer from './SourceViewer';
 import { useAIActivity } from './AIActivity';
 import { taskRunner } from '../services/task-runner';
 import ModuleModelPicker from './ModuleModelPicker';
+import MemoryTimelineViews, { type MemoryContentTab } from './MemoryTimelineViews';
+import MemorySearchPanel from './MemorySearchPanel';
+import type { ThreadReconcileApplyPayload } from './ThreadReconcileModal';
+import { buildChronologyContext } from '../utils/memory-organizer';
+import { getWritingMode, unitLabels } from '../utils/writing-mode';
 import {
   RECORD_TYPE_LABELS,
   buildManualProposalPayload,
@@ -20,8 +25,9 @@ import {
 } from '../utils/memory-form';
 
 const BatchMemoryExtractModal = lazy(() => import('./BatchMemoryExtractModal'));
+const ThreadReconcileModal = lazy(() => import('./ThreadReconcileModal'));
 
-type Tab = 'entities' | 'facts' | 'events' | 'states' | 'knowledge' | 'relationships' | 'threads' | 'proposals';
+type Tab = MemoryContentTab | 'search' | 'proposals';
 
 export interface MemoryCenterProps {
   projectId: string;
@@ -32,7 +38,7 @@ export interface MemoryCenterProps {
 
 const TAB_LABELS: Record<Tab, string> = {
   entities: '实体', facts: '正典事实', events: '事件', states: '人物状态', knowledge: '认知',
-  relationships: '关系', threads: '伏笔', proposals: '候选审核',
+  relationships: '关系', threads: '伏笔', search: '搜索', proposals: '候选审核',
 };
 
 const MANUAL_TEMPLATES: Record<ProposedRecordType, unknown> = {
@@ -45,13 +51,9 @@ const MANUAL_TEMPLATES: Record<ProposedRecordType, unknown> = {
 };
 
 const emptySnapshot: MemoryCenterSnapshot = {
-  entities: [], facts: [], events: [], states: [], knowledge: [], relationships: [], threads: [],
+  entities: [], facts: [], events: [], states: [], knowledge: [], relationships: [], relationshipEvents: [], threads: [],
   proposals: [], conflicts: [], sources: [],
 };
-
-function formatTime(value: { timelineId: string; order: number; label?: string }): string {
-  return value.label ?? `${value.timelineId}:${value.order}`;
-}
 
 function JsonBlock({ value }: { value: unknown }) {
   return <pre className="text-xs leading-5 whitespace-pre-wrap text-stone-600 font-mono">{JSON.stringify(value, null, 2)}</pre>;
@@ -68,6 +70,11 @@ export default function MemoryCenter({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [proposalStatusFilter, setProposalStatusFilter] = useState<'pending' | 'all' | 'accepted' | 'rejected' | 'invalid'>('pending');
+  const [proposalTypeFilter, setProposalTypeFilter] = useState<'all' | ProposedRecordType>('all');
+  const [proposalVisibleLimit, setProposalVisibleLimit] = useState(50);
+  const [bulkProgress, setBulkProgress] = useState<{ action: 'accept' | 'reject'; completed: number; total: number } | null>(null);
+  const selectAllLowRiskRef = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState<MemoryProposal>();
   const [editJson, setEditJson] = useState('');
   const [sourcePreview, setSourcePreview] = useState<SourceExcerpt>();
@@ -79,6 +86,10 @@ export default function MemoryCenter({
   const [versions, setVersions] = useState<DocumentVersion[]>([]);
   const [showManualForm, setShowManualForm] = useState(false);
   const [showBatchModal, setShowBatchModal] = useState(false);
+  const [showReconcileModal, setShowReconcileModal] = useState(false);
+  const [quickSearchInput, setQuickSearchInput] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchEntityId, setSearchEntityId] = useState('');
   const [extractVersionId, setExtractVersionId] = useState('');
   const [notice, setNotice] = useState('');
   const [noticeHasCandidates, setNoticeHasCandidates] = useState(false);
@@ -91,15 +102,71 @@ export default function MemoryCenter({
   });
 
   const names = useMemo(() => new Map(snapshot.entities.map(entity => [entity.id, entity.canonicalName])), [snapshot.entities]);
+  const currentProject = session.getCurrent();
+  const writingModeLabels = unitLabels(getWritingMode(currentProject ?? undefined));
   const chapterNumbers = useMemo(
-    () => new Map((session.getCurrent()?.chapters ?? []).map(c => [c.id, { number: c.number, title: c.title }])),
-    [session, versions],
+    () => new Map((currentProject?.chapters ?? []).map(c => [c.id, { number: c.number, title: c.title }])),
+    [currentProject?.chapters, versions],
+  );
+  const chronologyCtx = useMemo(
+    () => buildChronologyContext(
+      currentProject?.chapters ?? [],
+      currentProject?.volumes ?? [],
+      snapshot.sources,
+      writingModeLabels.chapter,
+    ),
+    [currentProject?.chapters, currentProject?.volumes, snapshot.sources, writingModeLabels.chapter],
   );
   const sourceIdsByRecord = useMemo(() => {
     const result = new Map<string, string[]>();
     for (const source of snapshot.sources) result.set(source.recordId, [...(result.get(source.recordId) ?? []), source.id]);
     return result;
   }, [snapshot.sources]);
+  const conflictsById = useMemo(
+    () => new Map(snapshot.conflicts.map(conflict => [conflict.id, conflict])),
+    [snapshot.conflicts],
+  );
+  const filteredProposals = useMemo(() => snapshot.proposals.filter(row => {
+    const statusMatch = proposalStatusFilter === 'all'
+      ? true
+      : proposalStatusFilter === 'accepted'
+        ? row.status === 'accepted' || row.status === 'edited'
+        : row.status === proposalStatusFilter;
+    const typeMatch = proposalTypeFilter === 'all' || row.proposedRecordType === proposalTypeFilter;
+    return statusMatch && typeMatch;
+  }), [proposalStatusFilter, proposalTypeFilter, snapshot.proposals]);
+  const selectableProposals = useMemo(
+    () => filteredProposals.filter(row => row.status === 'pending' && row.risk === 'low'),
+    [filteredProposals],
+  );
+  const selectedLowRiskIds = useMemo(
+    () => selectableProposals.filter(row => selected.has(row.id)).map(row => row.id),
+    [selectableProposals, selected],
+  );
+  const allLowRiskSelected = selectableProposals.length > 0 && selectedLowRiskIds.length === selectableProposals.length;
+  const visibleProposals = useMemo(
+    () => filteredProposals.slice(0, proposalVisibleLimit),
+    [filteredProposals, proposalVisibleLimit],
+  );
+
+  useEffect(() => {
+    const validIds = new Set(selectableProposals.map(row => row.id));
+    setSelected(previous => {
+      if (previous.size === 0) return previous;
+      const next = new Set([...previous].filter(id => validIds.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [selectableProposals]);
+
+  useEffect(() => {
+    setProposalVisibleLimit(50);
+  }, [projectId, proposalStatusFilter, proposalTypeFilter]);
+
+  useEffect(() => {
+    if (selectAllLowRiskRef.current) {
+      selectAllLowRiskRef.current.indeterminate = selectedLowRiskIds.length > 0 && !allLowRiskSelected;
+    }
+  }, [allLowRiskSelected, selectedLowRiskIds.length]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -166,10 +233,50 @@ export default function MemoryCenter({
     setEditing(undefined);
   });
 
-  const bulkAccept = () => runMutation(async () => {
-    await memoryService.bulkAcceptLowRisk(projectId, [...selected]);
-    setSelected(new Set());
-  });
+  const toggleSelectAllLowRisk = () => {
+    if (allLowRiskSelected) setSelected(new Set());
+    else setSelected(new Set(selectableProposals.map(row => row.id)));
+  };
+
+  const bulkAccept = async () => {
+    const targetIds = selectedLowRiskIds;
+    if (targetIds.length === 0) return;
+    setNotice('');
+    setNoticeHasCandidates(false);
+    setBulkProgress({ action: 'accept', completed: 0, total: targetIds.length });
+    try {
+      await runMutation(async () => {
+        const reviewed = await memoryService.bulkAcceptLowRisk(projectId, targetIds, {
+          chunkSize: 50,
+          onProgress: progress => setBulkProgress({ action: 'accept', ...progress }),
+        });
+        setSelected(new Set());
+        setNotice(`已批量接受 ${reviewed.length} 条低风险记忆提案并写入正典。`);
+      });
+    } finally {
+      setBulkProgress(null);
+    }
+  };
+
+  const bulkReject = async () => {
+    const targetIds = selectedLowRiskIds;
+    if (targetIds.length === 0) return;
+    setNotice('');
+    setNoticeHasCandidates(false);
+    setBulkProgress({ action: 'reject', completed: 0, total: targetIds.length });
+    try {
+      await runMutation(async () => {
+        const reviewed = await memoryService.bulkReject(projectId, targetIds, '作者批量拒绝', {
+          chunkSize: 50,
+          onProgress: progress => setBulkProgress({ action: 'reject', ...progress }),
+        });
+        setSelected(new Set());
+        setNotice(`已批量拒绝 ${reviewed.length} 条记忆提案。`);
+      });
+    } finally {
+      setBulkProgress(null);
+    }
+  };
 
   const saveEntity = () => runMutation(async () => {
     await memoryService.upsertEntity(projectId, {
@@ -254,6 +361,24 @@ export default function MemoryCenter({
     setBusy(true); setError(''); setNotice(''); setNoticeHasCandidates(false);
     try {
       await session.saveNow();
+      const openThreads = snapshot.threads
+        .filter(t => t.status === 'open' || t.status === 'developing')
+        .slice(-40)
+        .map(t => ({
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          introducedAt: t.introducedAt.label ?? `${t.introducedAt.timelineId}:${t.introducedAt.order}`,
+        }));
+      const activeRelationships = snapshot.relationships
+        .filter(r => r.currentStatus !== 'ended')
+        .slice(-40)
+        .map(r => ({
+          from: names.get(r.fromEntityId) ?? r.fromEntityId,
+          to: names.get(r.toEntityId) ?? r.toEntityId,
+          relationType: r.relationType,
+          currentStage: r.currentStage,
+        }));
       const result = await taskRunner.run('memory_extract', {
         documentVersionId: version.id,
         chapterId: version.chapterId,
@@ -263,6 +388,8 @@ export default function MemoryCenter({
         confirmedFacts: snapshot.facts.filter(fact => fact.status === 'confirmed').map(fact => ({
           id: fact.id, subjectEntityId: fact.subjectEntityId, predicate: fact.predicate, objectValue: fact.objectValue,
         })),
+        ...(openThreads.length ? { openThreads } : {}),
+        ...(activeRelationships.length ? { activeRelationships } : {}),
       }, { projectId, signal: release.signal }, { targetType: 'memory', targetId: version.id, baseVersionId: version.id });
       const warningText = result.warnings.length ? `（${result.warnings.join('；')}）` : '';
       setNotice(`提取候选已保存（${(result.output as { proposals: unknown[] }).proposals.length} 条）${warningText}，请到候选审核中确认后进入记忆提案审核。`);
@@ -274,7 +401,79 @@ export default function MemoryCenter({
     } finally { setBusy(false); release(); }
   };
 
-  const tabs: Array<{ id: Tab; count: number }> = [
+  const handleUpdateThreadStatus = async (
+    threadId: string,
+    input: { status: PlotThread['status']; payoffAt?: StoryTime; expectedPayoff?: string; descriptionAppend?: string },
+  ) => {
+    await runMutation(async () => {
+      await memoryService.updatePlotThreadStatus(projectId, threadId, input);
+      setNotice('伏笔状态已更新。');
+      setNoticeHasCandidates(false);
+    });
+  };
+
+  const handleConsolidateAllRelationships = async () => {
+    await runMutation(async () => {
+      const res = await memoryService.consolidateAllDuplicateRelationships(projectId);
+      setNotice(
+        res.removedRelationships > 0
+          ? `已归并 ${res.consolidatedPairs} 组人物关系，移除 ${res.removedRelationships} 条离散记录并生成 ${res.createdEvents} 个演进节点。`
+          : '当前没有需要归并的重复人物关系。',
+      );
+      setNoticeHasCandidates(false);
+    });
+  };
+
+  const handleRepairStoryOrders = async () => {
+    await runMutation(async () => {
+      const res = await memoryService.repairAnomalousStoryOrders(projectId);
+      setNotice(
+        res.totalUpdated > 0
+          ? `已校准 ${res.totalUpdated} 条异常故事序值（人物状态 ${res.updatedStates}、事件 ${res.updatedEvents}、正典 ${res.updatedFacts}、认知 ${res.updatedKnowledge}、伏笔 ${res.updatedThreads}）。`
+          : '当前没有需要校准的异常故事序值。',
+      );
+      setNoticeHasCandidates(false);
+    });
+  };
+
+  const handleApplyReconcile = async (payload: ThreadReconcileApplyPayload) => {
+    await runMutation(async () => {
+      let updatedCount = 0;
+      let mergedCount = 0;
+      for (const res of payload.resolutions) {
+        const payoffAt = res.status === 'resolved'
+          ? {
+            timelineId: 'main',
+            order: res.payoffChapter ?? 1,
+            label: res.payoffLabel || (res.payoffChapter ? `第${res.payoffChapter}${writingModeLabels.chapter}` : '已回收'),
+          }
+          : undefined;
+        await memoryService.updatePlotThreadStatus(projectId, res.threadId, {
+          status: res.status,
+          ...(payoffAt ? { payoffAt } : {}),
+          descriptionAppend: `【AI 梳理依据】${res.reason}`,
+        });
+        updatedCount += 1;
+      }
+      for (const merge of payload.merges) {
+        await memoryService.mergePlotThreads(projectId, merge.keepThreadId, merge.duplicateThreadIds, {
+          descriptionAppend: `【重复合并】${merge.reason}`,
+        });
+        mergedCount += 1;
+      }
+      setNotice(`伏笔梳理已应用：更新 ${updatedCount} 条状态，合并 ${mergedCount} 组重复伏笔。`);
+      setNoticeHasCandidates(false);
+    });
+  };
+
+  const submitQuickSearch = (event: React.FormEvent) => {
+    event.preventDefault();
+    setSearchEntityId('');
+    setSearchQuery(quickSearchInput.trim());
+    setTab('search');
+  };
+
+  const tabs: Array<{ id: Tab; count?: number }> = [
     { id: 'entities', count: snapshot.entities.length },
     { id: 'facts', count: snapshot.facts.length },
     { id: 'events', count: snapshot.events.length },
@@ -282,18 +481,30 @@ export default function MemoryCenter({
     { id: 'knowledge', count: snapshot.knowledge.length },
     { id: 'relationships', count: snapshot.relationships.length },
     { id: 'threads', count: snapshot.threads.length },
+    { id: 'search' },
     { id: 'proposals', count: snapshot.proposals.filter(row => row.status === 'pending').length },
   ];
 
   const rowClass = 'py-4 border-b border-stone-100 last:border-0';
   return (
     <div className="h-full overflow-auto bg-stone-50">
-      <header className="px-6 py-5 border-b border-stone-200 bg-white flex items-start justify-between gap-4">
+      <header className="px-6 py-5 border-b border-stone-200 bg-white flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex items-center gap-2"><Database size={18} className="text-rose-700" /><h2 className="font-semibold text-stone-900">记忆中心</h2></div>
-          <p className="text-xs text-stone-500 mt-1">正典、角色认知与原文证据</p>
+          <p className="text-xs text-stone-500 mt-1">分类时间线、人物演进与原文证据</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <form onSubmit={submitQuickSearch} className="relative">
+            <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-stone-400" />
+            <input
+              type="search"
+              aria-label="快捷搜索记忆与正文"
+              value={quickSearchInput}
+              onChange={e => setQuickSearchInput(e.target.value)}
+              placeholder="搜记忆 / 原文…"
+              className="field-input pl-7 pr-2 py-1.5 text-xs w-40 focus:w-52 transition-all"
+            />
+          </form>
           <ModuleModelPicker moduleKey="memory" compact />
           <select aria-label="AI 记忆提取版本" value={extractVersionId} onChange={event => setExtractVersionId(event.target.value)} className="field-input text-xs max-w-56">
             <option value="">选择正文版本</option>{versions.map(version => <option key={version.id} value={version.id}>{formatVersionOptionLabel(version, chapterNumbers)}</option>)}
@@ -306,8 +517,9 @@ export default function MemoryCenter({
 
       <nav className="px-6 bg-white border-b border-stone-200 flex gap-1 overflow-x-auto" aria-label="记忆分类">
         {tabs.map(entry => <button key={entry.id} type="button" onClick={() => setTab(entry.id)}
-          className={`px-3 py-3 text-xs whitespace-nowrap border-b-2 ${tab === entry.id ? 'border-rose-600 text-rose-700 font-medium' : 'border-transparent text-stone-500 hover:text-stone-800'}`}>
-          {TAB_LABELS[entry.id]} <span className="font-mono text-stone-400">{entry.count}</span>
+          className={`px-3 py-3 text-xs whitespace-nowrap border-b-2 inline-flex items-center gap-1 ${tab === entry.id ? 'border-rose-600 text-rose-700 font-medium' : 'border-transparent text-stone-500 hover:text-stone-800'}`}>
+          {entry.id === 'search' && <Search size={12} />}
+          {TAB_LABELS[entry.id]} {entry.count !== undefined && <span className="font-mono text-stone-400">{entry.count}</span>}
         </button>)}
       </nav>
 
@@ -316,63 +528,137 @@ export default function MemoryCenter({
         {notice && <div role="status" className="mb-4 p-3 border border-emerald-200 bg-emerald-50 text-sm text-emerald-800 rounded flex items-center justify-between gap-3"><span>{notice}</span>{noticeHasCandidates && onNavigateCandidates && <button type="button" onClick={onNavigateCandidates} className="btn-ghost text-xs whitespace-nowrap bg-white">前往候选审核 <ArrowRight size={12} /></button>}</div>}
         {loading ? <p className="text-sm text-stone-500 py-10">正在读取记忆…</p> : (
           <section className="bg-white border border-stone-200 rounded shadow-sm px-5">
-            {tab === 'entities' && <>
-              <div className="py-3 border-b border-stone-100 flex items-center justify-between gap-3"><p className="text-xs text-stone-500">角色沿用角色卡同一实体；地点、组织、物品等可在这里建立。</p><button type="button" onClick={() => { setEntityForm({ type: 'location', canonicalName: '', aliases: '' }); setShowEntityForm(true); }} className="btn-primary text-xs"><Plus size={13} /> 新建实体</button></div>
-              {snapshot.entities.map(entity => {
-              const notes = entity.type === 'character' && Array.isArray(entity.profile?.relations) ? entity.profile.relations : [];
-              return <div key={entity.id} className={rowClass}>
-                <div className="flex items-start justify-between gap-4">
-                  <div><h3 className="text-sm font-medium text-stone-900">{entity.canonicalName}</h3><p className="text-xs text-stone-500 mt-1">{entity.type} · 别名：{entity.aliases.join('、') || '无'}</p></div>
-                  <div className="flex items-center gap-2"><button type="button" title="编辑实体" onClick={() => editEntity(entity)} className="p-1 text-stone-500 hover:text-stone-900"><Pencil size={14} /></button>{notes.length > 0 && <button type="button" disabled={busy} onClick={() => void runMutation(async () => {
-                    const result = await memoryService.importRelationshipsFromAuthorNotes(projectId, entity.id);
+            {tab !== 'proposals' && tab !== 'search' && (
+              <MemoryTimelineViews
+                projectId={projectId}
+                tab={tab}
+                snapshot={snapshot}
+                chronologyCtx={chronologyCtx}
+                names={names}
+                chapterUnit={writingModeLabels.chapter}
+                volumeUnit={writingModeLabels.volume}
+                busy={busy}
+                sourceButtons={sourceButtons}
+                onSearchEntity={entityId => {
+                  setSearchEntityId(entityId);
+                  setSearchQuery('');
+                  setTab('search');
+                }}
+                onCreateEntity={() => {
+                  setEntityForm({ type: 'location', canonicalName: '', aliases: '' });
+                  setShowEntityForm(true);
+                }}
+                onEditEntity={editEntity}
+                onImportAuthorRelations={entityId => {
+                  void runMutation(async () => {
+                    const result = await memoryService.importRelationshipsFromAuthorNotes(projectId, entityId);
                     if (result.unresolvedNames.length) setError(`未找到关系对象：${result.unresolvedNames.join('、')}`);
-                  }, true)} className="btn-ghost text-xs gap-1"><FileInput size={13} /> 从关系笔记导入</button>}</div>
-                </div>
-                {notes.length > 0 && <p className="text-xs text-stone-500 mt-2">作者笔记：{notes.map((note: { name?: string; type?: string }) => `${note.name ?? '未命名'}（${note.type ?? '未分类'}）`).join('；')}</p>}
-              </div>;
-              })}
-            </>}
-            {tab === 'facts' && snapshot.facts.map(fact => <div key={fact.id} className={rowClass}>
-              <div className="flex justify-between gap-4"><div><h3 className="text-sm font-medium">{names.get(fact.subjectEntityId) ?? fact.subjectEntityId} · {fact.predicate}</h3><p className="text-sm text-stone-600 mt-1">{fact.objectEntityId ? names.get(fact.objectEntityId) : fact.objectValue}</p></div><span className="text-xs text-stone-400">{fact.importance} · {fact.status}</span></div>
-              <div className="flex gap-3 mt-2">{sourceButtons(fact.id, fact.sourceIds)}</div>
-            </div>)}
-            {tab === 'events' && [...snapshot.events].sort((a, b) => a.storyOrder - b.storyOrder).map(event => <div key={event.id} className={rowClass}>
-              <div className="flex justify-between gap-4"><div><h3 className="text-sm font-medium">{event.title}</h3><p className="text-sm text-stone-600 mt-1">{event.summary}</p><p className="text-xs text-stone-400 mt-1">{event.participantEntityIds.map(id => names.get(id) ?? id).join('、')}</p></div><span className="text-xs text-stone-500 whitespace-nowrap">{formatTime(event.storyTime)}</span></div>
-              <div className="flex gap-3 mt-2">{sourceButtons(event.id, event.sourceIds)}</div>
-            </div>)}
-            {tab === 'states' && [...snapshot.states].sort((a, b) => a.storyOrder - b.storyOrder).map(state => <div key={state.id} className={rowClass}>
-              <h3 className="text-sm font-medium">{names.get(state.characterEntityId) ?? state.characterEntityId} · {formatTime(state.storyTime)}</h3>
-              <p className="text-sm text-stone-600 mt-1">{[state.physicalCondition, state.emotionalCondition, state.currentGoals.join('、')].filter(Boolean).join('；') || '未记录状态说明'}</p>
-              <div className="flex gap-3 mt-2">{sourceButtons(state.id, state.sourceIds)}</div>
-            </div>)}
-            {tab === 'knowledge' && <>
-              <div className="py-3 border-b border-stone-100 flex flex-wrap items-end gap-3"><label className="text-xs text-stone-600"><span className="block mb-1">角色</span><select value={knowledgeCharacterId} onChange={event => setKnowledgeCharacterId(event.target.value)} className="border border-stone-300 rounded px-2 py-1.5 bg-white"><option value="">选择角色</option>{snapshot.entities.filter(entity => entity.type === 'character').map(entity => <option key={entity.id} value={entity.id}>{entity.canonicalName}</option>)}</select></label><label className="text-xs text-stone-600"><span className="block mb-1">main 故事序值</span><input type="number" value={knowledgeOrder} onChange={event => setKnowledgeOrder(Number(event.target.value))} className="w-28 border border-stone-300 rounded px-2 py-1.5" /></label><button type="button" disabled={!knowledgeCharacterId} onClick={() => void queryKnowledge()} className="btn-ghost text-xs">查询此刻所知</button>{knowledgeResult && <span className="text-xs text-stone-500">{knowledgeResult.records.length} 条{knowledgeResult.warning ? ` · ${knowledgeResult.warning}` : ''}</span>}</div>
-              {(knowledgeResult ? knowledgeResult.records : snapshot.knowledge).map(record => <div key={record.id} className={rowClass}>
-              <div className="flex justify-between gap-4"><h3 className="text-sm font-medium">{names.get(record.characterEntityId) ?? record.characterEntityId}</h3><span className="text-xs text-stone-500">{record.knowledgeStatus} · {Math.round(record.confidence * 100)}%</span></div>
-              <p className="text-xs text-stone-500 mt-1">目标：{record.targetFactId ? `事实 ${record.targetFactId}` : `事件 ${record.targetEventId}`} · 获得：{record.acquiredAtStoryTime ? formatTime(record.acquiredAtStoryTime) : '未建立'}</p>
-              <div className="flex gap-3 mt-2">{sourceButtons(record.id, record.sourceIds)}</div>
-              </div>)}
-            </>}
-            {tab === 'relationships' && snapshot.relationships.map(relationship => <div key={relationship.id} className={rowClass}>
-              <div className="flex justify-between gap-4"><h3 className="text-sm font-medium">{names.get(relationship.fromEntityId) ?? relationship.fromEntityId} → {names.get(relationship.toEntityId) ?? relationship.toEntityId}</h3><span className="text-xs text-stone-500">{relationship.currentStatus}</span></div>
-              <p className="text-sm text-stone-600 mt-1">{relationship.relationType} · {relationship.currentStage ?? '阶段未记录'}{relationship.strength === undefined ? '' : ` · 辅助强度 ${relationship.strength}`}</p>
-              <div className="flex gap-3 mt-2">{sourceButtons(relationship.id)}</div>
-            </div>)}
-            {tab === 'threads' && snapshot.threads.map(thread => <div key={thread.id} className={rowClass}>
-              <div className="flex justify-between gap-4"><h3 className="text-sm font-medium">{thread.title}</h3><span className="text-xs text-stone-500">{thread.type} · {thread.status}</span></div>
-              <p className="text-sm text-stone-600 mt-1">{thread.description}</p><div className="flex gap-3 mt-2">{sourceButtons(thread.id, thread.sourceIds)}</div>
-            </div>)}
+                  }, true);
+                }}
+                onUpdateThreadStatus={handleUpdateThreadStatus}
+                onConsolidateAllRelationships={handleConsolidateAllRelationships}
+                onRepairStoryOrders={handleRepairStoryOrders}
+                onOpenReconcile={() => setShowReconcileModal(true)}
+                knowledgeCharacterId={knowledgeCharacterId}
+                knowledgeOrder={knowledgeOrder}
+                knowledgeResult={knowledgeResult}
+                onChangeKnowledgeCharacter={setKnowledgeCharacterId}
+                onChangeKnowledgeOrder={setKnowledgeOrder}
+                onQueryKnowledge={() => void queryKnowledge()}
+              />
+            )}
+            {tab === 'search' && (
+              <MemorySearchPanel
+                projectId={projectId}
+                snapshot={snapshot}
+                chronologyCtx={chronologyCtx}
+                names={names}
+                initialQuery={searchQuery}
+                initialEntityId={searchEntityId}
+                sourceButtons={sourceButtons}
+                onOpenExcerpt={excerpt => {
+                  if (onNavigateSource) onNavigateSource(excerpt);
+                  else setSourcePreview(excerpt);
+                }}
+              />
+            )}
             {tab === 'proposals' && <>
-              <div className="py-3 border-b border-stone-100 flex flex-wrap items-center justify-between gap-3">
-                <p className="text-xs text-stone-500">批量操作只会处理已勾选的低风险提案；AI 审计只提供辅助风险标定，不会自动确认正典。</p>
-                <div className="flex flex-wrap gap-2">
-                  <button type="button" disabled={busy || !snapshot.proposals.some(row => row.status === 'pending')} onClick={() => void auditPendingProposals()} className="btn-ghost text-xs"><ShieldAlert size={13} /> AI 审计待审提案</button>
-                  <button type="button" onClick={() => setShowManualForm(true)} className="btn-ghost text-xs"><Plus size={13} /> 手动提案</button>
-                  <button type="button" disabled={busy || selected.size === 0} onClick={() => void bulkAccept()} className="btn-primary text-xs"><Check size={13} /> 接受所选低风险</button>
+              <div className="py-3 border-b border-stone-100 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="提案状态筛选"
+                      value={proposalStatusFilter}
+                      onChange={event => setProposalStatusFilter(event.target.value as 'pending' | 'all' | 'accepted' | 'rejected' | 'invalid')}
+                      className="field-input text-xs py-1.5"
+                    >
+                      <option value="pending">待审核</option>
+                      <option value="all">全部状态</option>
+                      <option value="accepted">已接受</option>
+                      <option value="rejected">已拒绝</option>
+                      <option value="invalid">无效</option>
+                    </select>
+                    <select
+                      aria-label="提案类型筛选"
+                      value={proposalTypeFilter}
+                      onChange={event => setProposalTypeFilter(event.target.value as 'all' | ProposedRecordType)}
+                      className="field-input text-xs py-1.5"
+                    >
+                      <option value="all">全部类型</option>
+                      {(Object.keys(RECORD_TYPE_LABELS) as ProposedRecordType[]).map(type => (
+                        <option key={type} value={type}>{RECORD_TYPE_LABELS[type]}</option>
+                      ))}
+                    </select>
+                    <span className="text-xs text-stone-400">共 {filteredProposals.length} 条</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" disabled={busy || !snapshot.proposals.some(row => row.status === 'pending')} onClick={() => void auditPendingProposals()} className="btn-ghost text-xs"><ShieldAlert size={13} /> AI 审计待审提案</button>
+                    <button type="button" onClick={() => setShowManualForm(true)} className="btn-ghost text-xs"><Plus size={13} /> 手动提案</button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-stone-50/70 border border-stone-100 rounded px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-stone-700 cursor-pointer select-none">
+                      <input
+                        ref={selectAllLowRiskRef}
+                        type="checkbox"
+                        aria-label="全选当前低风险待审提案"
+                        disabled={busy || selectableProposals.length === 0}
+                        checked={allLowRiskSelected}
+                        onChange={toggleSelectAllLowRisk}
+                      />
+                      <span>全选当前低风险 ({selectedLowRiskIds.length}/{selectableProposals.length})</span>
+                    </label>
+                    <span className="text-xs text-stone-400">仅低风险待审支持批量接受，高/中风险请逐条核对</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || selectedLowRiskIds.length === 0}
+                      onClick={() => void bulkReject()}
+                      className="btn-ghost text-xs text-rose-700 hover:text-rose-900"
+                    >
+                      {busy && bulkProgress?.action === 'reject'
+                        ? <><Loader2 size={13} className="animate-spin" /> 拒绝中 {bulkProgress.completed}/{bulkProgress.total}</>
+                        : <><X size={13} /> 拒绝所选{selectedLowRiskIds.length > 0 ? ` (${selectedLowRiskIds.length})` : ''}</>}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || selectedLowRiskIds.length === 0}
+                      onClick={() => void bulkAccept()}
+                      className="btn-primary text-xs"
+                    >
+                      {busy && bulkProgress?.action === 'accept'
+                        ? <><Loader2 size={13} className="animate-spin" /> 接受中 {bulkProgress.completed}/{bulkProgress.total}</>
+                        : <><Check size={13} /> 接受所选低风险{selectedLowRiskIds.length > 0 ? ` (${selectedLowRiskIds.length})` : ''}</>}
+                    </button>
+                  </div>
                 </div>
               </div>
-              {snapshot.proposals.map(proposal => {
-                const conflicts = snapshot.conflicts.filter(conflict => proposal.conflictIds.includes(conflict.id));
+              {visibleProposals.map(proposal => {
+                const conflicts = proposal.conflictIds
+                  .map(conflictId => conflictsById.get(conflictId))
+                  .filter((conflict): conflict is NonNullable<typeof conflict> => Boolean(conflict));
                 const selectable = proposal.status === 'pending' && proposal.risk === 'low';
                 const jsonExpanded = expandedJsonIds.has(proposal.id);
                 return <div key={proposal.id} className={rowClass}>
@@ -400,11 +686,21 @@ export default function MemoryCenter({
                   </div>
                 </div>;
               })}
+              {filteredProposals.length > visibleProposals.length && (
+                <div className="py-4 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3 text-xs text-stone-500">
+                  <span>当前显示前 {visibleProposals.length} / {filteredProposals.length} 条</span>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => setProposalVisibleLimit(limit => limit + 50)} className="btn-ghost text-xs">加载更多 50 条</button>
+                    <button type="button" onClick={() => setProposalVisibleLimit(filteredProposals.length)} className="btn-ghost text-xs">显示全部</button>
+                  </div>
+                </div>
+              )}
             </>}
-            {((tab === 'entities' && !snapshot.entities.length) || (tab === 'facts' && !snapshot.facts.length) || (tab === 'events' && !snapshot.events.length)
-              || (tab === 'states' && !snapshot.states.length) || (tab === 'knowledge' && !snapshot.knowledge.length) || (tab === 'relationships' && !snapshot.relationships.length)
-              || (tab === 'threads' && !snapshot.threads.length) || (tab === 'proposals' && !snapshot.proposals.length))
-              && <p className="py-12 text-center text-sm text-stone-400">此分类尚无记录</p>}
+            {tab === 'proposals' && filteredProposals.length === 0 && (
+              <p className="py-12 text-center text-sm text-stone-400">
+                {snapshot.proposals.length === 0 ? '此分类尚无记录' : '当前筛选条件下无匹配提案'}
+              </p>
+            )}
           </section>
         )}
       </main>
@@ -529,6 +825,17 @@ export default function MemoryCenter({
             onClose={() => setShowBatchModal(false)}
             onCompleted={load}
             onNavigateCandidates={onNavigateCandidates}
+          />
+        </Suspense>
+      )}
+      {showReconcileModal && (
+        <Suspense fallback={null}>
+          <ThreadReconcileModal
+            projectId={projectId}
+            threads={snapshot.threads}
+            busy={busy}
+            onClose={() => setShowReconcileModal(false)}
+            onApply={handleApplyReconcile}
           />
         </Suspense>
       )}

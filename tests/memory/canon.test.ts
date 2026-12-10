@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { db } from '../../src/database/db';
 import { memoryService } from '../../src/services/memory-service';
-import { anchorFor, candidate, entity, project, resetDatabase, version } from './fixtures';
+import { anchorFor, candidate, chapter, entity, project, resetDatabase, version } from './fixtures';
 
 describe('canonical memory acceptance', () => {
   beforeEach(resetDatabase);
@@ -90,6 +90,71 @@ describe('canonical memory acceptance', () => {
     expect(result.created[0]).toMatchObject({ fromEntityId: 'from', toEntityId: 'to', relationType: '盟友' });
     expect(result.created[0]).toHaveProperty('provenance', { kind: 'author_note', entityId: 'from' });
     expect(await db.entities.count()).toBe(2);
+  });
+
+  it('repairs anomalous date-encoded storyOrders across memory tables idempotently while keeping valid flashbacks', async () => {
+    const v15 = await version('第十五章莉子对话。', 'project-a', 'c15', 'v15');
+    const v30 = await version('第三十章初诣。', 'project-a', 'c30', 'v30');
+    const v58 = await version('第五十八章回忆第25章。', 'project-a', 'c58', 'v58');
+    await db.projects.put(project());
+    await db.chapters.bulkPut([
+      { ...chapter('project-a', 'c15', v15.content), order: 14, viewNumber: 15, currentVersionId: v15.id },
+      { ...chapter('project-a', 'c30', v30.content), order: 29, viewNumber: 30, currentVersionId: v30.id },
+      { ...chapter('project-a', 'c58', v58.content), order: 57, viewNumber: 58, currentVersionId: v58.id },
+    ]);
+    await db.documentVersions.bulkPut([v15, v30, v58]);
+    await db.entities.put(entity('char-luo', '洛晴'));
+
+    const now = Date.now();
+    await db.memorySources.bulkPut([
+      { id: 'ms-st-15', projectId: 'project-a', anchor: await anchorFor(v15, '第十五章莉子对话。'), documentVersionId: v15.id, chapterId: 'c15', paragraphIndex: 0, recordType: 'character_state', recordId: 'st-15', createdAt: now, updatedAt: now },
+      { id: 'ms-st-30', projectId: 'project-a', anchor: await anchorFor(v30, '第三十章初诣。'), documentVersionId: v30.id, chapterId: 'c30', paragraphIndex: 0, recordType: 'character_state', recordId: 'st-30', createdAt: now, updatedAt: now },
+      { id: 'ms-st-58', projectId: 'project-a', anchor: await anchorFor(v58, '第五十八章回忆第25章。'), documentVersionId: v58.id, chapterId: 'c58', paragraphIndex: 0, recordType: 'character_state', recordId: 'st-58', createdAt: now, updatedAt: now },
+      { id: 'ms-ev-30', projectId: 'project-a', anchor: await anchorFor(v30, '第三十章初诣。'), documentVersionId: v30.id, chapterId: 'c30', paragraphIndex: 0, recordType: 'story_event', recordId: 'ev-30', createdAt: now, updatedAt: now },
+    ]);
+
+    await db.characterStates.bulkPut([
+      {
+        id: 'st-15', projectId: 'project-a', characterEntityId: 'char-luo',
+        storyTime: { timelineId: 'main', order: 201607, label: '2016年7月' }, timelineId: 'main', storyOrder: 201607,
+        currentGoals: [], inventoryEntityIds: [], status: 'confirmed', sourceIds: ['ms-st-15'], createdAt: now, updatedAt: now,
+      },
+      {
+        id: 'st-30', projectId: 'project-a', characterEntityId: 'char-luo',
+        storyTime: { timelineId: 'main', order: 20170101, label: '2017年1月1日' }, timelineId: 'main', storyOrder: 20170101,
+        currentGoals: [], inventoryEntityIds: [], status: 'confirmed', sourceIds: ['ms-st-30'], createdAt: now, updatedAt: now,
+      },
+      {
+        id: 'st-58', projectId: 'project-a', characterEntityId: 'char-luo',
+        storyTime: { timelineId: 'main', order: 25, label: '第25章回忆' }, timelineId: 'main', storyOrder: 25,
+        currentGoals: [], inventoryEntityIds: [], status: 'confirmed', sourceIds: ['ms-st-58'], createdAt: now, updatedAt: now,
+      },
+    ]);
+    await db.storyEvents.put({
+      id: 'ev-30', projectId: 'project-a', title: '神社初诣', summary: '一起参拜',
+      storyTime: { timelineId: 'main', order: 20170101, label: '2017年1月1日' }, timelineId: 'main', storyOrder: 20170101,
+      participantEntityIds: ['char-luo'], status: 'confirmed', sourceIds: ['ms-ev-30'], createdAt: now, updatedAt: now,
+    });
+
+    const firstRun = await memoryService.repairAnomalousStoryOrders('project-a');
+    expect(firstRun).toEqual({
+      updatedStates: 2,
+      updatedEvents: 1,
+      updatedFacts: 0,
+      updatedKnowledge: 0,
+      updatedThreads: 0,
+      totalUpdated: 3,
+    });
+
+    expect((await db.characterStates.get('st-15'))?.storyOrder).toBe(15);
+    expect((await db.characterStates.get('st-15'))?.storyTime.order).toBe(15);
+    expect((await db.characterStates.get('st-15'))?.storyTime.label).toBe('2016年7月');
+    expect((await db.characterStates.get('st-30'))?.storyOrder).toBe(30);
+    expect((await db.characterStates.get('st-58'))?.storyOrder).toBe(25);
+    expect((await db.storyEvents.get('ev-30'))?.storyOrder).toBe(30);
+
+    const secondRun = await memoryService.repairAnomalousStoryOrders('project-a');
+    expect(secondRun.totalUpdated).toBe(0);
   });
 });
 

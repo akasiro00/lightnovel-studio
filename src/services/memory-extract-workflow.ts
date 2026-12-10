@@ -538,6 +538,25 @@ export async function extractSingleChapterMemory(
     : undefined;
 
   const snapshot = await memoryService.getSnapshot(projectId);
+  const entityNames = new Map(snapshot.entities.map(e => [e.id, e.canonicalName]));
+  const openThreads = snapshot.threads
+    .filter(t => t.status === 'open' || t.status === 'developing')
+    .slice(-40)
+    .map(t => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      introducedAt: t.introducedAt.label ?? `${t.introducedAt.timelineId}:${t.introducedAt.order}`,
+    }));
+  const activeRelationships = snapshot.relationships
+    .filter(r => r.currentStatus !== 'ended')
+    .slice(-40)
+    .map(r => ({
+      from: entityNames.get(r.fromEntityId) ?? r.fromEntityId,
+      to: entityNames.get(r.toEntityId) ?? r.toEntityId,
+      relationType: r.relationType,
+      currentStage: r.currentStage,
+    }));
   const chapterNumber = chapter.viewNumber ?? chapter.order + 1;
   const run = await taskRunner.run(
     'memory_extract',
@@ -550,6 +569,8 @@ export async function extractSingleChapterMemory(
       confirmedFacts: snapshot.facts.filter(f => f.status === 'confirmed').map(f => ({
         id: f.id, subjectEntityId: f.subjectEntityId, predicate: f.predicate, objectValue: f.objectValue,
       })),
+      ...(openThreads.length ? { openThreads } : {}),
+      ...(activeRelationships.length ? { activeRelationships } : {}),
       ...(diffContext ? { diffContext } : {}),
     },
     { projectId, signal: options.signal },

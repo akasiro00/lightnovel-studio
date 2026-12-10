@@ -8,6 +8,7 @@ import { sha256, splitParagraphs } from './memory-service';
 import type { DerivedParagraph } from './memory-service';
 import type { MemoryExtractDiffContext } from './memory-extract-workflow';
 import { contextDebugHistory, estimateTokens } from './context-builder';
+import { normalizeStoryOrder } from '../utils/memory-organizer';
 
 export interface TaskContext { projectId: string; signal?: AbortSignal; lang?: 'zh' | 'ja'; }
 export interface LLMTask<I, O> {
@@ -111,6 +112,38 @@ function normalizeNewEntities(rawEntities: unknown): unknown {
   return out.length ? out : undefined;
 }
 
+const TIME_OBJECT_FIELDS = [
+  'storyTime',
+  'validFrom',
+  'validUntil',
+  'acquiredAtStoryTime',
+  'introducedAt',
+  'payoffAt',
+] as const;
+
+function sanitizeTimeObjectFields(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const next: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+  for (const field of TIME_OBJECT_FIELDS) {
+    const rawTime = next[field];
+    if (!rawTime || typeof rawTime !== 'object' || Array.isArray(rawTime)) continue;
+    const obj = { ...(rawTime as Record<string, unknown>) };
+    if (typeof obj.timelineId === 'string') {
+      obj.timelineId = obj.timelineId.trim() || 'main';
+    } else if (obj.timelineId === undefined) {
+      obj.timelineId = 'main';
+    }
+    if (typeof obj.order === 'string') {
+      const parsed = Number(obj.order.trim());
+      if (Number.isFinite(parsed)) obj.order = Math.trunc(parsed);
+    } else if (typeof obj.order === 'number' && Number.isFinite(obj.order)) {
+      obj.order = Math.trunc(obj.order);
+    }
+    next[field] = obj;
+  }
+  return next;
+}
+
 function normalizeMemoryExtractRaw(raw: unknown): unknown {
   const root = Array.isArray(raw) ? { proposals: raw } : raw;
   if (!root || typeof root !== 'object' || Array.isArray(root)) return raw;
@@ -125,7 +158,8 @@ function normalizeMemoryExtractRaw(raw: unknown): unknown {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
       const row = item as Record<string, unknown>;
       const proposedRecordType = row.proposedRecordType ?? row.recordType ?? row.type;
-      const proposedPayload = row.proposedPayload ?? row.payload ?? row.data;
+      const rawPayload = row.proposedPayload ?? row.payload ?? row.data;
+      const proposedPayload = sanitizeTimeObjectFields(rawPayload);
       const rawSources = row.sources ?? row.source ?? row.evidence ?? row.evidences ?? row.quotes ?? row.quote;
       let sources = row.sources;
       if (Array.isArray(rawSources)) {
@@ -372,6 +406,8 @@ type MemoryExtractInput = {
   content: string;
   entities?: unknown[];
   confirmedFacts?: unknown[];
+  openThreads?: unknown[];
+  activeRelationships?: unknown[];
   diffContext?: MemoryExtractDiffContext;
 };
 
@@ -446,7 +482,8 @@ function buildMemoryExtractSchemaGuide(lang: 'zh' | 'ja' | undefined, chapterOrd
 - character_state: {"characterEntityId":"人物ID","storyTime":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}話"},"locationEntityId":"場所IDまたは名称（任意）","physicalCondition":"身体状態","emotionalCondition":"感情","currentGoals":["目標"],"inventoryEntityIds":["アイテムIDまたは名称"]}
 - character_knowledge: {"characterEntityId":"人物ID","targetFactId":"任意の事実ID","targetEventId":"任意の出来事ID","knowledgeStatus":"unknown|suspected|believed|confirmed|disproved","acquiredAtStoryTime":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}話"},"confidence":0.9}
 - relationship: {"fromEntityId":"人物A ID","toEntityId":"人物B ID","relationType":"関係","currentStage":"段階","strength":60,"currentStatus":"active|ended|unknown"}
-- plot_thread: {"type":"foreshadowing|promise|mystery","title":"伏線名","description":"説明","introducedAt":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}話"},"status":"open|developing|resolved|abandoned"}`;
+- plot_thread: {"type":"foreshadowing|promise|mystery","title":"伏線名","description":"説明","introducedAt":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}話"},"status":"open|developing|resolved|abandoned","resolvesThreadId":"既存の未回収伏線を進展・回収した場合のID（任意）","payoffAt":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}話（任意）"}}
+※時刻 order 規則：order は章番号スケールの整数のみを使用してください（現在章は ${chapterOrder}、回想・過去は該当過去章番号または ${chapterOrder} 未満の整数、本編以前は 0 以下）。20170101・201708・830 のような日付を整数化して order に入れることは厳禁です。具体的な年月日・時間帯は必ず label に記述し、同一章内の複数状態はすべて order=${chapterOrder} にしてください（段落順で自動整列されます）。`;
   }
   return `输出 JSON 结构（严格遵守，不要输出任何额外说明）：
 {
@@ -469,7 +506,8 @@ function buildMemoryExtractSchemaGuide(lang: 'zh' | 'ja' | undefined, chapterOrd
 - character_state: {"characterEntityId":"角色ID","storyTime":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}章"},"locationEntityId":"可选地点ID或名称","physicalCondition":"身体状况","emotionalCondition":"情绪心理","currentGoals":["目标"],"inventoryEntityIds":["物品ID或名称"]}
 - character_knowledge: {"characterEntityId":"角色ID","targetFactId":"可选事实ID","targetEventId":"可选事件ID","knowledgeStatus":"unknown|suspected|believed|confirmed|disproved","acquiredAtStoryTime":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}章"},"confidence":0.9}
 - relationship: {"fromEntityId":"角色A ID","toEntityId":"角色B ID","relationType":"关系类型","currentStage":"当前阶段","strength":60,"currentStatus":"active|ended|unknown"}
-- plot_thread: {"type":"foreshadowing|promise|mystery","title":"伏笔标题","description":"说明","introducedAt":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}章"},"status":"open|developing|resolved|abandoned"}`;
+- plot_thread: {"type":"foreshadowing|promise|mystery","title":"伏笔标题","description":"说明","introducedAt":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}章"},"status":"open|developing|resolved|abandoned","resolvesThreadId":"若推进或回收已有未回收伏笔请填其ID（可选）","payoffAt":{"timelineId":"main","order":${chapterOrder},"label":"第${chapterOrder}章（可选）"}}
+※时刻 order 规范：storyTime.order / validFrom.order / acquiredAtStoryTime.order / introducedAt.order 必须使用章节序号整数尺度（本章填 ${chapterOrder}；回忆/倒叙填对应过往章节号或 < ${chapterOrder} 的整数，正篇之前可用 0 或负数）。严禁将日期写成整数填入 order（禁止 20170101、201708、830、725 等），具体年月日或时段一律写在 label 字段；同章多个先后状态均填 order: ${chapterOrder}，应用会按原文段落顺序自动排列。`;
 }
 
 export const registeredTasks = {
@@ -487,28 +525,40 @@ export const registeredTasks = {
       const chapterOrder = input.chapterNumber ?? 1;
       const indexedContent = formatIndexedParagraphs(input.content);
       const compactFacts = summarizeConfirmedFacts(input.confirmedFacts);
+      const compactThreads = Array.isArray(input.openThreads) ? input.openThreads.slice(0, 40) : [];
+      const compactRels = Array.isArray(input.activeRelationships) ? input.activeRelationships.slice(0, 40) : [];
       const guide = buildMemoryExtractSchemaGuide(ctx.lang, chapterOrder);
       const diffSection = buildDiffContextSection(input.diffContext, ctx.lang);
+      const extraContextZh = [
+        compactThreads.length ? `未回收伏笔（若本章回收或推进了其中条目，请在 plot_thread 填 resolvesThreadId 并更新 status 与 payoffAt，勿重复新开一条）：${JSON.stringify(compactThreads)}` : '',
+        compactRels.length ? `当前人物关系（仅在关系阶段、立场或强度发生实质变化时提取更新，未变化勿重复提取）：${JSON.stringify(compactRels)}` : '',
+      ].filter(Boolean).join('\n');
+      const extraContextJa = [
+        compactThreads.length ? `未回収伏線（本章で回収・進展した場合は plot_thread に resolvesThreadId を指定し status と payoffAt を更新。重複して新規作成しないこと）：${JSON.stringify(compactThreads)}` : '',
+        compactRels.length ? `現在の人物関係（段階・立場・強度に実質的な変化がある場合のみ抽出し、変化なしは重複抽出しないこと）：${JSON.stringify(compactRels)}` : '',
+      ].filter(Boolean).join('\n');
       return {
         maxTokens: 8192,
         prompt: localized(ctx,
           `从正文提取可审核的正典事实、事件、人物状态、人物认知、关系与伏笔（${input.diffContext ? '增量模式：仅围绕变更段落按需提取核心变化' : '建议提取 5～15 条核心变化'}，勿遗漏 sources 字段）。
 重要规则：
 1. 每条 proposal 都必须包含非空 sources 数组，sources[].quote 必须与正文某单一 [P序号] 段落的原文逐字一致（不要带 [P0] 前缀）；startOffset、endOffset 和 quoteHash 由应用自动计算，无需手算。
-2. 若正文中包含回忆、倒叙或转述过往剧情，请将其 storyTime / validFrom 标注为该回忆对应的过往时刻（并在 label 中注明“回忆”），切勿混入当前章节的新状态时间点。${diffSection}
+2. 若正文中包含回忆、倒叙或转述过往剧情，请将其 storyTime / validFrom 标注为该回忆对应的过往时刻（order 填对应的过往章节号或 <= 0 的整数，并在 label 中注明“回忆”），切勿把日期写成整数填入 order（如 20170101、201708、830），也勿混入当前章节的新状态时间点。
+3. 若正文推进或回收了下方「未回收伏笔」，请填 resolvesThreadId 并更新状态；「当前人物关系」若无明显阶段变动请勿重复提取。${diffSection}
 ${guide}
 实体：${JSON.stringify(input.entities ?? [])}
 已确认事实：${JSON.stringify(compactFacts)}
-正文（已按 [P序号] 分段）：
+${extraContextZh ? `${extraContextZh}\n` : ''}正文（已按 [P序号] 分段）：
 ${indexedContent}`,
           `本文からレビュー可能な正典事実、出来事、人物状態、人物知識、関係、伏線を抽出してください（${input.diffContext ? '増分モード：変更段落を中心に重要な変化を抽出' : '重要な変化を中心に 5〜15 件推奨'}、sources は必須）。
 重要ルール：
 1. 各 proposal には必ず空でない sources 配列を含め、sources[].quote は本文の単一の [P番号] 段落から一字一句変えずに引用してください（[P0] プレフィックスは不要）。startOffset、endOffset、quoteHash はアプリが自動計算します。
-2. 回想・過去の振り返りに該当する出来事や状態は、現在章の時刻ではなく過去時点の storyTime / validFrom に設定し、label に「回想」と明記してください。${diffSection}
+2. 回想・過去の振り返りに該当する出来事や状態は、現在章の時刻ではなく過去時点の章番号ベース order（または 0 以下）に設定し、label に「回想」と明記してください。日付の整数化（20170101 や 201708 等）を order に記入することは禁止です。
+3. 下の「未回収伏線」が進展・回収された場合は resolvesThreadId を指定して更新し、「現在の人物関係」に実質変化がなければ重複抽出しないでください。${diffSection}
 ${guide}
 エンティティ：${JSON.stringify(input.entities ?? [])}
 確定済み事実：${JSON.stringify(compactFacts)}
-本文（[P番号] 段落付き）：
+${extraContextJa ? `${extraContextJa}\n` : ''}本文（[P番号] 段落付き）：
 ${indexedContent}`),
       };
     },
@@ -657,7 +707,7 @@ export class TaskRunner {
 
   private async validateOutput(taskId: string, input: unknown, parsed: unknown, warnings: string[] = []): Promise<unknown> {
     if (taskId !== 'memory_extract') return parsed;
-    const source = input as { documentVersionId?: string; chapterId?: string; content?: string };
+    const source = input as { documentVersionId?: string; chapterId?: string; chapterNumber?: number; content?: string };
     if (!source.documentVersionId || !source.chapterId || typeof source.content !== 'string') {
       throw new Error('memory_extract 缺少 documentVersionId、chapterId 或正文');
     }
@@ -665,14 +715,47 @@ export class TaskRunner {
     if (!version || version.chapterId !== source.chapterId || version.content !== source.content) {
       throw new Error('memory_extract 必须使用已保存且不可变的正文版本');
     }
+    let chapterNumber = typeof source.chapterNumber === 'number' && Number.isFinite(source.chapterNumber)
+      ? Math.trunc(source.chapterNumber)
+      : undefined;
+    if (chapterNumber === undefined) {
+      const chapter = await db.chapters.get(source.chapterId);
+      if (chapter) chapterNumber = chapter.viewNumber ?? (chapter.order + 1);
+    }
+
     const output = parsed as {
       proposals: Array<{
+        proposedRecordType: string;
+        proposedPayload: Record<string, unknown>;
         sources: Array<{ sceneId?: string; paragraphIndex?: number; startOffset?: number; endOffset?: number; quote: string }>;
       }>;
     };
     const paragraphs = splitParagraphs(source.content);
     const proposals = [];
     let skippedCount = 0;
+    let normalizedOrderCount = 0;
+
+    const normalizePayloadTimeField = (payload: Record<string, unknown>, field: string, allowFutureOrder: boolean): boolean => {
+      if (chapterNumber === undefined) return false;
+      const rawTime = payload[field];
+      if (!rawTime || typeof rawTime !== 'object' || Array.isArray(rawTime)) return false;
+      const timeObj = rawTime as Record<string, unknown>;
+      if (typeof timeObj.order !== 'number' || !Number.isFinite(timeObj.order)) return false;
+      const timelineId = typeof timeObj.timelineId === 'string' && timeObj.timelineId.trim() ? timeObj.timelineId.trim() : 'main';
+      const { order, normalized } = normalizeStoryOrder(timeObj.order, {
+        timelineId,
+        sourceChapterNumber: chapterNumber,
+        maxSourceChapterNumber: chapterNumber,
+        allowFutureOrder,
+      });
+      if (!normalized) return false;
+      payload[field] = {
+        ...timeObj,
+        timelineId,
+        order,
+      };
+      return true;
+    };
 
     for (const proposal of output.proposals) {
       const sources: SourceAnchor[] = [];
@@ -694,7 +777,16 @@ export class TaskRunner {
         skippedCount += 1;
         continue;
       }
-      proposals.push({ ...proposal, sources });
+      const nextPayload = { ...proposal.proposedPayload };
+      let payloadNormalized = false;
+      if (normalizePayloadTimeField(nextPayload, 'storyTime', false)) payloadNormalized = true;
+      if (normalizePayloadTimeField(nextPayload, 'validFrom', false)) payloadNormalized = true;
+      if (normalizePayloadTimeField(nextPayload, 'validUntil', true)) payloadNormalized = true;
+      if (normalizePayloadTimeField(nextPayload, 'acquiredAtStoryTime', false)) payloadNormalized = true;
+      if (normalizePayloadTimeField(nextPayload, 'introducedAt', false)) payloadNormalized = true;
+      if (normalizePayloadTimeField(nextPayload, 'payoffAt', false)) payloadNormalized = true;
+      if (payloadNormalized) normalizedOrderCount += 1;
+      proposals.push({ ...proposal, proposedPayload: nextPayload, sources });
     }
 
     if (output.proposals.length > 0 && !proposals.length) {
@@ -702,6 +794,9 @@ export class TaskRunner {
     }
     if (skippedCount > 0) {
       warnings.push(`已跳过 ${skippedCount} 条无法在正文精确定位的提取项`);
+    }
+    if (normalizedOrderCount > 0 && chapterNumber !== undefined) {
+      warnings.push(`已自动将 ${normalizedOrderCount} 条记忆提案的异常故事序值校准为第 ${chapterNumber} 章序值`);
     }
     return { ...output, proposals };
   }

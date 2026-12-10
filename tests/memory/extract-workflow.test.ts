@@ -339,4 +339,47 @@ describe('memory-extract-workflow (batch + diff incremental)', () => {
     expect(aborted.processedChapters).toBe(0);
     expect(genWithMeta).not.toHaveBeenCalled();
   });
+
+  it('normalizes date-encoded storyTime.order emitted by LLM back to chapter number while keeping label', async () => {
+    await db.projects.put(makeProject());
+    await db.volumes.put(makeVolume());
+    const content = '初诣这一天，悠真与莉央并肩走在神社石阶上。';
+    const v30 = makeVersion('v30', 'c30', 1, content);
+    await db.documentVersions.put(v30);
+    await db.chapters.put({
+      ...makeChapterRecord('c30', 29, '第三十章', content, 'v30', 'complete'),
+      viewNumber: 30,
+    });
+
+    vi.mocked(genWithMeta).mockResolvedValueOnce({
+      text: JSON.stringify({
+        proposals: [{
+          proposedRecordType: 'character_state',
+          proposedPayload: {
+            characterEntityId: 'char-yuma',
+            storyTime: { timelineId: 'main', order: 20170101, label: '2017年1月1日午後・初詣中' },
+            emotionalCondition: '安らぎを感じている',
+            currentGoals: [],
+            inventoryEntityIds: [],
+          },
+          sources: [{ paragraphIndex: 0, quote: '初诣这一天，悠真与莉央并肩走在神社石阶上。' }],
+        }],
+      }),
+      model: 'mock',
+      provider: 'custom',
+      durationMs: 12,
+    });
+
+    const result = await extractSingleChapterMemory('p1', 'c30', { mode: 'full' });
+    const prompt = vi.mocked(genWithMeta).mock.calls[0][0];
+    expect(prompt).toContain('严禁将日期写成整数填入 order');
+    expect(result.warnings.some(w => w.includes('故事序值'))).toBe(true);
+
+    const candidate = await db.aiCandidates.get(result.candidateId!);
+    const payload = candidate!.payload as {
+      proposals: Array<{ proposedPayload: { storyTime: { order: number; label?: string } } }>;
+    };
+    expect(payload.proposals[0].proposedPayload.storyTime.order).toBe(30);
+    expect(payload.proposals[0].proposedPayload.storyTime.label).toBe('2017年1月1日午後・初詣中');
+  });
 });

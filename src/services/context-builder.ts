@@ -10,7 +10,6 @@ import type {
   KnowledgeDisclosure,
   PlotThread,
   Relationship,
-  RelationshipEvent,
   RetrievalTrace,
   SourceExcerpt,
   StoryEntity,
@@ -20,6 +19,7 @@ import type {
 } from '../v2-types';
 import { retrievalService, type ScoredExcerpt } from './retrieval-service';
 import { splitParagraphs } from './memory-service';
+import { normalizeStoryOrder, selectEffectiveRelationships } from '../utils/memory-organizer';
 
 const HISTORY_KEY = 'lns_context_debug_history_v2';
 const HISTORY_SETTINGS_KEY = 'lns_context_debug_settings_v2';
@@ -142,67 +142,6 @@ function factActiveAtTime(fact: CanonFact, time?: StoryTime): { active: boolean;
 function eventOccurredByTime(event: StoryEvent, time?: StoryTime): boolean {
   if (!time) return true;
   return event.storyTime.timelineId === time.timelineId && event.storyTime.order <= time.order;
-}
-
-function resolveRelationshipAtTime(
-  relationship: Relationship,
-  relEvents: RelationshipEvent[],
-  time?: StoryTime,
-): { include: boolean; snapshot: Relationship; reason?: string } {
-  if (!time || relEvents.length === 0) {
-    if (relationship.currentStatus === 'ended') {
-      return { include: false, snapshot: relationship, reason: '关系已结束' };
-    }
-    return { include: true, snapshot: relationship };
-  }
-  const sameTimeline = relEvents
-    .filter(ev => ev.storyTime.timelineId === time.timelineId)
-    .sort((a, b) => a.storyOrder - b.storyOrder);
-  if (!sameTimeline.length) {
-    return relationship.currentStatus === 'ended'
-      ? { include: false, snapshot: relationship, reason: '关系已结束' }
-      : { include: true, snapshot: relationship };
-  }
-  const pastEvents = sameTimeline.filter(ev => ev.storyOrder <= time.order);
-  if (pastEvents.length > 0) {
-    const latest = pastEvents[pastEvents.length - 1];
-    const state = latest.afterState ?? {};
-    const statusRaw = typeof state.currentStatus === 'string'
-      ? state.currentStatus
-      : typeof state.status === 'string' ? state.status : 'active';
-    const currentStatus = (statusRaw === 'ended' || statusRaw === 'unknown' ? statusRaw : 'active') as Relationship['currentStatus'];
-    if (currentStatus === 'ended') {
-      return { include: false, snapshot: relationship, reason: 'storyTime：关系在此刻已结束' };
-    }
-    const stageRaw = typeof state.currentStage === 'string'
-      ? state.currentStage
-      : typeof state.stage === 'string' ? state.stage : relationship.currentStage;
-    const strengthRaw = typeof state.strength === 'number' ? state.strength : relationship.strength;
-    return {
-      include: true,
-      snapshot: { ...relationship, currentStage: stageRaw, currentStatus, strength: strengthRaw },
-    };
-  }
-  const firstFuture = sameTimeline[0];
-  if (firstFuture.beforeState) {
-    const state = firstFuture.beforeState;
-    const statusRaw = typeof state.currentStatus === 'string'
-      ? state.currentStatus
-      : typeof state.status === 'string' ? state.status : 'active';
-    if (statusRaw === 'ended' || statusRaw === 'none') {
-      return { include: false, snapshot: relationship, reason: 'storyTime：关系在此时刻尚未建立' };
-    }
-    const currentStatus = (statusRaw === 'unknown' ? 'unknown' : 'active') as Relationship['currentStatus'];
-    const stageRaw = typeof state.currentStage === 'string'
-      ? state.currentStage
-      : typeof state.stage === 'string' ? state.stage : undefined;
-    const strengthRaw = typeof state.strength === 'number' ? state.strength : undefined;
-    return {
-      include: true,
-      snapshot: { ...relationship, currentStage: stageRaw, currentStatus, strength: strengthRaw },
-    };
-  }
-  return { include: false, snapshot: relationship, reason: 'storyTime：关系在此刻之后才建立' };
 }
 
 function resolvePlotThreadAtTime(
@@ -374,7 +313,7 @@ export class ContextBuilder {
     const trace: RetrievalTrace = { steps: [] };
     const dropped: ContextPack['dropped'] = [];
     const structuredStart = performance.now();
-    const [project, entityRows, facts, states, knowledge, events, relationships, relationshipEvents, threads, allSources, chapter, scene] = await Promise.all([
+    const [project, entityRows, facts, states, knowledge, events, relationships, relationshipEvents, threads, allSources, chapterRows, chapter, scene] = await Promise.all([
       db.projects.get(request.projectId),
       db.entities.where('projectId').equals(request.projectId).toArray(),
       db.canonFacts.where('projectId').equals(request.projectId).toArray(),
@@ -385,6 +324,7 @@ export class ContextBuilder {
       db.relationshipEvents.where('projectId').equals(request.projectId).toArray(),
       db.plotThreads.where('projectId').equals(request.projectId).toArray(),
       db.memorySources.where('projectId').equals(request.projectId).toArray(),
+      db.chapters.where('projectId').equals(request.projectId).toArray(),
       request.chapterId ? db.chapters.get(request.chapterId) : undefined,
       request.sceneId ? db.scenes.get(request.sceneId) : undefined,
     ]);
@@ -400,15 +340,106 @@ export class ContextBuilder {
     if (foreignOrMissing) throw new Error(`上下文引用的实体不存在或属于其他作品：${foreignOrMissing}`);
     const relevantIds = new Set(requestedEntityIds);
 
-    const confirmedFacts = facts.filter(fact => fact.status === 'confirmed');
-    const eligibleStates = states.filter(state => state.status === 'confirmed'
-      && (!request.storyTime || (state.storyTime.timelineId === request.storyTime.timelineId
-        && state.storyTime.order <= request.storyTime.order)));
-    const latestStateByCharacter = new Map<ID, CharacterState>();
-    for (const state of eligibleStates) {
-      const previous = latestStateByCharacter.get(state.characterEntityId);
-      if (!previous || state.storyOrder > previous.storyOrder) latestStateByCharacter.set(state.characterEntityId, state);
+    const chapterOrderById = new Map(chapterRows.map(ch => [ch.id, ch.viewNumber ?? (ch.order + 1)]));
+    const sourcesById = new Map(allSources.map(src => [src.id, src]));
+    const sourcesByRecordId = new Map<ID, typeof allSources>();
+    for (const src of allSources) {
+      const list = sourcesByRecordId.get(src.recordId);
+      if (list) list.push(src);
+      else sourcesByRecordId.set(src.recordId, [src]);
     }
+
+    const resolveStateLocation = (state: CharacterState): {
+      timelineId: string;
+      effectiveOrder: number;
+      sourceChapterNumber?: number;
+      sourceParagraphIndex?: number;
+    } => {
+      const seen = new Set<ID>();
+      let minChapter: number | undefined;
+      let maxChapter: number | undefined;
+      let minPara: number | undefined;
+      for (const src of sourcesByRecordId.get(state.id) ?? []) {
+        if (seen.has(src.id)) continue;
+        seen.add(src.id);
+        const chNum = chapterOrderById.get(src.chapterId);
+        if (chNum === undefined) continue;
+        if (maxChapter === undefined || chNum > maxChapter) maxChapter = chNum;
+        const paraIdx = src.paragraphIndex ?? src.anchor.paragraphIndex;
+        if (minChapter === undefined || chNum < minChapter || (chNum === minChapter && paraIdx < (minPara ?? Number.MAX_SAFE_INTEGER))) {
+          minChapter = chNum;
+          minPara = paraIdx;
+        }
+      }
+      for (const srcId of state.sourceIds) {
+        if (seen.has(srcId)) continue;
+        const src = sourcesById.get(srcId);
+        if (!src) continue;
+        seen.add(src.id);
+        const chNum = chapterOrderById.get(src.chapterId);
+        if (chNum === undefined) continue;
+        if (maxChapter === undefined || chNum > maxChapter) maxChapter = chNum;
+        const paraIdx = src.paragraphIndex ?? src.anchor.paragraphIndex;
+        if (minChapter === undefined || chNum < minChapter || (chNum === minChapter && paraIdx < (minPara ?? Number.MAX_SAFE_INTEGER))) {
+          minChapter = chNum;
+          minPara = paraIdx;
+        }
+      }
+      const timelineId = state.storyTime.timelineId.trim() || 'main';
+      const { order } = normalizeStoryOrder(state.storyTime.order, {
+        timelineId,
+        sourceChapterNumber: minChapter,
+        maxSourceChapterNumber: maxChapter,
+      });
+      return {
+        timelineId,
+        effectiveOrder: order,
+        sourceChapterNumber: minChapter,
+        sourceParagraphIndex: minPara,
+      };
+    };
+
+    const confirmedFacts = facts.filter(fact => fact.status === 'confirmed');
+    const latestRankedByCharacter = new Map<ID, {
+      state: CharacterState;
+      timelineId: string;
+      effectiveOrder: number;
+      sourceChapterNumber?: number;
+      sourceParagraphIndex?: number;
+    }>();
+    const isLaterState = (
+      cand: { state: CharacterState; timelineId: string; effectiveOrder: number; sourceChapterNumber?: number; sourceParagraphIndex?: number },
+      prev: { state: CharacterState; timelineId: string; effectiveOrder: number; sourceChapterNumber?: number; sourceParagraphIndex?: number },
+    ): boolean => {
+      if (!request.storyTime && cand.timelineId !== prev.timelineId) {
+        if (cand.timelineId === 'main') return true;
+        if (prev.timelineId === 'main') return false;
+      }
+      if (cand.effectiveOrder !== prev.effectiveOrder) return cand.effectiveOrder > prev.effectiveOrder;
+      const candCh = cand.sourceChapterNumber ?? -1;
+      const prevCh = prev.sourceChapterNumber ?? -1;
+      if (candCh !== prevCh) return candCh > prevCh;
+      const candPara = cand.sourceParagraphIndex ?? -1;
+      const prevPara = prev.sourceParagraphIndex ?? -1;
+      if (candPara !== prevPara) return candPara > prevPara;
+      return cand.state.createdAt >= prev.state.createdAt;
+    };
+    for (const state of states) {
+      if (state.status !== 'confirmed') continue;
+      const ranked = { state, ...resolveStateLocation(state) };
+      if (request.storyTime) {
+        if (ranked.timelineId !== request.storyTime.timelineId || ranked.effectiveOrder > request.storyTime.order) {
+          continue;
+        }
+      }
+      const previous = latestRankedByCharacter.get(state.characterEntityId);
+      if (!previous || isLaterState(ranked, previous)) {
+        latestRankedByCharacter.set(state.characterEntityId, ranked);
+      }
+    }
+    const latestStateByCharacter = new Map<ID, CharacterState>(
+      [...latestRankedByCharacter.entries()].map(([charId, entry]) => [charId, entry.state]),
+    );
     const confirmedStates = [...latestStateByCharacter.values()];
     for (const entityId of requestedEntityIds) {
       const state = latestStateByCharacter.get(entityId);
@@ -441,28 +472,30 @@ export class ContextBuilder {
     }
     for (const event of relatedEvents) event.participantEntityIds.forEach(entityId => relevantIds.add(entityId));
 
-    const relEventsByRelId = new Map<ID, RelationshipEvent[]>();
-    for (const relEvent of relationshipEvents) {
-      const list = relEventsByRelId.get(relEvent.relationshipId) ?? [];
-      list.push(relEvent);
-      relEventsByRelId.set(relEvent.relationshipId, list);
-    }
+    const projectRelationships = relationships.filter(rel => rel.projectId === request.projectId);
+    const effectiveRelationships = selectEffectiveRelationships(
+      projectRelationships,
+      relationshipEvents,
+      allSources,
+      chapterOrderById,
+      request.storyTime,
+      request.cutoffChapterNumber,
+    );
     const resolvedRelationships: Relationship[] = [];
-    for (const relationship of relationships) {
-      if (relationship.projectId !== request.projectId) continue;
-      const resolved = resolveRelationshipAtTime(relationship, relEventsByRelId.get(relationship.id) ?? [], request.storyTime);
-      if (!resolved.include) {
+    for (const entry of effectiveRelationships) {
+      const relationship = entry.relationship;
+      if (entry.dropped) {
         if (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId)) {
           dropped.push({
             itemId: `relationship:${relationship.id}`,
             title: `${entityName(entities, relationship.fromEntityId)} → ${entityName(entities, relationship.toEntityId)}`,
             tokens: estimateTokens(relationship.relationType),
-            reason: resolved.reason ?? '不在当前故事时刻',
+            reason: entry.reason ?? '不在当前故事时刻',
           });
         }
         continue;
       }
-      resolvedRelationships.push(resolved.snapshot);
+      resolvedRelationships.push(relationship);
       if (relevantIds.has(relationship.fromEntityId) || relevantIds.has(relationship.toEntityId)) {
         relevantIds.add(relationship.fromEntityId);
         relevantIds.add(relationship.toEntityId);
@@ -515,7 +548,7 @@ export class ContextBuilder {
         : request.disclosure === 'pov_plus_tagged'
           ? '限知带标签：标为“POV未知”的内容只供安排伏笔；POV 不得直接说出、确认或据此行动。'
           : '全知披露：可使用全部正典，但仍须保持各角色在对话和行动中的知识边界。';
-    const hardConstraints: ContextItem[] = [item({
+    const fixedHardConstraints: ContextItem[] = [item({
       id: 'pov-boundary', kind: 'hard_constraint', title: project.lang === 'ja' ? 'POV認識境界' : 'POV 知识边界', text: boundaryText,
       priority: 100, sourceIds: [], recordIds: [], knownToPov: true,
     })];
@@ -524,7 +557,7 @@ export class ContextBuilder {
       const flashbackBoundaryText = project.lang === 'ja'
         ? `回想・過去編モード（基準時刻：${timeLabel}）：回想内の人物状態・台詞・所持品・関係・知識はこの時刻までに確定した内容だけに厳密制限し、これより後の巻の展開や結末を場面内で先取りさせないこと。`
         : `回忆/倒叙模式（时间截点：${timeLabel}）：回忆画面内人物的状态、认知、对话、关系与事件必须严格限定在此刻及之前；不得让当时角色知晓、提及或暗示此时间点之后的剧情发展。`;
-      hardConstraints.unshift(item({
+      fixedHardConstraints.unshift(item({
         id: 'flashback-boundary',
         kind: 'hard_constraint',
         title: project.lang === 'ja' ? '回想時刻境界' : '回忆时间边界',
@@ -535,18 +568,95 @@ export class ContextBuilder {
         knownToPov: true,
       }));
     }
-    if (project.world.constraints.trim()) hardConstraints.push(item({
+    if (project.world.constraints.trim()) fixedHardConstraints.push(item({
       id: 'world-constraints', kind: 'hard_constraint', title: project.lang === 'ja' ? '世界の制約' : '世界规则', text: project.world.constraints.trim(),
       priority: 100, sourceIds: [], recordIds: [], knownToPov: true,
     }));
+
+    const requestedEntityIdSet = new Set(requestedEntityIds);
+    const querySourceText = `${request.userInstruction} ${scene?.events ?? ''}`.toLowerCase();
+    const queryTerms = new Set<string>(
+      querySourceText.split(/[\s，。、！？「」『』（）(),.!?;:]+/).filter(t => t.length >= 2),
+    );
+    for (const run of querySourceText.match(/[一-鿿ぁ-んァ-ヶー]{2,}/g) ?? []) {
+      for (let idx = 0; idx + 1 < run.length; idx += 1) queryTerms.add(run.slice(idx, idx + 2));
+    }
+    const countFactKeywordHits = (fact: CanonFact): number => {
+      if (queryTerms.size === 0) return 0;
+      const hay = `${fact.predicate} ${fact.objectValue}`.toLowerCase();
+      let hits = 0;
+      for (const term of queryTerms) {
+        if (hay.includes(term)) hits += 1;
+      }
+      return hits;
+    };
+
+    const canonFactCandidates: Array<{
+      fact: CanonFact;
+      entry: ContextItem;
+      directHit: boolean;
+      keywordHits: number;
+    }> = [];
     for (const fact of relatedFacts) {
       const entry = applyDisclosure(item({
         id: `fact:${fact.id}`, kind: 'canon_fact', title: `正典 · ${fact.predicate}`, text: factText(fact, entities, project.lang),
         priority: { low: 80, normal: 86, high: 94, critical: 99 }[fact.importance],
         sourceIds: fact.sourceIds, recordIds: [fact.id],
       }));
-      if (entry) hardConstraints.push(entry);
+      if (!entry) continue;
+      const directHit = requestedEntityIdSet.has(fact.subjectEntityId)
+        || Boolean(fact.objectEntityId && requestedEntityIdSet.has(fact.objectEntityId));
+      canonFactCandidates.push({
+        fact,
+        entry,
+        directHit,
+        keywordHits: countFactKeywordHits(fact),
+      });
     }
+    canonFactCandidates.sort((a, b) => {
+      if (b.entry.priority !== a.entry.priority) return b.entry.priority - a.entry.priority;
+      if (b.directHit !== a.directHit) return Number(b.directHit) - Number(a.directHit);
+      if (b.keywordHits !== a.keywordHits) return b.keywordHits - a.keywordHits;
+      const aOrder = a.fact.validFrom?.order ?? -1;
+      const bOrder = b.fact.validFrom?.order ?? -1;
+      if (bOrder !== aOrder) return bOrder - aOrder;
+      return b.fact.createdAt - a.fact.createdAt;
+    });
+
+    const emptyBudget = { total: request.tokenBudget, used: 0, reserveForOutput: request.reserveForOutput, bySection: {} as Record<string, number> };
+    const skeletonMutable: Omit<ContextPack, 'promptPreview'> = {
+      request,
+      hardConstraints: fixedHardConstraints,
+      pov: { entityId: request.povEntityId, name: povName, knowledge: [] },
+      characters: [], events: [], relationships: [], threads: [], excerpts: [], techniques: [], currentText: [],
+      budget: emptyBudget,
+      budgetExceeded: false,
+      dropped,
+      trace,
+    };
+    const fixedHardUsed = estimateTokens(renderPrompt(skeletonMutable, project.lang));
+    const fixedExceeded = fixedHardUsed > request.tokenBudget;
+    const selectedFacts: ContextItem[] = [];
+    if (!fixedExceeded) {
+      const remainingAfterFixed = Math.max(0, request.tokenBudget - fixedHardUsed);
+      const canonFactCap = Math.floor(remainingAfterFixed * 0.45);
+      let usedFactTokens = 0;
+      for (const candidate of canonFactCandidates) {
+        const lineTokens = estimateTokens(`- ${candidate.entry.title}: ${candidate.entry.text}\n`);
+        if (usedFactTokens + lineTokens <= canonFactCap) {
+          selectedFacts.push(candidate.entry);
+          usedFactTokens += lineTokens;
+        } else {
+          dropped.push({
+            itemId: candidate.entry.id,
+            title: candidate.entry.title,
+            tokens: candidate.entry.tokens,
+            reason: '正典事实超出预算配额，已按重要度与相关性优先保留核心正典',
+          });
+        }
+      }
+    }
+    const hardConstraints: ContextItem[] = [...fixedHardConstraints, ...selectedFacts];
 
     const knowledgeItems = confirmedKnowledge.map(record => item({
       id: `knowledge:${record.id}`,
@@ -692,7 +802,6 @@ export class ContextBuilder {
       });
     }
 
-    const emptyBudget = { total: request.tokenBudget, used: 0, reserveForOutput: request.reserveForOutput, bySection: {} as Record<string, number> };
     const mutable: Omit<ContextPack, 'promptPreview'> = {
       request,
       hardConstraints,
@@ -703,10 +812,11 @@ export class ContextBuilder {
       dropped,
       trace,
     };
-    const hardPreview = renderPrompt(mutable, project.lang);
-    const hardUsed = estimateTokens(hardPreview);
-    if (hardUsed > request.tokenBudget) {
+    if (fixedExceeded) {
       mutable.budgetExceeded = true;
+      for (const candidate of canonFactCandidates) {
+        dropped.push({ itemId: candidate.entry.id, title: candidate.entry.title, tokens: candidate.entry.tokens, reason: '硬约束已经超出预算，已中止可选上下文' });
+      }
       for (const entry of [...knowledgeItems, ...characterItems, ...eventItems, ...relationshipItems, ...threadItems, ...techniqueItems]) {
         dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: '硬约束已经超出预算，已中止可选上下文' });
       }
@@ -770,6 +880,18 @@ export class ContextBuilder {
       if (mutable.currentText.length) {
         const removed = mutable.currentText.shift()!;
         dropped.push({ itemId: 'current:overflow', title: '当前文本较早段落', tokens: estimateTokens(removed), reason: '最终完整提示词超过总预算' });
+        continue;
+      }
+      let removedFactIndex = -1;
+      for (let idx = mutable.hardConstraints.length - 1; idx >= 0; idx -= 1) {
+        if (mutable.hardConstraints[idx].kind === 'canon_fact') {
+          removedFactIndex = idx;
+          break;
+        }
+      }
+      if (removedFactIndex >= 0) {
+        const [removedFact] = mutable.hardConstraints.splice(removedFactIndex, 1);
+        dropped.push({ itemId: removedFact.id, title: removedFact.title, tokens: removedFact.tokens, reason: '最终完整提示词超过总预算' });
         continue;
       }
       mutable.budgetExceeded = true;

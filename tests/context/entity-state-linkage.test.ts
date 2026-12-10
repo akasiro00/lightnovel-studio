@@ -332,4 +332,84 @@ describe('context builder linkage of character inventory and current location', 
     expect(queriedIds).toEqual(['hero']);
     expect(pack.promptPreview).not.toContain('他作绝密设定');
   });
+
+  it('ignores date-encoded historical storyOrder when selecting latest character state and breaks same-chapter ties by paragraph index', async () => {
+    const v30 = await version('第30章初诣在神社的平静时刻。', 'project-a', 'ch-30', 'v-30');
+    const v50 = await version('上午在餐厅见面。\n傍晚在车站道别。', 'project-a', 'ch-50', 'v-50');
+    const v52 = await version('第52章河边散步的新目标。', 'project-a', 'ch-52', 'v-52');
+    await db.projects.put(project('project-a', 'zh'));
+    await db.chapters.bulkPut([
+      { ...chapter('project-a', 'ch-30', v30.content), order: 29, viewNumber: 30, title: '第30章', currentVersionId: v30.id },
+      { ...chapter('project-a', 'ch-50', v50.content), order: 49, viewNumber: 50, title: '第50章', currentVersionId: v50.id },
+      { ...chapter('project-a', 'ch-52', v52.content), order: 51, viewNumber: 52, title: '第52章', currentVersionId: v52.id },
+    ]);
+    await db.documentVersions.bulkPut([v30, v50, v52]);
+    await db.entities.put(entity('hero', '林夜', 'project-a', 'character'));
+
+    const s30 = await anchorFor(v30, '第30章初诣在神社的平静时刻。', 0);
+    const s50Early = await anchorFor(v50, '上午在餐厅见面。', 0);
+    const s50Late = await anchorFor(v50, '傍晚在车站道别。', 1);
+    const s52 = await anchorFor(v52, '第52章河边散步的新目标。', 0);
+    const now = Date.now();
+    await db.memorySources.bulkPut([
+      { id: 'ms-30', projectId: 'project-a', anchor: s30, documentVersionId: v30.id, chapterId: 'ch-30', paragraphIndex: 0, recordType: 'character_state', recordId: 'st-30', createdAt: now, updatedAt: now },
+      { id: 'ms-50-1', projectId: 'project-a', anchor: s50Early, documentVersionId: v50.id, chapterId: 'ch-50', paragraphIndex: 0, recordType: 'character_state', recordId: 'st-50-early', createdAt: now, updatedAt: now },
+      { id: 'ms-50-2', projectId: 'project-a', anchor: s50Late, documentVersionId: v50.id, chapterId: 'ch-50', paragraphIndex: 1, recordType: 'character_state', recordId: 'st-50-late', createdAt: now, updatedAt: now },
+      { id: 'ms-52', projectId: 'project-a', anchor: s52, documentVersionId: v52.id, chapterId: 'ch-52', paragraphIndex: 0, recordType: 'character_state', recordId: 'st-52', createdAt: now, updatedAt: now },
+    ]);
+    await db.characterStates.bulkPut([
+      {
+        id: 'st-30', projectId: 'project-a', characterEntityId: 'hero',
+        storyTime: { timelineId: 'main', order: 20170101, label: '2017年1月1日' }, timelineId: 'main', storyOrder: 20170101,
+        emotionalCondition: '第30章旧状态不应覆盖第52章', currentGoals: [], inventoryEntityIds: [],
+        status: 'confirmed', sourceIds: ['ms-30'], createdAt: now, updatedAt: now,
+      },
+      {
+        id: 'st-50-early', projectId: 'project-a', characterEntityId: 'hero',
+        storyTime: { timelineId: 'main', order: 201708, label: '2017年8月昼食' }, timelineId: 'main', storyOrder: 201708,
+        emotionalCondition: '第50章较早段落状态', currentGoals: [], inventoryEntityIds: [],
+        status: 'confirmed', sourceIds: ['ms-50-1'], createdAt: now + 20, updatedAt: now + 20,
+      },
+      {
+        id: 'st-50-late', projectId: 'project-a', characterEntityId: 'hero',
+        storyTime: { timelineId: 'main', order: 201708, label: '2017年8月别后' }, timelineId: 'main', storyOrder: 201708,
+        emotionalCondition: '第50章较晚段落状态', currentGoals: [], inventoryEntityIds: [],
+        status: 'confirmed', sourceIds: ['ms-50-2'], createdAt: now + 10, updatedAt: now + 10,
+      },
+      {
+        id: 'st-52', projectId: 'project-a', characterEntityId: 'hero',
+        storyTime: { timelineId: 'main', order: 52, label: '第52章' }, timelineId: 'main', storyOrder: 52,
+        emotionalCondition: '第52章真实最新状态', currentGoals: [], inventoryEntityIds: [],
+        status: 'confirmed', sourceIds: ['ms-52'], createdAt: now + 30, updatedAt: now + 30,
+      },
+    ]);
+
+    const latestPack = await contextBuilder.buildContext({
+      projectId: 'project-a',
+      taskType: 'draft_scene',
+      povEntityId: 'hero',
+      participantEntityIds: ['hero'],
+      storyTime: { timelineId: 'main', order: 53 },
+      userInstruction: '继续写第53章',
+      tokenBudget: 8000,
+      reserveForOutput: 1200,
+      disclosure: 'omniscient',
+    });
+    expect(latestPack.promptPreview).toContain('第52章真实最新状态');
+    expect(latestPack.promptPreview).not.toContain('第30章旧状态不应覆盖第52章');
+
+    const ch50Pack = await contextBuilder.buildContext({
+      projectId: 'project-a',
+      taskType: 'draft_scene',
+      povEntityId: 'hero',
+      participantEntityIds: ['hero'],
+      storyTime: { timelineId: 'main', order: 50 },
+      userInstruction: '回看第50章末尾状态',
+      tokenBudget: 8000,
+      reserveForOutput: 1200,
+      disclosure: 'omniscient',
+    });
+    expect(ch50Pack.promptPreview).toContain('第50章较晚段落状态');
+    expect(ch50Pack.promptPreview).not.toContain('第50章较早段落状态');
+  });
 });
