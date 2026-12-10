@@ -8,15 +8,17 @@ English | [简体中文](README.md)
 
 ## Screenshots
 
-| Creation Wizard | Writing Desk |
+| Bookshelf | Writing Desk (Volumes & Sections) |
 |---|---|
-| ![wizard](screenshots/panel-workshop.png) | ![writing](screenshots/panel-write.png) |
+| ![bookshelf](screenshots/1.png) | ![writing](screenshots/6.png) |
 
-| Worldbuilding | Characters |
+| Creation Wizard (Import & Genre Library) | Characters |
 |---|---|
-| ![world](screenshots/panel-world.png) | ![characters](screenshots/panel-characters.png) |
+| ![wizard](screenshots/2.png) | ![characters](screenshots/3.png) |
 
-![bookshelf](screenshots/shelf.png)
+| Prompt & Style Studio | Memory Center |
+|---|---|
+| ![prompts](screenshots/4.png) | ![memory](screenshots/5.png) |
 
 ---
 
@@ -29,7 +31,7 @@ English | [简体中文](README.md)
 - 📝 **Writing desk** — AI continuation / character dialogue / scene generation, with serif typography, paragraph indentation, and an immersive mode.
 - 👤 **Character management** — appearance, public vs. private persona, motivation, character arc, relationships.
 - 🌍 **Worldbuilding / outline / review** — full setting panels plus consistency and reader-experience review.
-- 💾 **Local-first** — V2 projects use IndexedDB through Dexie. Existing localStorage manuscripts remain in a read-only shelf until you explicitly convert them.
+- 💾 **Local-first & disk sync** — V2 projects use IndexedDB through Dexie; during local `npm run dev` (strictly bound to `127.0.0.1:3000`), projects automatically sync bidirectionally to `local-data/projects/<id>/` (`project.json` + plain-text `manuscript.txt`, configurable via `LN_DATA_DIR`, excluding API keys). Existing localStorage manuscripts remain in a read-only shelf until you explicitly convert them.
 - 🛟 **Recovery** — complete backups, validated import, immutable chapter versions, restore, recycle bin, and visible save failures.
 - 🧠 **Story memory** — review facts, events, states, knowledge, relationships and plot threads against immutable original-text evidence.
 - 🔎 **Context** — Chinese/Japanese search, POV boundaries, task budgets, and a debugger showing the complete prompt.

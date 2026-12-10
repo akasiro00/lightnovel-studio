@@ -11,15 +11,17 @@ An AI-powered light-novel writing studio with separate story, volume, and chapte
 
 ## 截图 · Screenshots
 
-| 创作引导 | 写作台 |
+| 书架 | 写作台（分卷与分节写作） |
 |---|---|
-| ![创作引导](screenshots/panel-workshop.png) | ![写作台](screenshots/panel-write.png) |
+| ![书架](screenshots/1.png) | ![写作台](screenshots/6.png) |
 
-| 世界观 | 角色 |
+| 创作引导（中途导入与日轻题材库） | 角色设定 |
 |---|---|
-| ![世界观](screenshots/panel-world.png) | ![角色](screenshots/panel-characters.png) |
+| ![创作引导](screenshots/2.png) | ![角色设定](screenshots/3.png) |
 
-![书架](screenshots/shelf.png)
+| 提示词与文风工作台 | 记忆中心 |
+|---|---|
+| ![提示词与文风工作台](screenshots/4.png) | ![记忆中心](screenshots/5.png) |
 
 ---
 
@@ -32,7 +34,7 @@ An AI-powered light-novel writing studio with separate story, volume, and chapte
 - 📝 **写作台**：AI 续写 / 角色对话 / 场景生成助手，段首缩进、衬线排版、沉浸模式
 - 👤 **角色管理**：外貌、性格表里、动机、角色弧线、关系网
 - 🌍 **世界观 / 大纲 / 推敲**：完整的设定面板与一致性、读者体验审查
-- 💾 **本地优先**：V2 作品通过 Dexie 存于浏览器 IndexedDB；旧版 localStorage 作品保留为只读稿件，可主动转换
+- 💾 **本地优先与自动落盘**：V2 作品通过 Dexie 存于浏览器 IndexedDB；本地 `npm run dev` 模式（端口锁定 `127.0.0.1:3000`）下自动双向同步到工作目录 `local-data/projects/<id>/`（含完整备份 `project.json` 与纯文本全稿 `manuscript.txt`，支持 `LN_DATA_DIR` 自定义目录，不含 API Key）。旧版 localStorage 作品保留为只读稿件，可主动转换
 - 🛟 **作品安全**：完整项目备份与导入、正文版本历史、恢复、回收站和可见的保存失败提示
 - 🧠 **小说记忆**：带原文版本与字符位置的事实、事件、人物状态/认知、关系和伏笔；提案先审核再确认
 - 🔎 **动态上下文**：中日文关键词检索、相关角色、POV 知识边界、Token 预算与完整提示词调试
