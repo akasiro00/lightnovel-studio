@@ -233,3 +233,36 @@ test('generateWorld injects optional genreGuidance when provided and remains bac
   assert.match(prompts[0], /【题材世界观参考】[\s\S]*直播弹幕交互/);
   assert.doesNotMatch(prompts[1], /【ジャンル世界観ガイド】/);
 });
+
+test('continueWriting and generateScene expand maxTokens and prompt targets when targetLength is provided', async () => {
+  const calls = [];
+  const { continueWriting, generateScene } = await loadGeneration(async (prompt, maxTokens) => {
+    calls.push({ prompt, maxTokens });
+    return '生成正文';
+  });
+
+  const project = {
+    id: 'p-len',
+    title: '长篇测试',
+    genre: '现代恋爱',
+    lang: 'zh',
+    world: { overview: '日常学园', constraints: '' },
+    characters: [],
+    volumes: [{ id: 'v1', number: 1, title: '第一卷', outline: '卷纲', targetChapterCount: 1 }],
+    chapters: [{ id: 'c1', volumeId: 'v1', number: 1, title: '开端', summary: '概要', scenes: [], content: '既有开头。', wordCount: 5, createdAt: '' }],
+  };
+
+  await continueWriting(project, project.chapters[0], '顺着写下去', 'omniscient', undefined, undefined, undefined, undefined, undefined, 2400);
+  await generateScene(project, '车站夜谈', project.chapters[0], 'omniscient', undefined, undefined, undefined, undefined, undefined, 2400);
+  await continueWriting(project, project.chapters[0], '短续写');
+
+  assert.equal(calls.length, 3);
+  assert.ok(calls[0].maxTokens >= 8000);
+  assert.match(calls[0].prompt, /2400/);
+  assert.match(calls[0].prompt, /2040/);
+  assert.ok(calls[1].maxTokens >= 8000);
+  assert.match(calls[1].prompt, /2400/);
+  assert.match(calls[1].prompt, /2040/);
+  assert.equal(calls[2].maxTokens, 4096);
+  assert.match(calls[2].prompt, /400-600字/);
+});

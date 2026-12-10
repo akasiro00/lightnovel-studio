@@ -380,7 +380,7 @@ function AppContent() {
 
   if (!activeProject) {
     return (
-      <ProjectSessionProvider value={session}><div className="min-h-screen bg-paper-100" style={{ background: 'linear-gradient(160deg, #f9f7f4 0%, #f3ede5 100%)' }}>
+      <ProjectSessionProvider value={session}><div className="h-full overflow-y-auto bg-paper-100" style={{ background: 'linear-gradient(160deg, #f9f7f4 0%, #f3ede5 100%)' }}>
         <div className="max-w-3xl mx-auto px-6 py-14">
           {/* 页头 */}
           <div className="flex items-center justify-between mb-12">
@@ -477,13 +477,13 @@ function AppContent() {
   });
 
   return (
-    <ProjectSessionProvider value={session}><div className="flex h-screen overflow-hidden" style={{ background: '#f9f7f4' }}>
+    <ProjectSessionProvider value={session}><div className="flex h-full w-full overflow-hidden" style={{ background: '#f9f7f4' }}>
 
       {/* 浅色侧边栏 */}
-      <aside inert={aiBusy || operationPending || !ready} style={{ width: 220, background: '#fff', flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: '1px solid #ede9e3', opacity: aiBusy ? 0.6 : 1 }}>
+      <aside inert={aiBusy || operationPending || !ready} style={{ width: 220, height: '100%', minHeight: 0, overflow: 'hidden', background: '#fff', flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: '1px solid #ede9e3', opacity: aiBusy ? 0.6 : 1 }}>
 
         {/* 作品名 */}
-        <div style={{ padding: '20px 16px 16px', borderBottom: '1px solid #f0ece6' }}>
+        <div style={{ padding: '20px 16px 16px', borderBottom: '1px solid #f0ece6', flexShrink: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div style={{ width: 32, height: 32, borderRadius: 10, background: 'linear-gradient(135deg,#e11d5a,#be1249)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
@@ -501,7 +501,7 @@ function AppContent() {
         </div>
 
         {/* 导航 */}
-        <nav style={{ flex: 1, padding: '8px 8px', overflow: 'hidden auto' }}>
+        <nav style={{ flex: 1, minHeight: 0, padding: '8px 8px', overflow: 'hidden auto' }}>
           {navItems.map(n => {
             const active = view === n.key;
             return (
@@ -534,7 +534,7 @@ function AppContent() {
         </nav>
 
         {/* 底部操作区 */}
-        <div style={{ padding: '8px', borderTop: '1px solid #f0ece6' }}>
+        <div style={{ padding: '8px', borderTop: '1px solid #f0ece6', flexShrink: 0 }}>
           {/* 字数统计 */}
           <div style={{ padding: '8px 10px', marginBottom: 4 }}>
             <p style={{ fontSize: 11, color: '#a8a29e' }}>
@@ -575,7 +575,7 @@ function AppContent() {
       </aside>
 
       {/* 主内容区 */}
-      <main style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#f9f7f4' }}>
+      <main style={{ flex: 1, height: '100%', minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#f9f7f4' }}>
 
         {/* 顶部面包屑 */}
         <div style={{ height: 48, padding: '0 24px', borderBottom: '1px solid #ede9e3', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#fff', flexShrink: 0 }}>
@@ -605,7 +605,8 @@ function AppContent() {
         )}
 
         {/* 面板内容 */}
-        <div key={activeProject.id} inert={aiBusy || operationPending || !ready || dbUnavailable} style={{ flex: 1, overflow: 'hidden' }}>
+        <div key={activeProject.id} inert={aiBusy || operationPending || !ready || dbUnavailable} style={{ flex: 1, minHeight: 0, minWidth: 0, position: 'relative', overflow: 'hidden' }}>
+          <div style={{ position: 'absolute', inset: 0, overflow: 'hidden' }}>
           <Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入模块…</div>}>
             {view === 'workshop'   && <CreativeWorkshop project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} onOpenMidwayImport={tab => setMidwayModal({ open: true, initialTab: tab ?? 'import', initialStep: 'source' })} onOpenWritingChapter={chapterId => { if (chapterId) setWritingInitialChapterId(chapterId); setView('write'); }} />}
             {view === 'chat'       && <ChatPanel project={activeProject} initialScope={chatInitialScope} onConsumeInitialScope={() => setChatInitialScope(undefined)} />}
@@ -622,6 +623,7 @@ function AppContent() {
             {view === 'context'    && <ContextDebugger projectId={activeProject.id} />}
             {view === 'settings'   && <SafetyPanel projectId={activeProject.id} onRefresh={refreshShelf} onImported={async id => { await store.load(id); }} />}
           </Suspense>
+          </div>
         </div>
       </main>
       {midwayModalNode}

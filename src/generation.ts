@@ -702,7 +702,7 @@ export async function contextBuilderPrompt(
   userInstruction?: string,
   overridePovEntityId?: string,
   timeOverride?: WritingTimeOverride,
-): Promise<{ promptPreview: string; pack?: ContextPack }> {
+): Promise<{ promptPreview: string; pack?: ContextPack; maxPromptBudget?: number }> {
   try {
     const { contextBuilder } = await import('./services/context-builder');
     const scene = chapter.scenes?.find(item => item.id === sceneId) ?? chapter.scenes?.[0];
@@ -722,14 +722,14 @@ export async function contextBuilderPrompt(
       participantEntityIds,
       storyTime: effectiveStoryTime,
       userInstruction: userInstruction || (taskType === 'continue_scene' ? '自然续写当前章节' : '生成当前章节正文'),
-      tokenBudget: taskType === 'draft_scene' ? 24000 : 8000,
-      reserveForOutput: taskType === 'draft_scene' ? 12000 : 2000,
+      tokenBudget: taskType === 'draft_scene' ? 20000 : 12000,
+      reserveForOutput: taskType === 'draft_scene' ? 12000 : 4000,
       isFlashback: timeOverride?.isFlashback,
       cutoffChapterNumber: timeOverride?.cutoffChapterNumber,
       disclosure,
     });
     if (context.budgetExceeded) throw new Error('硬约束已超过上下文预算，请缩小生成范围');
-    return { promptPreview: context.promptPreview, pack: context };
+    return { promptPreview: context.promptPreview, pack: context, maxPromptBudget: taskType === 'draft_scene' ? 28000 : 18000 };
   } catch (error) {
     if (error instanceof Error && error.message.includes('硬约束已超过')) throw error;
     // Node-only prompt tests and legacy imports have no IndexedDB context. In the
@@ -744,13 +744,14 @@ export async function contextBuilderPrompt(
   }
 }
 
-export async function genWithContext(context: { promptPreview: string; pack?: ContextPack }, prompt: string, maxTokens = 4096, onDelta?: StreamDeltaCallback): Promise<string> {
+export async function genWithContext(context: { promptPreview: string; pack?: ContextPack; maxPromptBudget?: number }, prompt: string, maxTokens = 4096, onDelta?: StreamDeltaCallback): Promise<string> {
   if (context.pack) {
     const { contextDebugHistory, estimateTokens } = await import('./services/context-builder');
     const used = estimateTokens(prompt);
-    contextDebugHistory.record({ ...context.pack, promptPreview: prompt, budget: { ...context.pack.budget, used },
-      budgetExceeded: used > context.pack.request.tokenBudget });
-    if (used > context.pack.request.tokenBudget) throw new Error('最终提示词超过上下文预算，请缩小生成范围');
+    const effectiveBudget = context.maxPromptBudget ?? context.pack.request.tokenBudget;
+    contextDebugHistory.record({ ...context.pack, promptPreview: prompt, budget: { ...context.pack.budget, total: effectiveBudget, used },
+      budgetExceeded: used > effectiveBudget });
+    if (used > effectiveBudget) throw new Error('最终提示词超过上下文预算，请缩小生成范围');
   }
   return gen(prompt, maxTokens, undefined, onDelta, 'writing');
 }
@@ -852,11 +853,31 @@ export async function fillCharacterFromConcept(
 
 // ─── 续写 ────────────────────────────────────────────────────
 
+function resolveOptionalProseTarget(targetLength: number | undefined, isJa: boolean) {
+  const hasTarget = typeof targetLength === 'number' && Number.isFinite(targetLength) && targetLength >= 300;
+  const target = hasTarget ? Math.round(targetLength) : undefined;
+  return {
+    target,
+    minLen: target ? Math.round(target * 0.85) : undefined,
+    maxLen: target ? Math.round(target * 1.2) : undefined,
+    maxTokens: target
+      ? Math.min(32768, Math.max(6000, Math.ceil(target * (isJa ? 3.2 : 3.0)) + 2048))
+      : 4096,
+  };
+}
+
 export async function continueWriting(project: Project, chapter: Chapter, instruction: string,
-  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'omniscient', sceneId?: string, povEntityId?: string, onDelta?: StreamDeltaCallback, promptDirectives?: string, timeOverride?: WritingTimeOverride): Promise<string> {
+  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'omniscient', sceneId?: string, povEntityId?: string, onDelta?: StreamDeltaCallback, promptDirectives?: string, timeOverride?: WritingTimeOverride, targetLength?: number): Promise<string> {
   const writingContext = await contextBuilderPrompt(project, chapter, 'continue_scene', disclosure, sceneId, [], instruction, povEntityId, timeOverride);
   const isJa = project.lang === 'ja';
   const extra = formatExtraDirective(promptDirectives, isJa, '【写作风格与 Skill 指令】', '【執筆スタイル・スキル指示】');
+  const { target, minLen, maxLen, maxTokens } = resolveOptionalProseTarget(targetLength, isJa);
+  const jaLengthLine = target
+    ? `文字数は目標約 ${target} 字（最低 ${minLen} 字以上、${minLen}〜${maxLen} 字を目安）で、要約せず描写と会話を丁寧に展開して本文のみ直接出力してください：`
+    : '500〜800字程度で本文のみ直接出力してください：';
+  const zhLengthLine = target
+    ? `字数目标约 ${target} 字（必须写满至少 ${minLen} 字，建议 ${minLen}～${maxLen} 字），充分展开细节与对话，不要概括跳过，直接输出正文：`
+    : '400-600字，直接输出：';
   if (isJa) {
     return await genWithContext(writingContext, `あなたはプロのライトノベル作家です。以下の本文の続きを自然に執筆してください。
 
@@ -867,7 +888,7 @@ ${writingContext.promptPreview}
 直前の末尾：\n${chapter.content.slice(-600) || '（書き出し）'}
 執筆指示：${instruction || '文体とテンポを維持して自然に続ける'}${extra}
 
-500〜800字程度で本文のみ直接出力してください：`, 4096, onDelta);
+${jaLengthLine}`, maxTokens, onDelta);
   }
 
   return await genWithContext(writingContext, `你是专业轻小说作家。续写以下内容。
@@ -879,7 +900,7 @@ ${writingContext.promptPreview}
 已写末尾：${chapter.content.slice(-600) || '（尚未开始）'}
 续写要求：${instruction || '自然续写，保持风格'}${formatExtraDirective(promptDirectives, false, '【写作风格与 Skill 指令】', '【執筆スタイル・スキル指示】')}
 
-400-600字，直接输出：`, 4096, onDelta);
+${zhLengthLine}`, maxTokens, onDelta);
 }
 
 // ─── 选区局部改写 ─────────────────────────────────────────────
@@ -981,10 +1002,17 @@ ${context.promptPreview}
 // ─── 场景生成 ─────────────────────────────────────────────────
 
 export async function generateScene(project: Project, sceneDesc: string, chapter?: Chapter,
-  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'omniscient', sceneId?: string, povEntityId?: string, onDelta?: StreamDeltaCallback, promptDirectives?: string, timeOverride?: WritingTimeOverride): Promise<string> {
+  disclosure: 'pov_only' | 'pov_plus_tagged' | 'omniscient' = 'omniscient', sceneId?: string, povEntityId?: string, onDelta?: StreamDeltaCallback, promptDirectives?: string, timeOverride?: WritingTimeOverride, targetLength?: number): Promise<string> {
   const context = chapter ? await contextBuilderPrompt(project, chapter, 'draft_scene', disclosure, sceneId, [], sceneDesc, povEntityId, timeOverride) : { promptPreview: '' };
   const isJa = project.lang === 'ja';
   const extra = formatExtraDirective(promptDirectives, isJa, '【写作风格与 Skill 指令】', '【執筆スタイル・スキル指示】');
+  const { target, minLen, maxLen, maxTokens } = resolveOptionalProseTarget(targetLength, isJa);
+  const jaSceneLengthLine = target
+    ? `視覚以外の感覚描写も含め、目標約 ${target} 字（最低 ${minLen} 字以上、${minLen}〜${maxLen} 字を目安）で要約せずリアルタイムのシーンとして本文のみ直接出力してください：`
+    : '視覚以外の感覚描写も含め、500〜800字程度で本文のみ直接出力してください：';
+  const zhSceneLengthLine = target
+    ? `第三人称过去时，视觉+2种感官，1-2个比喻，目标约 ${target} 字（必须写满至少 ${minLen} 字，建议 ${minLen}～${maxLen} 字），充分展开细节与对话，直接输出：`
+    : '第三人称过去时，视觉+2种感官，1-2个比喻，约400字，直接输出：';
   if (isJa) {
     return await genWithContext(context, `あなたはプロのライトノベル作家です。以下の設定とシーン概要をもとに、臨場感のあるシーン本文を書いてください。
 
@@ -995,7 +1023,7 @@ export async function generateScene(project: Project, sceneDesc: string, chapter
 ${context.promptPreview}
 ${extra}
 
-視覚以外の感覚描写も含め、500〜800字程度で本文のみ直接出力してください：`, 4096, onDelta);
+${jaSceneLengthLine}`, maxTokens, onDelta);
   }
   return await genWithContext(context, `你是专业轻小说作家。根据描述生成完整场景。
 
@@ -1005,7 +1033,7 @@ ${extra}
 ${extra}
 ${context.promptPreview}
 
-第三人称过去时，视觉+2种感官，1-2个比喻，约400字，直接输出：`, 4096, onDelta);
+${zhSceneLengthLine}`, maxTokens, onDelta);
 }
 
 // ─── 整合性审查 ───────────────────────────────────────────────

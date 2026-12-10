@@ -203,7 +203,7 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
           ? { timelineId: selectedScene.timelineId, order: selectedScene.storyOrder, label: selectedScene.time || undefined }
           : undefined,
         userInstruction: [selectedScene.objective, selectedScene.events].filter(Boolean).join('；') || '规划当前场景',
-        tokenBudget: 6000,
+        tokenBudget: 16000,
         reserveForOutput: 2048,
         disclosure: sceneDisclosure,
       });
@@ -217,10 +217,10 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
   };
 
   return (
-    <div className="flex h-full" style={{ position: 'relative' }}>
-      <fieldset disabled={busy} className="flex w-full min-w-0 h-full border-0 p-0 m-0">
+    <div className="flex h-full min-h-0 overflow-hidden" style={{ position: 'relative' }}>
+      <fieldset disabled={busy} className="flex w-full min-w-0 h-full min-h-0 overflow-hidden border-0 p-0 m-0">
       {/* 章节/场景树 */}
-      <div className="w-52 flex-shrstone-0 border-r border-stone-200 bg-stone-50 flex flex-col">
+      <div className="w-52 flex-shrink-0 min-h-0 border-r border-stone-200 bg-stone-50 flex flex-col">
         <div className="p-3 border-b border-stone-200 flex items-center justify-between">
           <span className="text-xs text-stone-500 font-medium flex items-center gap-1"><BookOpen size={12}/>{labels.chapterTitle}</span>
           <button aria-label={`添加${labels.chapter}`} disabled={!volume} onClick={addChapter} className="p-1 rounded-lg text-rose-600"><Plus size={14} /></button>

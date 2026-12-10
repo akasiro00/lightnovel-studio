@@ -51,6 +51,13 @@ export function stripSectionHeading(text: string): string {
   return stripChapterHeading(text);
 }
 
+/**
+ * 为长篇正文与推理思考模式预留充足的输出 token 上限。
+ */
+export function computeProseMaxTokens(targetLength: number, isJa: boolean): number {
+  return Math.min(32768, Math.max(6000, Math.ceil(targetLength * (isJa ? 3.2 : 3.0)) + 2048));
+}
+
 export function appendSectionContent(existingContent: string, sectionText: string): string {
   const cleanSection = sectionText.trim();
   const cleanExisting = existingContent.trimEnd();
@@ -271,7 +278,9 @@ export function buildSectionDraftPrompt(params: {
   const effectiveChapterTarget = getEffectiveChapterTargetLength(project);
   const defaultSectionTarget = Math.max(500, Math.round(effectiveChapterTarget / Math.max(1, scenes.length)));
   const targetLength = Math.max(300, Math.round(currentScene.targetLength ?? defaultSectionTarget));
-  const maxTokens = Math.min(16000, Math.max(1500, Math.ceil(targetLength * 1.8)));
+  const minLength = Math.round(targetLength * 0.85);
+  const maxLength = Math.round(targetLength * 1.25);
+  const maxTokens = computeProseMaxTokens(targetLength, isJa);
   const isLastSection = sceneIndex === scenes.length - 1;
 
   const roadmap = scenes.map((scene, idx) => {
@@ -311,11 +320,11 @@ export function buildSectionDraftPrompt(params: {
 
   const endingRule = isLastSection
     ? (isJa
-      ? `本${units.section}は第${chapter.number}${units.chapter}の最終${units.section}です。本${units.chapter}の締めくくりと、次${units.chapter}へ繋がる強い引き・伏線を残して終えてください。`
-      : `本${units.section}是第${chapter.number}${units.chapter}的最后一${units.section}，请自然收束本${units.chapter}并在结尾留下吸引读者追看下一${units.chapter}的悬念钩子。`)
+      ? `本${units.section}は第${chapter.number}${units.chapter}の最終${units.section}です。展開を急いで短く切り上げず、十分な描写で描き切ったうえで本${units.chapter}の締めくくりと、次${units.chapter}へ繋がる強い引き・伏線を残して終えてください。`
+      : `本${units.section}是第${chapter.number}${units.chapter}的最后一${units.section}，请用饱满的细节写完本节全部铺垫，再自然收束本${units.chapter}并在结尾留下吸引读者追看下一${units.chapter}的悬念钩子。`)
     : (isJa
-      ? `【重要】本${units.section}は全${scenes.length}${units.section}中の第${sceneIndex + 1}${units.section}です。本${units.section}の到達点（outcome）に達した時点で筆を止め、${units.chapter}全体を完結させたり後続${units.section}の展開を先取りしたりしないでください。`
-      : `【重要边界】本${units.section}只是第${chapter.number}${units.chapter}的第 ${sceneIndex + 1}/${scenes.length} ${units.section}！写到本${units.section}的「本节落点（outcome）」即可收住，绝对不要提前收尾整${units.chapter}，也绝对不要抢写后续${units.section}的剧情！`);
+      ? `【重要】本${units.section}は全${scenes.length}${units.section}中の第${sceneIndex + 1}${units.section}です。但し展開を端折って短く切り上げず、本節の出来事を十分な尺（最低 ${minLength} 字以上）で丁寧に描き切ったうえで本${units.section}の到達点（outcome）に辿り着いたら筆を止め、${units.chapter}全体を完結させたり後続${units.section}の展開を先取りしたりしないでください。`
+      : `【重要边界】本${units.section}只是第${chapter.number}${units.chapter}的第 ${sceneIndex + 1}/${scenes.length} ${units.section}！请先用足篇幅（至少写满 ${minLength} 字）把本节的过程与交锋写透，写到本${units.section}的「本节落点（outcome）」再收住，绝对不要提前收尾整${units.chapter}，也绝对不要抢写后续${units.section}的剧情！`);
 
   const extraDirectives = [
     mode === 'web' ? buildWebPacingBlock(isJa) : '',
@@ -341,7 +350,7 @@ ${roadmap}
 ${continuityBlock}
 
 【執筆ルール（厳守）】
-1. 文字数：目標は約 ${targetLength} 字（${Math.round(targetLength * 0.8)}〜${Math.round(targetLength * 1.2)} 字を目安に中身の濃い描写で書くこと）。
+1. 文字数（厳守）：目標は約 ${targetLength} 字、必ず最低 ${minLength} 字以上（${minLength}〜${maxLength} 字）書くこと。${minLength} 字未満は描写不足として不合格となる。あらすじ風の要約や早送りは禁止し、場面の空気・動作・間・複数往復の会話・心の揺れをリアルタイムのシーンとして丁寧に書き切ること。
 2. ${endingRule}
 3. 感覚：視覚以外の感覚（聴覚・触覚・嗅覚など）を2つ以上含め、会話「」と心理描写（）を自然に生かすこと。
 4. インデント：段落頭は全角スペース「　」で始めること。${extraDirectives}
@@ -363,7 +372,7 @@ ${roadmap}
 ${continuityBlock}
 
 【硬性要求——必须严格遵守】
-1. 字数要求：本${units.section}目标约 ${targetLength} 字（建议写在 ${Math.round(targetLength * 0.8)}～${Math.round(targetLength * 1.25)} 字之间，用丰富的细节、对话和动作撑起篇幅，切忌匆忙略写）。
+1. 字数硬性要求：本${units.section}目标约 ${targetLength} 字，必须写满至少 ${minLength} 字（${minLength}～${maxLength} 字），低于 ${minLength} 字视为篇幅严重不足不合格。严禁用概括句跳过过程，必须把环境氛围、细微动作神态、多轮对话交锋与心理停顿逐拍展开成实时演出。
 2. ${endingRule}
 3. 感官与细节：至少融入视觉以外的 2 种感官（听觉/触觉/嗅觉等）和至少 1 个新鲜比喻；对话用「」，心理活动用（）。
 4. 排版与禁用：每段首行用全角空格　缩进；禁用破折号——，用逗号或句号替代。${extraDirectives}
@@ -415,7 +424,9 @@ export function buildWebEpisodePrompt(params: {
   const { project, chapter, contextPreview, options } = params;
   const isJa = project.lang === 'ja';
   const targetLength = getEffectiveChapterTargetLength({ ...project, writingMode: 'web' });
-  const maxTokens = Math.min(16000, Math.max(1500, Math.ceil(targetLength * 1.8)));
+  const minLength = Math.round(targetLength * 0.85);
+  const maxLength = Math.round(targetLength * 1.2);
+  const maxTokens = computeProseMaxTokens(targetLength, isJa);
 
   const prevParts: string[] = [];
   if (options?.recentChapterSummaries?.length) {
@@ -456,7 +467,7 @@ ${contextPreview}
 ${prevContext}
 
 【基本ルール】
-1. 文字数：目標は約 ${targetLength} 字（${Math.round(targetLength * 0.8)}〜${Math.round(targetLength * 1.2)} 字を目安）。
+1. 文字数（厳守）：目標は約 ${targetLength} 字（最低 ${minLength} 字以上、${minLength}〜${maxLength} 字を目安に要約せずリアルタイムで描写すること）。
 2. 会話は「」、心理描写は（）、段落頭は全角スペース「　」でインデント。${extraDirectives}
 
 話タイトルは書かず、第${chapter.number}話の本文のみを直接出力してください：`;
@@ -472,7 +483,7 @@ ${contextPreview}
 ${prevContext}
 
 【基本规范】
-1. 字数目标：约 ${targetLength} 字（建议控制在 ${Math.round(targetLength * 0.8)}～${Math.round(targetLength * 1.2)} 字）。
+1. 字数目标：约 ${targetLength} 字（必须写满至少 ${minLength} 字，建议控制在 ${minLength}～${maxLength} 字，充分展开细节与对话，不要概括跳过）。
 2. 感官与格式：对话用「」，心理活动用（），每段首行全角空格　缩进；禁用破折号——。${extraDirectives}
 
 不要输出话标题或说明文字，直接输出本话正文：`;

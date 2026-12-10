@@ -7,6 +7,7 @@ import {
   SECTION_SEPARATOR,
   appendSectionContent,
   buildSectionDraftPrompt,
+  computeProseMaxTokens,
   mergeChapterSections,
   type SectionPlanItem,
 } from '../../src/services/section-writer';
@@ -263,5 +264,37 @@ describe('section-writer service and atomic candidate acceptance', () => {
     });
     await candidateService.accept(crossCandidate.id);
     expect((await db.scenes.get('sec-3'))?.drafted).toBe(false);
+  });
+
+  it('allocates generous maxTokens and strict 85% floor instructions for zh and ja 2400-char sections', () => {
+    expect(computeProseMaxTokens(2400, true)).toBeGreaterThanOrEqual(8000);
+    expect(computeProseMaxTokens(2400, false)).toBeGreaterThanOrEqual(8000);
+
+    const zhProject = makeSectionProject();
+    zhProject.chapters[0].scenes[1].targetLength = 2400;
+    const zhBuilt = buildSectionDraftPrompt({
+      project: zhProject,
+      chapter: zhProject.chapters[0],
+      sceneIndex: 1,
+      contextPreview: '【上下文】',
+    });
+    expect(zhBuilt.targetLength).toBe(2400);
+    expect(zhBuilt.maxTokens).toBeGreaterThanOrEqual(8000);
+    expect(zhBuilt.prompt).toContain('2040');
+    expect(zhBuilt.prompt).toContain('严禁用概括句跳过过程');
+
+    const jaProject = makeSectionProject();
+    jaProject.lang = 'ja';
+    jaProject.chapters[0].scenes[1].targetLength = 2400;
+    const jaBuilt = buildSectionDraftPrompt({
+      project: jaProject,
+      chapter: jaProject.chapters[0],
+      sceneIndex: 1,
+      contextPreview: '【コンテキスト】',
+    });
+    expect(jaBuilt.targetLength).toBe(2400);
+    expect(jaBuilt.maxTokens).toBeGreaterThanOrEqual(8000);
+    expect(jaBuilt.prompt).toContain('2040');
+    expect(jaBuilt.prompt).toContain('あらすじ風の要約や早送りは禁止');
   });
 });
