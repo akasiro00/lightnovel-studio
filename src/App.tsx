@@ -14,6 +14,7 @@ import type { ProjectSummary } from './v2-types';
 import RecycleBin from './components/RecycleBin';
 import LegacyShelf from './components/LegacyShelf';
 import { candidateService } from './services/candidate-service';
+import { localStorageSync, type LocalSyncState } from './services/local-storage-sync';
 import { getGenreAccentColor, getGenreDisplayLabel } from './utils/genre-presets';
 import { getWritingMode, unitLabels } from './utils/writing-mode';
 import type { ReverseAnalysisMergeMode } from './services/manuscript-analysis-service';
@@ -152,11 +153,12 @@ function AppContent() {
           checkpointContent.set(chapter.id, chapter.content);
         }
       }
+      localStorageSync.scheduleProjectSync(project.id);
       return checkpointIds.size ? { ...saved, chapters: saved.chapters.map(chapter => (
         checkpointIds.has(chapter.id) ? { ...chapter, currentVersionId: checkpointIds.get(chapter.id) } : chapter
       )) } : saved;
     },
-    delete: id => projectService.softDelete(id),
+    delete: async id => { await projectService.softDelete(id); localStorageSync.scheduleProjectSync(id); },
     getActiveId: () => localStorage.getItem('lns_v2_active'),
     setActiveId: id => { if (id) localStorage.setItem('lns_v2_active', id); else localStorage.removeItem('lns_v2_active'); },
   }, async (project, chapterId, reason, note) => {
@@ -176,6 +178,7 @@ function AppContent() {
   const [backupReminder, setBackupReminder] = useState(false);
   const [shelfRefresh, setShelfRefresh] = useState(0);
   const [otherTab, setOtherTab] = useState(false);
+  const [localSync, setLocalSync] = useState<LocalSyncState>(() => localStorageSync.getState());
   const [pendingCandidates, setPendingCandidates] = useState(0);
   const [writingInitialChapterId, setWritingInitialChapterId] = useState<string | undefined>(undefined);
   const [midwayModal, setMidwayModal] = useState<{
@@ -185,6 +188,8 @@ function AppContent() {
     autoStartAnalysis?: boolean;
     mergeMode?: ReverseAnalysisMergeMode;
   }>({ open: false });
+
+  useEffect(() => localStorageSync.subscribe(() => setLocalSync(localStorageSync.getState())), []);
 
   const refreshPendingCandidates = useCallback(async () => {
     if (!activeProject?.id) { setPendingCandidates(0); return; }
@@ -230,6 +235,7 @@ function AppContent() {
       setHealth(report);
       await migrationService.initializeDatabase();
       await projectService.initialize();
+      try { await localStorageSync.syncAll(); } catch { /* 启动同步失败不阻断书架打开，状态栏会提示 */ }
       const all = await store.listSummaries();
       const activeId = store.getActiveId();
       if (activeId && all.some(p => p.id === activeId)) await store.load(activeId);
@@ -321,7 +327,7 @@ function AppContent() {
     runExclusive: async <T,>(action: () => Promise<T>): Promise<T> => {
       if (operationLock.current) throw new Error('正在保存作品，请稍候再操作。');
       operationLock.current = true; setOperationPending(true);
-      try { return await action(); }
+      try { const result = await action(); const currentId = store.getCurrent()?.id; if (currentId) localStorageSync.scheduleProjectSync(currentId); return result; }
       finally { operationLock.current = false; setOperationPending(false); }
     },
   }), [store]);
@@ -405,7 +411,7 @@ function AppContent() {
           {health?.showPersistenceNotice && <div role="status" className="bg-amber-50 text-amber-800 p-3 rounded-xl mb-5 text-sm">浏览器尚未授予持久存储许可，请定期下载完整备份。<button className="ml-3 underline" onClick={() => setHealth({ ...health, showPersistenceNotice: false })}>知道了</button></div>}
           {backupReminder && <div className="bg-amber-50 text-amber-800 p-3 rounded-xl mb-5 text-sm">有超过一万字的作品七天未备份。<button className="ml-3 underline" onClick={() => setShowSafety(true)}>现在备份</button><button className="ml-3 underline" onClick={() => { dismissBackupReminder(); setBackupReminder(false); }}>七天后提醒</button></div>}
           <div className="flex justify-between items-center text-xs text-stone-400 mb-5"><span>存储 {formatBytes(health?.usage)} / {formatBytes(health?.quota)}</span><button className="btn-ghost text-xs" disabled={!ready || dbUnavailable} onClick={() => setShowTrash(!showTrash)}>回收站</button></div>
-          {showTrash && <RecycleBin onChange={refreshShelf} />}
+          {showTrash && <RecycleBin onChange={async () => { await refreshShelf(); const items = await store.listSummaries(); items.forEach(item => localStorageSync.scheduleProjectSync(item.id)); }} />}
 
           {/* 书架 */}
           <div inert={!ready || operationPending || dbUnavailable} className="flex items-center gap-2 mb-5">
@@ -456,6 +462,29 @@ function AppContent() {
           )}
           </div>
           <div inert={!ready || dbUnavailable || operationPending}><LegacyShelf refreshKey={shelfRefresh} onConverted={async id => { await refreshShelf(); await openProject({ id }); }} /></div>
+          <div className="mt-8 pt-4 border-t border-stone-200/70 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-400">
+            {localSync.available ? (
+              <>
+                <span className="truncate">
+                  {localSync.status === 'syncing'
+                    ? '本地文件夹自动存储：正在同步…'
+                    : localSync.status === 'error'
+                      ? `本地文件夹同步异常：${localSync.errorMessage || '请重试'}`
+                      : `本地文件夹自动存储：${localSync.dataDir || 'local-data'} · 已同步 ${localSync.diskProjectCount} 部${localSync.lastSyncedAt ? `（${new Date(localSync.lastSyncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}）` : ''}`}
+                </span>
+                <button
+                  type="button"
+                  disabled={!ready || localSync.status === 'syncing'}
+                  onClick={() => void localStorageSync.syncAll().then(refreshShelf)}
+                  className="text-stone-500 hover:text-stone-700 underline disabled:opacity-50"
+                >
+                  {localSync.status === 'error' ? '重试同步' : '立即同步'}
+                </button>
+              </>
+            ) : localSync.status === 'unavailable' ? (
+              <span>纯浏览器存储模式（未检测到本地开发服务，不写入本地文件夹）</span>
+            ) : null}
+          </div>
         </div>
         {showApiModal && <Suspense fallback={null}><ApiKeyModal onClose={() => setShowApiModal(false)} /></Suspense>}
         {showSafety && <div role="dialog" aria-label="备份与设置" className="fixed inset-0 z-50 bg-black/30 p-8 overflow-auto"><div className="bg-paper-100 rounded-2xl max-w-3xl mx-auto bg-stone-50"><button className="btn-ghost m-3" onClick={() => setShowSafety(false)}>关闭设置</button><Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入设置…</div>}><SafetyPanel databaseUnavailable={dbUnavailable} onImported={async id => { await store.load(id); setView('workshop'); setShowSafety(false); }} onRefresh={refreshShelf} /></Suspense></div></div>}

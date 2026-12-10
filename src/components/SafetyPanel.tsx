@@ -7,6 +7,7 @@ import { migrationService, type DatabaseBackupV1 } from '../services/migration-s
 import { tokenUsageCalibration } from '../services/token-usage-calibration';
 import { contextDebugHistory } from '../services/context-builder';
 import { useProjectSession } from '../store/ProjectStoreContext';
+import { localStorageSync, type LocalSyncState } from '../services/local-storage-sync';
 import { formatBytes, inspectStorage, markBackup, type StorageHealth } from '../services/storage-health';
 import type { DocumentVersion, ProjectSummary } from '../v2-types';
 
@@ -32,6 +33,7 @@ export default function SafetyPanel({ projectId, onImported, onRefresh, database
   const [versionCount, setVersionCount] = useState(0);
   const [deletedSnapshots, setDeletedSnapshots] = useState<DocumentVersion[]>([]);
   const [debugEnabled, setDebugEnabled] = useState(() => contextDebugHistory.getSettings().enabled);
+  const [localSync, setLocalSync] = useState<LocalSyncState>(() => localStorageSync.getState());
   const calibration = tokenUsageCalibration.summary();
 
   const refresh = async () => {
@@ -44,6 +46,7 @@ export default function SafetyPanel({ projectId, onImported, onRefresh, database
     }
   };
   useEffect(() => { void refresh().catch(e => setError(String(e))); }, [projectId, databaseUnavailable]);
+  useEffect(() => localStorageSync.subscribe(() => setLocalSync(localStorageSync.getState())), []);
 
   const act = async (work: () => Promise<void>) => {
     if (busy) return;
@@ -52,6 +55,24 @@ export default function SafetyPanel({ projectId, onImported, onRefresh, database
     catch (e) { setError(e instanceof Error ? e.message : '操作失败'); }
     finally { setBusy(false); }
   };
+  const syncLocalDisk = () => act(async () => {
+    await session.saveNow();
+    const summary = await localStorageSync.syncAll();
+    const latest = localStorageSync.getState();
+    if (!latest.available) {
+      setMessage('当前为纯浏览器模式，未检测到本地存储服务（仅本地 npm run dev 模式启用自动落盘）。');
+      return;
+    }
+    await onRefresh?.();
+    await refresh();
+    if (projectId && session.getCurrent()?.id === projectId && summary.downloaded > 0) {
+      await session.reload();
+    }
+    setMessage(`本地文件夹同步完成：上传 ${summary.uploaded} 部，从磁盘恢复 ${summary.downloaded} 部，一致跳过 ${summary.skipped} 部${summary.failed > 0 ? `，失败 ${summary.failed} 部` : ''}。`);
+    if (summary.failed > 0 && latest.errorMessage) {
+      setError(latest.errorMessage);
+    }
+  });
   const exportOne = () => act(async () => {
     const id = selected || projectId;
     if (!id) throw new Error('请先选择作品。');
@@ -89,6 +110,45 @@ export default function SafetyPanel({ projectId, onImported, onRefresh, database
       <p className="text-sm text-stone-600">已用 {formatBytes(health?.usage)} / 配额 {formatBytes(health?.quota)}；{health?.persisted ? '已获得持久存储许可' : '未获得持久存储许可，请定期备份'}。</p>
       {health?.error && <p className="text-sm text-rose-700">{health.error}</p>}
       <button className="btn-ghost" disabled={busy} onClick={() => act(refresh)}>刷新存储用量</button>
+    </section>
+    <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="font-medium">本地文件夹自动存储</h3>
+        <span className={`text-xs px-2 py-0.5 rounded-full ${
+          !localSync.available
+            ? 'bg-stone-100 text-stone-500'
+            : localSync.status === 'error'
+              ? 'bg-rose-50 text-rose-700'
+              : 'bg-emerald-50 text-emerald-700'
+        }`}>
+          {!localSync.available
+            ? '未启用（纯浏览器模式）'
+            : localSync.status === 'syncing'
+              ? '同步中…'
+              : localSync.status === 'error'
+                ? '同步异常'
+                : '已连接本地磁盘'}
+        </span>
+      </div>
+      <p className="text-sm text-stone-500">
+        本地开发模式下自动把每部作品同步到工作目录 <code>local-data/projects/&lt;projectId&gt;/</code>（可通过环境变量 <code>LN_DATA_DIR</code> 自定义），包含完整备份 <code>project.json</code>、纯文本全稿 <code>manuscript.txt</code> 与元信息 <code>meta.json</code>，不包含接口密钥。
+      </p>
+      {localSync.available && (
+        <div className="text-xs text-stone-600 space-y-1 bg-stone-50 rounded-lg p-3 border border-stone-100">
+          <p>磁盘目录：<code>{localSync.dataDir}</code></p>
+          <p>
+            已落盘作品：{localSync.diskProjectCount} 部
+            {localSync.lastSyncedAt ? ` · 最近同步：${new Date(localSync.lastSyncedAt).toLocaleString()}` : ''}
+          </p>
+          {localSync.lastSummary && (
+            <p>上次全量同步：上传 {localSync.lastSummary.uploaded} · 恢复 {localSync.lastSummary.downloaded} · 一致跳过 {localSync.lastSummary.skipped}{localSync.lastSummary.failed > 0 ? ` · 失败 ${localSync.lastSummary.failed}` : ''}</p>
+          )}
+          {localSync.errorMessage && <p className="text-rose-700">错误：{localSync.errorMessage}</p>}
+        </div>
+      )}
+      <button className="btn-ghost" disabled={busy || localSync.status === 'syncing'} onClick={syncLocalDisk}>
+        {localSync.status === 'syncing' ? '同步中…' : '立即全量同步'}
+      </button>
     </section>
     <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
       <h3 className="font-medium">完整备份</h3>

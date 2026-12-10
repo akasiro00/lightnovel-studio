@@ -428,7 +428,11 @@ export class BackupService {
     private readonly downloader: BackupDownload = defaultDownload,
   ) {}
 
-  async exportProject(projectId: string, currentView?: Project): Promise<ProjectBackupV1> {
+  async exportProject(
+    projectId: string,
+    currentView?: Project,
+    options?: { includeDeleted?: boolean },
+  ): Promise<ProjectBackupV1> {
     if (currentView && currentView.id !== projectId) throw new Error('当前内存作品与导出目标不一致。');
     let persisted: ProjectData | undefined;
     const warnings: string[] = [];
@@ -439,7 +443,9 @@ export class BackupService {
       warnings.push('数据库不可读：该应急备份仅包含当前内存作品，不包含历史版本与记忆。');
     }
     if (!persisted && !currentView) throw new Error('作品不存在，无法导出。');
-    if (persisted?.project.deletedAt !== undefined && !currentView) throw new Error('回收站作品默认不导出。');
+    if (persisted?.project.deletedAt !== undefined && !currentView && !options?.includeDeleted) {
+      throw new Error('回收站作品默认不导出。');
+    }
     if (persisted && currentView) {
       const currentIds = new Set(currentView.characters.map(character => character.id));
       const retainedDeleted = persisted.entities.filter(entity => entity.type === 'character' && !currentIds.has(entity.id));
@@ -548,6 +554,31 @@ export class BackupService {
       }
     });
     return { projectId: data.project.id };
+  }
+
+  /**
+   * 按原样 ID、时间戳与回收站状态恢复完整备份，用于本地磁盘与浏览器双向同步。
+   */
+  async restoreExactBackup(backup: ProjectBackupV1): Promise<{ projectId: string }> {
+    projectBackupSchema.parse(backup);
+    assertCounts(backup);
+    await assertReferences(backup.project);
+
+    const data = canonicalizeProjectData(backup.project);
+    const projectId = data.project.id;
+    const tables = PROJECT_DATA_TABLES.map(name => this.database.table(name));
+    await this.database.transaction('rw', tables, async () => {
+      for (const name of PROJECT_DATA_TABLES) {
+        const table = this.database.table(name);
+        if (name === 'projects') await table.delete(projectId);
+        else await table.where('projectId').equals(projectId).delete();
+      }
+      await this.database.projects.add(data.project);
+      for (const key of DATA_ARRAY_KEYS) {
+        if (data[key].length) await this.database.table(key).bulkAdd(data[key]);
+      }
+    });
+    return { projectId };
   }
 
   async downloadBackup(backup: ProjectBackupV1, prefix = ''): Promise<void> {
