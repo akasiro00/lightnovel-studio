@@ -1,0 +1,42 @@
+import { expect, it } from 'vitest';
+import { strFromU8, unzipSync } from 'fflate';
+import { makeProject } from '../database/fixtures';
+import { prepareBook, renderBook, epub, type PublicationOptions } from '../../src/services/publication';
+import { sha256Sync } from '../../src/database/hash';
+
+const options: PublicationOptions = { language: 'original', author: 'A & B', description: '', tags: '', toc: true, indent: false };
+it('publishes selected manuscript only, preserving volume order and escaping XHTML', () => {
+  const p = makeProject(3);
+  p.volumes.unshift({ ...p.volumes[0], id: 'pre', title: '序卷' });
+  p.chapters[2].volumeId = 'pre';
+  p.chapters[2].content = '花🌸 <灯> & 雨\n\n「你好」';
+  const book = prepareBook(p, { ...options, ids: ['chapter-1', 'chapter-3'] });
+  const text = renderBook(book, 'txt');
+  expect(text.indexOf('花🌸')).toBeLessThan(text.indexOf('正文1'));
+  expect(text).not.toContain('正文2');
+  expect(text).not.toContain(p.summary);
+  expect(renderBook(book, 'md')).toContain('## 序卷');
+  const bytes = epub(book);
+  expect([...bytes.slice(8, 10)]).toEqual([0, 0]);
+  const files = unzipSync(bytes);
+  expect(Object.keys(files)[0]).toBe('mimetype');
+  expect(strFromU8(files.mimetype)).toBe('application/epub+zip');
+  expect(strFromU8(files['EPUB/package.opf'])).toContain('A &amp; B');
+  expect(strFromU8(files['EPUB/nav.xhtml'])).toContain('c1.xhtml');
+  expect(strFromU8(files['EPUB/c1.xhtml'])).toContain('花🌸 &lt;灯&gt; &amp; 雨');
+});
+it('never substitutes the original for missing translations; checks drafts, scope, stale and latest revision', () => {
+  const p = makeProject(2);
+  const c = p.chapters[0];
+  const opts: PublicationOptions = { ...options, language: 'both', ids: [c.id], indent: true };
+  const ja = { projectId: p.id, chapterId: c.id, content: '雨だ。\n「はい」', revision: 2, contentHash: sha256Sync('雨だ。\n「はい」'), partial: false, source: { documentVersionId: 'v', quote: c.content } };
+  expect(prepareBook(p, opts, [{ ...ja, projectId: 'other' }]).errors.join()).toContain('缺少');
+  expect(prepareBook(p, opts, [ja], new Set([c.id])).errors.join()).toContain('未保存');
+  const book = prepareBook(p, opts, [ja, { ...ja, revision: 1, content: '旧' }]);
+  expect(renderBook(book, 'txt')).toContain('　雨だ。\n「はい」');
+  c.content += '改';
+  expect(prepareBook(p, opts, [ja]).warnings.join()).toContain('原文');
+  expect(prepareBook(p, { ...opts, ids: [] }).errors.length).toBeGreaterThan(0);
+  p.lang = 'ja';
+  expect(prepareBook(p, options).lang).toBe('ja');
+});

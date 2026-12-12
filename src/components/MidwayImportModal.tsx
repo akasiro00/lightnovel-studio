@@ -44,7 +44,7 @@ import {
   type ReverseAnalysisResult,
 } from '../services/manuscript-analysis-service';
 import { useAIActivity } from './AIActivity';
-import { useProjectSession } from '../store/ProjectStoreContext';
+import { useProjectSession, withSavedProject } from '../store/ProjectStoreContext';
 import CandidateBanner from './CandidateBanner';
 
 export interface MidwayImportModalProps {
@@ -214,7 +214,7 @@ export default function MidwayImportModal({
     });
 
     try {
-      const result = await analyzeProjectManuscript(targetProject, {
+      const result = await withSavedProject(session, targetProject.id, () => analyzeProjectManuscript(targetProject, {
         mergeMode: selectedMergeMode,
         reanalyzeSummarizedChapters: forceReanalyze,
         signal: release.signal,
@@ -226,7 +226,7 @@ export default function MidwayImportModal({
         onCandidateCheckpoint: candidateId => {
           setPartialCandidateId(candidateId);
         },
-      });
+      }));
       setAnalysisResult(result);
       setPartialCandidateId(result.candidateId);
     } catch (cause) {

@@ -21,6 +21,14 @@ export async function readLLMStream(
   let buffer = '', content = '', bytes = 0, reasoningChars = 0;
   let completed = false, result: Record<string, unknown> | undefined;
   let usage: Record<string, unknown> | undefined;
+  const mergeUsage = (next: Record<string, unknown>) => {
+    const merged = { ...usage, ...next };
+    for (const key of ['input_tokens_details', 'prompt_tokens_details', 'output_tokens_details', 'completion_tokens_details']) {
+      const a = usage?.[key], b = next[key];
+      if (a && b && typeof a === 'object' && typeof b === 'object') merged[key] = { ...a, ...b };
+    }
+    usage = merged;
+  };
   let finishReason: unknown;
   const handleEvent = (event: string) => {
     const data = event.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
@@ -43,11 +51,11 @@ export async function readLLMStream(
     }
     if (value.type === 'response.completed') {
       result = value.response;
-      if (value.response?.usage && typeof value.response.usage === 'object') usage = value.response.usage;
+      if (value.response?.usage && typeof value.response.usage === 'object') mergeUsage(value.response.usage);
       finishReason = value.response?.status;
       completed = true;
     }
-    if (value.usage && typeof value.usage === 'object') usage = value.usage;
+    if (value.usage && typeof value.usage === 'object') mergeUsage(value.usage);
     for (const choice of Array.isArray(value.choices) ? value.choices : []) {
       const reasoningChunk = typeof choice.delta?.reasoning_content === 'string'
         ? choice.delta.reasoning_content
@@ -83,7 +91,7 @@ export async function readLLMStream(
     if (buffer.trim()) handleEvent(buffer);
     if (!completed) throw new Error('流式连接在生成完成前断开，请重试；已收到的片段未作为完整结果保存');
     // 兼容只在 completed 给完整output或只发delta的服务。
-    if (result && Array.isArray(result.output) && result.output.length) return result;
+    if (result && Array.isArray(result.output) && result.output.length) return usage ? { ...result, usage } : result;
     return {
       status: 'completed', output_text: content,
       choices: [{ message: { content }, finish_reason: finishReason }],

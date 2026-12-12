@@ -1,11 +1,16 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Square } from 'lucide-react';
+import { setRequestPreview, setBillingTarget, type RequestPreview } from '../llm';
+import type { BillingTarget } from '../services/usage-ledger';
+import { estimateTokens } from '../services/context-builder';
+import CostEstimate from './CostEstimate';
 import { clearGenerationResults, setDefaultGenerationSignal, setGenerationProgressListener, type StreamProgressEvent } from '../llm';
 
 export type AIRelease = (() => void) & { signal: AbortSignal };
+export const WRITING_REVIEW_STATUS = '等待确认上下文';
 interface AIActivityValue {
   busy: boolean;
-  begin: (label?: string) => AIRelease | null;
+  begin: (label?: string, target?: BillingTarget) => AIRelease | null;
   stop: () => void;
   setStatus: (label: string) => void;
   signal?: AbortSignal;
@@ -16,6 +21,42 @@ const AIActivity = createContext<AIActivityValue>({
   stop: () => {},
   setStatus: () => {},
 });
+
+function OtherTaskPreview() {
+  const [pending, setPending] = useState<(RequestPreview & { finish: (ok: boolean) => void })>();
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    let cancel: (() => void) | undefined;
+    setRequestPreview(input => new Promise(resolve => {
+      if (cancel || input.signal?.aborted) return resolve(false);
+      const abort = () => finish(false);
+      const finish = (ok: boolean) => {
+        input.signal?.removeEventListener('abort', abort);
+        cancel = undefined; setPending(undefined); resolve(ok);
+      };
+      cancel = abort;
+      input.signal?.addEventListener('abort', abort, { once: true });
+      setPending({ ...input, finish });
+    }));
+    return () => { setRequestPreview(); cancel?.(); };
+  }, []);
+  useEffect(() => {
+    const node = dialog.current;
+    if (pending) node?.showModal();
+    return () => node?.close();
+  }, [pending]);
+  if (!pending) return null;
+  const input = estimateTokens(pending.prompt);
+  return <dialog ref={dialog} className="m-auto rounded-lg border bg-white p-4 text-sm text-stone-800 backdrop:bg-black/30" style={{ width: 'min(680px,94vw)' }}
+    onCancel={e => { e.preventDefault(); pending.finish(false); }} aria-label="模型请求预览">
+    <strong>发送前确认 · {pending.model || '未配置模型'}</strong>
+    <p className="mt-2 text-xs">1 次请求 · 预计输入 {input} / 输出上限 {pending.maxTokens} tokens</p>
+    <CostEstimate input={input} output={pending.maxTokens} prices={pending.prices}/>
+    <pre className="my-3 max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words border-y py-3 text-xs leading-relaxed">{pending.prompt}</pre>
+    <div className="flex justify-end gap-3"><button className="btn-ghost" onClick={() => pending.finish(false)}>取消</button>
+      <button className="btn-primary" disabled={!pending.model} onClick={() => pending.finish(true)}>确认发送</button></div>
+  </dialog>;
+}
 
 export function AIActivityProvider({ children }: { children: React.ReactNode }) {
   const [busy, setBusy] = useState(false);
@@ -31,12 +72,13 @@ export function AIActivityProvider({ children }: { children: React.ReactNode }) 
     return () => window.clearInterval(timer);
   }, [busy]);
 
-  const begin = (label?: string) => {
+  const begin = (label?: string, target?: BillingTarget) => {
     if (running.current) return null;
     const current = new AbortController();
     clearGenerationResults();
     controller.current = current;
     setDefaultGenerationSignal(current.signal);
+    setBillingTarget(target);
     setStatusLabel(label?.trim() || 'AI 正在生成');
     setElapsedSec(0);
     setProgress({ phase: 'waiting', chars: 0, reasoningChars: 0 });
@@ -71,8 +113,9 @@ export function AIActivityProvider({ children }: { children: React.ReactNode }) 
       : '正在等待模型首字响应…';
 
   return <AIActivity.Provider value={{ busy, begin, stop, setStatus, signal: controller.current?.signal }}>
+    <OtherTaskPreview/>
     {children}
-    {busy && <div role="status" style={{
+    {busy && statusLabel !== WRITING_REVIEW_STATUS && <div role="status" style={{
       position: 'fixed', right: 20, bottom: 20, zIndex: 1000, maxWidth: 380,
       background: '#fff', border: '1px solid #fecdd3', borderRadius: 12, padding: '12px 14px',
       boxShadow: '0 8px 24px rgba(28,25,23,.14)', color: '#1c1917',

@@ -9,8 +9,8 @@ import type {
   StoryEntity,
 } from '../v2-types';
 import { CURRENT_SCHEMA_VERSION, db, PROJECT_DATA_TABLES, type LightNovelStudioDatabase } from '../database/db';
-import { hashProjectView, sha256 } from '../database/hash';
-import { projectBackupSchema } from '../database/schemas';
+import { hashProjectView, sha256, sha256Sync } from '../database/hash';
+import { editionPayloadSchema, projectBackupSchema } from '../database/schemas';
 import { splitParagraphs } from '../database/paragraphs';
 import { projectViewToRows, rowsToProjectView } from '../database/view-mapper';
 
@@ -19,13 +19,14 @@ export type BackupDownload = (filename: string, contents: string) => void | Prom
 export interface ImportBackupOptions {
   mode: 'copy' | 'overwrite';
   targetProjectId?: string;
+  copyTitle?: string;
 }
 
 const DATA_ARRAY_KEYS = [
   'volumes', 'chapters', 'scenes', 'entities', 'documentVersions', 'canonFacts',
   'storyEvents', 'characterStates', 'characterKnowledge', 'relationships',
   'relationshipEvents', 'plotThreads', 'memorySources', 'aiCandidates',
-  'memoryProposals', 'memoryConflicts',
+  'memoryProposals', 'memoryConflicts', 'editionRevisions',
 ] as const satisfies readonly (Exclude<keyof ProjectData, 'project'>)[];
 
 function defaultDownload(filename: string, contents: string): void {
@@ -124,6 +125,16 @@ function assertCounts(backup: ProjectBackupV1): void {
   }
 }
 
+function compatibleBackup(input: ProjectBackupV1): ProjectBackupV1 {
+  if (input.schemaVersion > CURRENT_SCHEMA_VERSION) throw new Error('备份数据库版本高于当前支持版本。');
+  if (input.project.editionRevisions) return input;
+  if (input.schemaVersion >= 4 || 'editionRevisions' in input.counts) throw new Error('备份缺少译稿修订表。');
+  const project = { ...input.project, editionRevisions: [] };
+  return { ...input, project, counts: { ...input.counts, editionRevisions: 0 },
+    checksum: input.checksum && input.checksum.value === sha256Sync(JSON.stringify(input.project))
+      ? { algorithm: 'SHA-256', value: sha256Sync(JSON.stringify(project)) } : input.checksum };
+}
+
 function assertUniqueIds(data: ProjectData): void {
   const seen = new Set<string>();
   const ids = [data.project.id, ...DATA_ARRAY_KEYS.flatMap(key => data[key].map(row => row.id))];
@@ -150,6 +161,13 @@ async function assertReferences(data: ProjectData): Promise<void> {
   const chapters = new Set(data.chapters.map(row => row.id));
   const scenes = new Set(data.scenes.map(row => row.id));
   const entities = new Set(data.entities.map(row => row.id));
+  const people = new Set(data.entities.filter(e => e.type === 'character').map(e => e.id));
+  for (const entity of data.entities) {
+    if (entity.type !== 'character' || !entity.profile) continue;
+    for (const rule of (entity as CharacterEntityRecord).profile.addressRules ?? []) {
+      requireReference(people.has(rule.targetId) && rule.targetId !== entity.id, '角色称呼引用无效。');
+    }
+  }
   const versions = new Map(data.documentVersions.map(row => [row.id, row]));
   const historicalChapterIds = new Set([
     ...chapters,
@@ -187,7 +205,25 @@ async function assertReferences(data: ProjectData): Promise<void> {
     requireReference(!row.parentVersionId || versions.has(row.parentVersionId), `版本 ${row.id} 的父版本不存在。`);
     requireReference(!row.sourceCandidateId || candidates.has(row.sourceCandidateId), `版本 ${row.id} 的候选来源不存在。`);
   });
-  data.chapters.forEach(row => requireReference(!row.currentVersionId || versions.has(row.currentVersionId), `章节 ${row.id} 的当前版本不存在。`));
+  data.chapters.forEach(row => requireReference(!row.currentVersionId || versions.get(row.currentVersionId)?.chapterId === row.id, `章节 ${row.id} 的当前版本不存在或不匹配。`));
+  const editions = new Map(data.editionRevisions.map(row => [row.id, row]));
+  const revisionKeys = new Set<string>();
+  for (const row of data.editionRevisions) {
+    const source = row.source;
+    const original = versions.get(source.documentVersionId);
+    const key = `${row.chapterId}:${row.revision}`;
+    requireReference(!revisionKeys.has(key), '译稿修订编号重复。');
+    revisionKeys.add(key);
+    requireReference(original?.chapterId === row.chapterId && source.chapterId === row.chapterId
+      && source.endOffset <= original.content.length && source.quote.trim().length > 0
+      && original.content.slice(source.startOffset, source.endOffset) === source.quote
+      && original.content.slice(0, source.startOffset).split('\n').length - 1 === source.paragraphIndex
+      && sha256Sync(source.quote) === source.quoteHash && sha256Sync(original.content) === original.contentHash, '译稿原文锚点不匹配。');
+    const parent = row.parentId ? editions.get(row.parentId) : undefined;
+    requireReference(row.revision === 1 ? !row.parentId : parent?.chapterId === row.chapterId && parent.revision === row.revision - 1, '译稿父修订无效。');
+    requireReference(row.targetStart < row.targetEnd && row.targetEnd <= row.content.length && sha256Sync(row.content) === row.contentHash, '译稿内容或范围无效。');
+    requireReference(!row.candidateId || data.aiCandidates.some(c => c.id === row.candidateId && c.targetType === 'edition' && c.targetId === row.chapterId && c.status === 'accepted'), '译稿候选引用无效。');
+  }
 
   data.canonFacts.forEach(row => {
     requireReference(entities.has(row.subjectEntityId), `事实 ${row.id} 的主体实体不存在。`);
@@ -229,6 +265,7 @@ async function assertReferences(data: ProjectData): Promise<void> {
     requireReference(!row.introducedInSceneId || historicalSceneIds.has(row.introducedInSceneId), `剧情线 ${row.id} 的引入场景不存在。`);
     [...row.sourceIds, ...row.payoffSourceIds].forEach(value => requireReference(sources.has(value), `剧情线 ${row.id} 的来源不存在。`));
   });
+  const paragraphCache = new Map<string, ReturnType<typeof splitParagraphs>>();
   data.memorySources.forEach(row => {
     const version = versions.get(row.documentVersionId);
     requireReference(version, `来源 ${row.id} 的正文版本不存在。`);
@@ -236,11 +273,13 @@ async function assertReferences(data: ProjectData): Promise<void> {
       && row.anchor.chapterId === row.chapterId && row.anchor.paragraphIndex === row.paragraphIndex,
     `来源 ${row.id} 的冗余索引字段不一致。`);
     requireReference(version.chapterId === row.chapterId, `来源 ${row.id} 的章节与正文版本不一致。`);
-    requireReference(row.anchor.sceneId === row.sceneId, `来源 ${row.id} 的场景冗余字段不一致。`);
+    requireReference(row.anchor.sceneId === row.sceneId && row.sceneId === version.sceneId, `来源 ${row.id} 的场景冗余字段不一致。`);
     requireReference(knownRecordIds.has(row.recordId), `来源 ${row.id} 指向的记忆记录不存在。`);
     requireReference(version.content.slice(row.anchor.startOffset, row.anchor.endOffset) === row.anchor.quote,
       `来源 ${row.id} 的原文位置不匹配。`);
-    const paragraph = splitParagraphs(version.content)[row.paragraphIndex];
+    const paragraphs = paragraphCache.get(version.id) ?? splitParagraphs(version.content);
+    paragraphCache.set(version.id, paragraphs);
+    const paragraph = paragraphs[row.paragraphIndex];
     requireReference(!!paragraph && row.anchor.startOffset >= paragraph.start && row.anchor.endOffset <= paragraph.end,
       `来源 ${row.id} 的段落序号与正文偏移不匹配。`);
   });
@@ -255,6 +294,23 @@ async function assertReferences(data: ProjectData): Promise<void> {
     row.conflictingRecordIds.forEach(value => requireReference(knownRecordIds.has(value), `冲突 ${row.id} 的冲突记录不存在。`));
   });
   data.aiCandidates.forEach(row => {
+    if (row.targetType === 'edition') {
+      const { base, replacement, mode } = editionPayloadSchema.parse(row.payload);
+      const { source, range } = base;
+      const original = versions.get(source.documentVersionId);
+      const target = base.targetId ? editions.get(base.targetId) : undefined;
+      const length = target?.content.length ?? 0;
+      requireReference(base.projectId === projectId && base.chapterId === row.targetId && source.chapterId === row.targetId
+        && original?.chapterId === base.chapterId && source.documentVersionId === row.baseVersionId
+        && base.sourceHash === original.contentHash && base.sourceHash === row.baseContentHash && base.projectHash === row.baseProjectHash
+        && source.endOffset <= original.content.length && original.content.slice(source.startOffset, source.endOffset) === source.quote
+        && source.quote.trim() && sha256Sync(source.quote) === source.quoteHash
+        && original.content.slice(0, source.startOffset).split('\n').length - 1 === source.paragraphIndex, '译稿候选来源不匹配。');
+      requireReference((!base.targetId || target?.chapterId === base.chapterId) && base.targetHash === (target?.contentHash ?? sha256Sync(''))
+        && range.start <= range.end && range.end <= length && replacement.trim()
+        && (base.partial ? !!target && range.start < range.end : range.start === 0 && range.end === length && source.quote === original.content)
+        && row.taskType === (mode === 'proofread' ? 'jp_proofread' : 'jp_translation'), '译稿候选目标不匹配。');
+    }
     requireReference(!row.acceptedVersionId || versions.has(row.acceptedVersionId), `候选 ${row.id} 的接受版本不存在。`);
     requireReference(!row.baseVersionId || versions.has(row.baseVersionId), `候选 ${row.id} 的基准版本不存在。`);
     if (row.targetType === 'chapter' && row.targetId) {
@@ -314,7 +370,7 @@ async function collectProjectData(database: LightNovelStudioDatabase, projectId:
   const [
     volumes, chapters, scenes, entities, documentVersions, canonFacts, storyEvents,
     characterStates, characterKnowledge, relationships, relationshipEvents, plotThreads,
-    memorySources, aiCandidates, memoryProposals, memoryConflicts,
+    memorySources, aiCandidates, memoryProposals, memoryConflicts, editionRevisions,
   ] = await Promise.all([
     database.volumes.where('projectId').equals(projectId).toArray(),
     database.chapters.where('projectId').equals(projectId).toArray(),
@@ -332,11 +388,12 @@ async function collectProjectData(database: LightNovelStudioDatabase, projectId:
     database.aiCandidates.where('projectId').equals(projectId).toArray(),
     database.memoryProposals.where('projectId').equals(projectId).toArray(),
     database.memoryConflicts.where('projectId').equals(projectId).toArray(),
+    database.editionRevisions.where('projectId').equals(projectId).toArray(),
   ]);
   return canonicalizeProjectData({
     project, volumes, chapters, scenes, entities, documentVersions, canonFacts, storyEvents,
     characterStates, characterKnowledge, relationships, relationshipEvents, plotThreads,
-    memorySources, aiCandidates, memoryProposals, memoryConflicts,
+    memorySources, aiCandidates, memoryProposals, memoryConflicts, editionRevisions,
   });
 }
 
@@ -410,6 +467,7 @@ async function overlayCurrentView(data: ProjectData | undefined, currentView: Pr
     aiCandidates: data?.aiCandidates ?? [],
     memoryProposals: data?.memoryProposals ?? [],
     memoryConflicts: data?.memoryConflicts ?? [],
+    editionRevisions: data?.editionRevisions ?? [],
   };
   result.project.statistics.characterCount = allEntities.filter(entity => entity.type === 'character').length;
   result.project.aggregateHash = await hashProjectView(rowsToProjectView({
@@ -437,7 +495,8 @@ export class BackupService {
     let persisted: ProjectData | undefined;
     const warnings: string[] = [];
     try {
-      persisted = await collectProjectData(this.database, projectId);
+      persisted = await this.database.transaction('r', PROJECT_DATA_TABLES.map(name => this.database.table(name)),
+        () => collectProjectData(this.database, projectId));
     } catch (error) {
       if (!currentView) throw error;
       warnings.push('数据库不可读：该应急备份仅包含当前内存作品，不包含历史版本与记忆。');
@@ -497,7 +556,7 @@ export class BackupService {
     // checksum 的协议明确基于 JSON.parse 后保留的原始键序；Zod 只做校验，
     // 不能用它按 schema 重建后的对象复算，否则合法的浏览器导出会误报。
     projectBackupSchema.parse(json);
-    const backup = json as ProjectBackupV1;
+    const backup = compatibleBackup(json as ProjectBackupV1);
     if (backup.schemaVersion > CURRENT_SCHEMA_VERSION) {
       throw new Error(`备份数据库版本 ${backup.schemaVersion} 高于当前支持版本 ${CURRENT_SCHEMA_VERSION}。`);
     }
@@ -513,6 +572,7 @@ export class BackupService {
 
   async importBackup(backup: ProjectBackupV1, options: ImportBackupOptions): Promise<{ projectId: string }> {
     projectBackupSchema.parse(backup);
+    backup = compatibleBackup(backup);
     assertCounts(backup);
     await assertReferences(backup.project);
     if (options.mode === 'overwrite' && !options.targetProjectId) {
@@ -525,6 +585,7 @@ export class BackupService {
     }
 
     const data = remapProjectData(backup.project, options.mode === 'overwrite' ? options.targetProjectId : undefined);
+    if (options.mode === 'copy' && options.copyTitle) data.project.title = options.copyTitle;
     data.project.deletedAt = undefined;
     data.project.updatedAt = Date.now();
     const characterEntities = data.entities.filter((entity): entity is CharacterEntityRecord => (
@@ -537,6 +598,14 @@ export class BackupService {
       scenes: data.scenes,
       entities: characterEntities,
     }));
+    for (const c of data.aiCandidates) {
+      if (c.targetType !== 'edition' || c.status !== 'pending') continue;
+      if (c.baseProjectHash !== backup.project.project.aggregateHash) { c.status = 'stale'; continue; }
+      const payload = editionPayloadSchema.parse(c.payload);
+      payload.base.projectHash = data.project.aggregateHash;
+      c.baseProjectHash = data.project.aggregateHash;
+      c.payload = payload;
+    }
     await assertReferences(data);
 
     const tables = PROJECT_DATA_TABLES.map(name => this.database.table(name));
@@ -559,15 +628,22 @@ export class BackupService {
   /**
    * 按原样 ID、时间戳与回收站状态恢复完整备份，用于本地磁盘与浏览器双向同步。
    */
-  async restoreExactBackup(backup: ProjectBackupV1): Promise<{ projectId: string }> {
+  async restoreExactBackup(backup: ProjectBackupV1, guard?: { expectedLocal?: string; diskChecksum?: string }): Promise<{ projectId: string }> {
     projectBackupSchema.parse(backup);
+    backup = compatibleBackup(backup);
     assertCounts(backup);
     await assertReferences(backup.project);
 
     const data = canonicalizeProjectData(backup.project);
     const projectId = data.project.id;
     const tables = PROJECT_DATA_TABLES.map(name => this.database.table(name));
-    await this.database.transaction('rw', tables, async () => {
+    await this.database.transaction('rw', [...tables, this.database.syncBases], async () => {
+      if (guard) {
+        const current = await collectProjectData(this.database, projectId);
+        const fingerprint = current && sha256Sync(JSON.stringify(current));
+        if (fingerprint !== guard.expectedLocal) throw new Error('同步时浏览器稿件发生变化，已阻止覆盖。');
+        if (guard.diskChecksum) await this.database.syncBases.put({ projectId, checksum: guard.diskChecksum, localChecksum: sha256Sync(JSON.stringify(data)) });
+      }
       for (const name of PROJECT_DATA_TABLES) {
         const table = this.database.table(name);
         if (name === 'projects') await table.delete(projectId);

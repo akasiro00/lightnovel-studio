@@ -1,4 +1,4 @@
-export type View = 'workshop' | 'chat' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'prompts' | 'memory' | 'candidates' | 'context' | 'settings';
+export type View = 'workshop' | 'chat' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'prompts' | 'memory' | 'candidates' | 'context' | 'settings' | 'edition' | 'publish' | 'health';
 export type Lang = 'zh' | 'ja';
 export type WritingMode = 'bunko' | 'web';
 
@@ -35,7 +35,33 @@ export interface CharacterVersion {
   speech: string;
 }
 
+export type CharacterTrait = 'personalityKeywords' | 'publicFace' | 'privateFace' | 'goal' | 'weaknesses' | 'arc' | 'habits' | 'speech';
+
+export type SpeechOccasion = 'general' | 'public' | 'private';
+
+export interface CharacterVoice {
+  enabled: boolean;
+  pronoun: string;
+  register: 'casual' | 'polite' | 'adaptive';
+  style: string;
+  phrase: string;
+  trigger: string;
+  frequency: 'off' | 'rare' | 'occasional';
+}
+
+export interface AddressRule {
+  targetId: string;
+  timelineId: string;
+  from: number;
+  address: string;
+  occasion?: SpeechOccasion;
+}
+
 export interface Character {
+  archetype?: { id: string; voiceId: string; revision: number };
+  lockedTraits?: CharacterTrait[];
+  addressRules?: AddressRule[];
+  voice?: CharacterVoice;
   id: string;
   name: string;
   role: '主角' | '女主' | '反派' | '配角' | '其他';
@@ -134,7 +160,19 @@ export interface WorldBuilding {
   notes: string;
 }
 
+export interface GlossaryTerm {
+  source: string;
+  japanese: string;
+  reading: string;
+  aliases: string[];
+  category: 'person' | 'place' | 'other';
+  locked: boolean;
+  fromChapter: number;
+}
+
 export interface Project {
+  glossary?: GlossaryTerm[];
+  writingSamples?: Partial<Record<Lang, string>>;
   id: string;
   title: string;
   genre: string;

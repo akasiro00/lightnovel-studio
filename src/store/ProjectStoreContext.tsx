@@ -4,7 +4,7 @@ import type { Project } from '../types';
 export interface ProjectSession {
   saveNow(): Promise<void>;
   reload(): Promise<void>;
-  runExclusive<T>(work: () => Promise<T>): Promise<T>;
+  runExclusive<T>(work: () => Promise<T>, options?: { alreadySyncing?: boolean }): Promise<T>;
   getCurrent(): Project | null;
   onError(error: unknown): void;
 }
@@ -19,4 +19,14 @@ export function useProjectSession(): ProjectSession {
   const session = useContext(ProjectSessionContext);
   if (!session) throw new Error('作品会话尚未初始化。');
   return session;
+}
+
+export function withSavedProject<T>(session: ProjectSession, projectId: string, work: () => Promise<T>) {
+  return session.runExclusive(async () => {
+    await session.saveNow();
+    if (session.getCurrent()?.id !== projectId) throw new Error('当前作品已切换');
+    const result = await work();
+    await session.reload();
+    return result;
+  });
 }

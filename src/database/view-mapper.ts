@@ -115,7 +115,7 @@ export async function projectViewToRows(project: Project, now = Date.now()): Pro
   return {
     project: {
       id: project.id,
-      schemaVersion: 3,
+      schemaVersion: 4,
       title: project.title,
       genre: project.genre,
       lang: project.lang,
@@ -130,6 +130,8 @@ export async function projectViewToRows(project: Project, now = Date.now()): Pro
         ...(project.writingMode === undefined ? {} : { writingMode: project.writingMode }),
         ...(project.chapterTargetLength === undefined ? {} : { chapterTargetLength: project.chapterTargetLength }),
         ...(project.webSerial === undefined ? {} : { webSerial: structuredClone(project.webSerial) }),
+        ...(project.glossary ? { glossary: structuredClone(project.glossary) } : {}),
+        ...(project.writingSamples ? { writingSamples: structuredClone(project.writingSamples) } : {}),
       },
       world: structuredClone(project.world),
       metadata: {},
@@ -242,6 +244,8 @@ export function rowsToProjectView(rows: AggregateRows): Project {
     ...(record.planning.writingMode === undefined ? {} : { writingMode: record.planning.writingMode }),
     ...(record.planning.chapterTargetLength === undefined ? {} : { chapterTargetLength: record.planning.chapterTargetLength }),
     ...(record.planning.webSerial === undefined ? {} : { webSerial: structuredClone(record.planning.webSerial) }),
+    ...(record.planning.glossary ? { glossary: structuredClone(record.planning.glossary) } : {}),
+    ...(record.planning.writingSamples ? { writingSamples: structuredClone(record.planning.writingSamples) } : {}),
     world: structuredClone(record.world),
     characters,
     chapters,

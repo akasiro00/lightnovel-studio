@@ -1,5 +1,6 @@
 export type Provider = 'gemini' | 'claude' | 'openai' | 'custom';
 export type APIFormat = 'chat-completions' | 'responses';
+export type CacheMode = 'auto' | 'standard' | 'advanced' | 'off';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
 export interface LLMConfig {
@@ -10,6 +11,9 @@ export interface LLMConfig {
   apiFormat?: APIFormat;
   reasoningEffort?: ReasoningEffort;
   temperature?: number;
+  cacheMode?: CacheMode;
+  cacheRetention?: '24h';
+  prices?: import('./services/llm-usage.ts').TokenPrices;
 }
 
 export type LLMModuleKey = 'writing' | 'review' | 'deai' | 'planning' | 'memory' | 'chat' | 'analysis';
@@ -50,6 +54,8 @@ export interface LLMChatMessage {
   content: string;
 }
 export interface GenerationInput {
+  cacheKey?: string;
+  cacheControl?: boolean;
   prompt?: string;
   systemPrompt?: string;
   messages?: LLMChatMessage[];
@@ -119,6 +125,10 @@ export function buildLLMRequest(config: LLMConfig, operation: LLMOperation, inpu
     }
   }
   const apiFormat = getAPIFormat(config);
+  if (config.cacheMode !== undefined && !['auto', 'standard', 'advanced', 'off'].includes(config.cacheMode)) throw new Error('无效的缓存模式');
+  if (config.cacheRetention !== undefined && config.cacheRetention !== '24h') throw new Error('无效的缓存期限');
+  if (input?.cacheKey !== undefined && (typeof input.cacheKey !== 'string' || !/^[0-9a-f]{64}$/.test(input.cacheKey))) throw new Error('无效的缓存标识');
+  if (input?.cacheControl !== undefined && typeof input.cacheControl !== 'boolean') throw new Error('无效的缓存参数');
   if (!['chat-completions', 'responses'].includes(apiFormat)) throw new Error('不支持的 API 协议');
   if (operation === 'generate') {
     if (config.reasoningEffort !== undefined && (!isOpenAICompatible(config.provider)
@@ -190,6 +200,7 @@ export function buildLLMRequest(config: LLMConfig, operation: LLMOperation, inpu
       };
       if (config.provider === 'claude') {
         payload.max_tokens = maxTokens;
+        if (config.cacheMode === 'advanced' && input.cacheControl) payload.cache_control = { type: 'ephemeral' };
         if (cleanSystem) payload.system = cleanSystem;
       } else {
         if (config.provider === 'openai' || /^(gpt-[56]|o\d)/.test(config.model)) payload.max_completion_tokens = maxTokens;
@@ -199,6 +210,10 @@ export function buildLLMRequest(config: LLMConfig, operation: LLMOperation, inpu
     }
     if (config.provider !== 'gemini' && config.temperature !== undefined) payload.temperature = config.temperature;
     if (isOpenAICompatible(config.provider)) {
+      if (input.cacheKey && (config.cacheMode === 'advanced' || (config.provider === 'openai' && (config.cacheMode ?? 'auto') === 'auto'))) {
+        payload.prompt_cache_key = input.cacheKey;
+        if (config.cacheMode === 'advanced' && config.cacheRetention === '24h') payload.prompt_cache_retention = '24h';
+      }
       payload.stream = true;
       if (apiFormat === 'chat-completions') payload.stream_options = { include_usage: true };
     }

@@ -1,4 +1,5 @@
 import { db } from '../database/db';
+import { sumUsage } from './llm-usage';
 import type { AICandidate, CandidateStatus, Project, ProposedRecordType, SourceAnchor } from '../v2-types';
 import type { LLMResult } from '../llm';
 import { manuscriptService } from './manuscript-service';
@@ -118,6 +119,7 @@ function candidateContent(candidate: AICandidate): string | undefined {
 
 export class CandidateService {
   async create(input: CreateCandidateInput): Promise<AICandidate> {
+    if (input.targetType === 'edition') throw new Error('日文稿候选须通过双语对照创建');
     const project = await db.projects.get(input.projectId);
     if (!project || project.deletedAt !== undefined) throw new Error('候选所属作品不存在');
     let payload: unknown;
@@ -153,6 +155,7 @@ export class CandidateService {
         const scene = await db.scenes.get(input.targetId);
         if (!scene || scene.projectId !== input.projectId) throw new Error('目标场景不存在或属于其他作品');
         baseProjectHash ??= project.aggregateHash;
+        if (baseProjectHash !== project.aggregateHash) throw new Error('生成期间场景或作品已变化');
       }
       if (input.targetType === 'memory' && input.targetId) {
         const [chapter, version] = await Promise.all([db.chapters.get(input.targetId), db.documentVersions.get(input.targetId)]);
@@ -190,11 +193,8 @@ export class CandidateService {
       await db.aiCandidates.update(candidate.id, { status: 'stale', updatedAt: now() });
       throw new Error('作品已发生变化，规划候选已过期');
     }
-    const merge = (left?: number, right?: number) => left === undefined ? right : right === undefined ? left : left + right;
-    const inputTokens = merge(candidate.usage?.inputTokens, telemetry.usage?.inputTokens);
-    const outputTokens = merge(candidate.usage?.outputTokens, telemetry.usage?.outputTokens);
     const updated = { ...candidate, payload, modelInfo: telemetry.modelInfo ?? candidate.modelInfo,
-      usage: inputTokens === undefined && outputTokens === undefined ? undefined : { inputTokens, outputTokens }, updatedAt: now() };
+      usage: telemetry.usage || telemetry.modelInfo ? sumUsage([candidate.usage, telemetry.usage]) : candidate.usage, updatedAt: now() };
     await db.aiCandidates.put(updated);
     return updated;
   }
@@ -218,6 +218,7 @@ export class CandidateService {
 
   async accept(candidateId: string): Promise<AICandidate> {
     const candidate = await this.requirePending(candidateId);
+    if (candidate.targetType === 'edition') throw new Error('请在双语对照中逐项审核译稿');
     if (candidate.targetType === 'chapter') {
       if (!candidate.targetId) throw new Error('候选缺少目标章节');
       const content = candidateContent(candidate);
@@ -347,6 +348,8 @@ export class CandidateService {
         invalidEntries.push({ candidateId, reason: '候选不存在' });
       } else if (record.projectId !== projectId) {
         invalidEntries.push({ candidateId, taskType: record.taskType, reason: '候选不属于当前作品' });
+      } else if (record.targetType === 'edition' || record.taskType === 'jp_original_review') {
+        invalidEntries.push({ candidateId, taskType: record.taskType, reason: '日文审校与译稿必须逐项审核' });
       } else {
         validRecords.push(record);
       }

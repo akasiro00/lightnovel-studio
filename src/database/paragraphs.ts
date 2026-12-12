@@ -1,15 +1,12 @@
 import type { DerivedParagraph } from '../v2-types';
 
+// Memory anchors number non-empty runs, but offsets always refer to the unmodified UTF-16 source.
 export function splitParagraphs(content: string): DerivedParagraph[] {
   const paragraphs: DerivedParagraph[] = [];
-  let start = 0;
-  let index = 0;
-  for (let cursor = 0; cursor <= content.length; cursor += 1) {
-    if (cursor !== content.length && content[cursor] !== '\n') continue;
-    const end = cursor > start && content[cursor - 1] === '\r' ? cursor - 1 : cursor;
-    paragraphs.push({ index, start, end, text: content.slice(start, end) });
-    index += 1;
-    start = cursor + 1;
+  for (const match of content.matchAll(/[^\r\n]+/g)) {
+    const start = match.index ?? 0;
+    const text = match[0];
+    paragraphs.push({ index: paragraphs.length, start, end: start + text.length, text });
   }
   return paragraphs;
 }

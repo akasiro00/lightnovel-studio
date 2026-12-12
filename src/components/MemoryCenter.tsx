@@ -5,9 +5,10 @@ import {
 import type { DocumentVersion, EntityType, MemoryProposal, PlotThread, ProposedRecordType, SourceExcerpt, StoryEntity, StoryTime } from '../v2-types';
 import { memoryService, type AuditFindingInput, type KnowledgeAtTimeResult, type MemoryCenterSnapshot } from '../services/memory-service';
 import { retrievalService } from '../services/retrieval-service';
-import { useProjectSession } from '../store/ProjectStoreContext';
+import { useProjectSession, withSavedProject } from '../store/ProjectStoreContext';
 import SourceViewer from './SourceViewer';
 import { useAIActivity } from './AIActivity';
+import { usePresetDisplay } from './PresetDisplay';
 import { taskRunner } from '../services/task-runner';
 import ModuleModelPicker from './ModuleModelPicker';
 import MemoryTimelineViews, { type MemoryContentTab } from './MemoryTimelineViews';
@@ -62,6 +63,10 @@ function JsonBlock({ value }: { value: unknown }) {
 export default function MemoryCenter({
   projectId, initialTab = 'entities', onNavigateSource, onNavigateCandidates,
 }: MemoryCenterProps) {
+  const { label } = usePresetDisplay();
+  const recordLabel = (type: ProposedRecordType) => label(RECORD_TYPE_LABELS[type], {
+    canon_fact: '確定事項', story_event: '出来事', character_state: '人物の状態', character_knowledge: '人物の認識', relationship: '人物関係', plot_thread: '伏線',
+  }[type]);
   const session = useProjectSession();
   const activity = useAIActivity();
   const [snapshot, setSnapshot] = useState(emptySnapshot);
@@ -326,7 +331,7 @@ export default function MemoryCenter({
       const pendingIds = pending.map(item => item.id);
       const conflictSet = new Set(pending.flatMap(item => item.conflictIds));
       const sourceSet = new Set(pending.flatMap(item => item.sourceIds));
-      const result = await taskRunner.run('memory_audit', {
+      const result = await withSavedProject(session, projectId, () => taskRunner.run('memory_audit', {
         proposals: pending.map(item => ({
           type: item.proposedRecordType,
           risk: item.risk,
@@ -334,12 +339,13 @@ export default function MemoryCenter({
         })),
         conflicts: snapshot.conflicts.filter(c => conflictSet.has(c.id)),
         sources: snapshot.sources.filter(s => sourceSet.has(s.id)).map(s => ({ id: s.id, quote: s.anchor.quote })),
-      }, { projectId, signal: release.signal }, { targetType: 'memory' });
+      }, { projectId, signal: release.signal }, { targetType: 'memory' }));
       const findings = (result.output as { findings?: AuditFindingInput[] }).findings ?? [];
       if (findings.length > 0) {
         const nextSnapshot = await session.runExclusive(async () => {
           await session.saveNow();
           await memoryService.applyAuditFindings(projectId, pendingIds, findings);
+          await session.reload();
           return memoryService.getSnapshot(projectId);
         });
         setSnapshot(nextSnapshot);
@@ -356,13 +362,13 @@ export default function MemoryCenter({
   const extractMemory = async () => {
     const version = versions.find(item => item.id === extractVersionId);
     if (!version) { setError('请先选择一个不可变正文版本'); return; }
-    const release = activity.begin();
+    const release = activity.begin(undefined, { chapterId: version.chapterId, volumeId: version.volumeId });
     if (!release) return;
     setBusy(true); setError(''); setNotice(''); setNoticeHasCandidates(false);
     try {
       await session.saveNow();
       const openThreads = snapshot.threads
-        .filter(t => t.status === 'open' || t.status === 'developing')
+        .filter(t => t.milestone !== 'planned' && (t.status === 'open' || t.status === 'developing'))
         .slice(-40)
         .map(t => ({
           id: t.id,
@@ -379,7 +385,7 @@ export default function MemoryCenter({
           relationType: r.relationType,
           currentStage: r.currentStage,
         }));
-      const result = await taskRunner.run('memory_extract', {
+      const result = await withSavedProject(session, projectId, () => taskRunner.run('memory_extract', {
         documentVersionId: version.id,
         chapterId: version.chapterId,
         chapterNumber: chapterNumbers.get(version.chapterId)?.number,
@@ -390,7 +396,7 @@ export default function MemoryCenter({
         })),
         ...(openThreads.length ? { openThreads } : {}),
         ...(activeRelationships.length ? { activeRelationships } : {}),
-      }, { projectId, signal: release.signal }, { targetType: 'memory', targetId: version.id, baseVersionId: version.id });
+      }, { projectId, signal: release.signal }, { targetType: 'memory', targetId: version.id, baseVersionId: version.id }));
       const warningText = result.warnings.length ? `（${result.warnings.join('；')}）` : '';
       setNotice(`提取候选已保存（${(result.output as { proposals: unknown[] }).proposals.length} 条）${warningText}，请到候选审核中确认后进入记忆提案审核。`);
       setNoticeHasCandidates(true);
@@ -507,7 +513,7 @@ export default function MemoryCenter({
           </form>
           <ModuleModelPicker moduleKey="memory" compact />
           <select aria-label="AI 记忆提取版本" value={extractVersionId} onChange={event => setExtractVersionId(event.target.value)} className="field-input text-xs max-w-56">
-            <option value="">选择正文版本</option>{versions.map(version => <option key={version.id} value={version.id}>{formatVersionOptionLabel(version, chapterNumbers)}</option>)}
+            <option value="">{label('选择正文版本', '本文の版を選択')}</option>{versions.map(version => <option key={version.id} value={version.id}>{formatVersionOptionLabel(version, chapterNumbers)}</option>)}
           </select>
           <button type="button" disabled={loading || busy || !extractVersionId} onClick={() => void extractMemory()} className="btn-primary text-xs"><Sparkles size={13} /> AI 提取</button>
           <button type="button" disabled={loading || busy} onClick={() => setShowBatchModal(true)} className="btn-ghost text-xs"><Layers size={13} /> 批量提取</button>
@@ -592,11 +598,11 @@ export default function MemoryCenter({
                       onChange={event => setProposalStatusFilter(event.target.value as 'pending' | 'all' | 'accepted' | 'rejected' | 'invalid')}
                       className="field-input text-xs py-1.5"
                     >
-                      <option value="pending">待审核</option>
-                      <option value="all">全部状态</option>
-                      <option value="accepted">已接受</option>
-                      <option value="rejected">已拒绝</option>
-                      <option value="invalid">无效</option>
+                      <option value="pending">{label('待审核', '確認待ち')}</option>
+                      <option value="all">{label('全部状态', 'すべて')}</option>
+                      <option value="accepted">{label('已接受', '採用済み')}</option>
+                      <option value="rejected">{label('已拒绝', '不採用')}</option>
+                      <option value="invalid">{label('无效', '無効')}</option>
                     </select>
                     <select
                       aria-label="提案类型筛选"
@@ -604,9 +610,9 @@ export default function MemoryCenter({
                       onChange={event => setProposalTypeFilter(event.target.value as 'all' | ProposedRecordType)}
                       className="field-input text-xs py-1.5"
                     >
-                      <option value="all">全部类型</option>
+                      <option value="all">{label('全部类型', '全種類')}</option>
                       {(Object.keys(RECORD_TYPE_LABELS) as ProposedRecordType[]).map(type => (
-                        <option key={type} value={type}>{RECORD_TYPE_LABELS[type]}</option>
+                        <option key={type} value={type}>{recordLabel(type)}</option>
                       ))}
                     </select>
                     <span className="text-xs text-stone-400">共 {filteredProposals.length} 条</span>
@@ -667,7 +673,7 @@ export default function MemoryCenter({
                       const next = new Set(previous); if (event.target.checked) next.add(proposal.id); else next.delete(proposal.id); return next;
                     })} className="mt-1" />
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-medium">{RECORD_TYPE_LABELS[proposal.proposedRecordType]} <span className="text-xs font-normal text-stone-400">({proposal.proposedRecordType})</span></h3><span className={`text-xs ${proposal.risk === 'high' || proposal.risk === 'critical' ? 'text-rose-700 font-medium' : 'text-stone-500'}`}>{proposal.risk} · {proposal.status}</span></div>
+                      <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-medium">{recordLabel(proposal.proposedRecordType)} <span className="text-xs font-normal text-stone-400">({proposal.proposedRecordType})</span></h3><span className={`text-xs ${proposal.risk === 'high' || proposal.risk === 'critical' ? 'text-rose-700 font-medium' : 'text-stone-500'}`}>{proposal.risk} · {proposal.status}</span></div>
                       <p className="mt-2 text-sm text-stone-800 leading-6 bg-stone-50 border border-stone-100 rounded px-3 py-2">{formatProposalSummary(proposal, names)}</p>
                       {proposal.note && <p className="mt-2 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded px-3 py-2 whitespace-pre-wrap">{proposal.note}</p>}
                       {jsonExpanded && <div className="mt-2 p-3 bg-stone-50 border border-stone-100 rounded"><JsonBlock value={proposal.proposedPayload} /></div>}
@@ -707,7 +713,7 @@ export default function MemoryCenter({
 
       {showEntityForm && <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="编辑实体"><div className="bg-white border border-stone-200 rounded shadow-xl w-full max-w-md p-5">
         <div className="flex items-center justify-between mb-4"><h3 className="font-medium">{entityForm.id ? '编辑实体' : '新建实体'}</h3><button type="button" title="关闭" onClick={() => setShowEntityForm(false)} className="p-1 text-stone-500"><X size={17} /></button></div>
-        <div className="space-y-3"><label className="block text-xs text-stone-600"><span className="block mb-1">类型</span><select disabled={entityForm.id !== undefined && snapshot.entities.find(entity => entity.id === entityForm.id)?.type === 'character'} value={entityForm.type} onChange={event => setEntityForm(previous => ({ ...previous, type: event.target.value as EntityType }))} className="w-full border border-stone-300 rounded px-3 py-2 bg-white"><option value="character">角色</option><option value="location">地点</option><option value="organization">组织</option><option value="item">物品</option><option value="concept">概念</option><option value="creature">生物</option></select></label><label className="block text-xs text-stone-600"><span className="block mb-1">正名</span><input autoFocus value={entityForm.canonicalName} onChange={event => setEntityForm(previous => ({ ...previous, canonicalName: event.target.value }))} className="w-full border border-stone-300 rounded px-3 py-2" /></label><label className="block text-xs text-stone-600"><span className="block mb-1">别名（逗号分隔）</span><input value={entityForm.aliases} onChange={event => setEntityForm(previous => ({ ...previous, aliases: event.target.value }))} className="w-full border border-stone-300 rounded px-3 py-2" /></label></div>
+        <div className="space-y-3"><label className="block text-xs text-stone-600"><span className="block mb-1">类型</span><select disabled={entityForm.id !== undefined && snapshot.entities.find(entity => entity.id === entityForm.id)?.type === 'character'} value={entityForm.type} onChange={event => setEntityForm(previous => ({ ...previous, type: event.target.value as EntityType }))} className="w-full border border-stone-300 rounded px-3 py-2 bg-white"><option value="character">{label('角色', '登場人物')}</option><option value="location">{label('地点', '場所')}</option><option value="organization">{label('组织', '組織')}</option><option value="item">{label('物品', 'アイテム')}</option><option value="concept">{label('概念', '概念')}</option><option value="creature">{label('生物', '生き物')}</option></select></label><label className="block text-xs text-stone-600"><span className="block mb-1">正名</span><input autoFocus value={entityForm.canonicalName} onChange={event => setEntityForm(previous => ({ ...previous, canonicalName: event.target.value }))} className="w-full border border-stone-300 rounded px-3 py-2" /></label><label className="block text-xs text-stone-600"><span className="block mb-1">别名（逗号分隔）</span><input value={entityForm.aliases} onChange={event => setEntityForm(previous => ({ ...previous, aliases: event.target.value }))} className="w-full border border-stone-300 rounded px-3 py-2" /></label></div>
         <div className="flex justify-end gap-2 mt-5"><button type="button" onClick={() => setShowEntityForm(false)} className="btn-ghost text-sm">取消</button><button type="button" disabled={busy || !entityForm.canonicalName.trim()} onClick={() => void saveEntity()} className="btn-primary text-sm"><Check size={14} /> 保存</button></div>
       </div></div>}
 
@@ -723,8 +729,8 @@ export default function MemoryCenter({
           </div>
         </div>
         <div className="grid grid-cols-2 gap-3">
-          <label className="text-xs text-stone-600"><span className="block mb-1">记录类型</span><select value={manual.type} onChange={event => { const type = event.target.value as ProposedRecordType; setManual(previous => ({ ...previous, type, payload: JSON.stringify(MANUAL_TEMPLATES[type], null, 2) })); setManualForm(createDefaultManualForm(type)); }} className="w-full border border-stone-300 rounded px-3 py-2 bg-white">{(Object.keys(MANUAL_TEMPLATES) as ProposedRecordType[]).map(type => <option key={type} value={type}>{RECORD_TYPE_LABELS[type]}（{type}）</option>)}</select></label>
-          <label className="text-xs text-stone-600"><span className="block mb-1">不可变正文版本</span><select value={manual.versionId} onChange={event => setManual(previous => ({ ...previous, versionId: event.target.value }))} className="w-full border border-stone-300 rounded px-3 py-2 bg-white"><option value="">选择版本</option>{versions.map(version => <option key={version.id} value={version.id}>{formatVersionOptionLabel(version, chapterNumbers, true)}</option>)}</select></label>
+          <label className="text-xs text-stone-600"><span className="block mb-1">记录类型</span><select value={manual.type} onChange={event => { const type = event.target.value as ProposedRecordType; setManual(previous => ({ ...previous, type, payload: JSON.stringify(MANUAL_TEMPLATES[type], null, 2) })); setManualForm(createDefaultManualForm(type)); }} className="w-full border border-stone-300 rounded px-3 py-2 bg-white">{(Object.keys(MANUAL_TEMPLATES) as ProposedRecordType[]).map(type => <option key={type} value={type}>{recordLabel(type)}</option>)}</select></label>
+          <label className="text-xs text-stone-600"><span className="block mb-1">不可变正文版本</span><select value={manual.versionId} onChange={event => setManual(previous => ({ ...previous, versionId: event.target.value }))} className="w-full border border-stone-300 rounded px-3 py-2 bg-white"><option value="">{label('选择版本', '版を選択')}</option>{versions.map(version => <option key={version.id} value={version.id}>{formatVersionOptionLabel(version, chapterNumbers, true)}</option>)}</select></label>
         </div>
         {manualMode === 'json' ? (
           <label className="block text-xs text-stone-600 mt-3"><span className="block mb-1">结构化载荷</span><textarea value={manual.payload} onChange={event => setManual(previous => ({ ...previous, payload: event.target.value }))} className="w-full h-48 font-mono text-xs border border-stone-300 rounded p-3" /></label>
@@ -732,8 +738,8 @@ export default function MemoryCenter({
           <div className="mt-3 p-3 bg-stone-50 border border-stone-200 rounded space-y-3 text-xs text-stone-600">
             {manual.type === 'canon_fact' && <>
               <div className="grid grid-cols-2 gap-3">
-                <label><span className="block mb-1">主体实体 *</span><select value={manualForm.subjectEntityId} onChange={e => setManualForm(f => ({ ...f, subjectEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">选择实体</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
-                <label><span className="block mb-1">重要度</span><select value={manualForm.importance} onChange={e => setManualForm(f => ({ ...f, importance: e.target.value as ManualFormState['importance'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="low">low</option><option value="normal">normal</option><option value="high">high</option><option value="critical">critical</option></select></label>
+                <label><span className="block mb-1">主体实体 *</span><select value={manualForm.subjectEntityId} onChange={e => setManualForm(f => ({ ...f, subjectEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('选择实体', '対象を選択')}</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
+                <label><span className="block mb-1">重要度</span><select value={manualForm.importance} onChange={e => setManualForm(f => ({ ...f, importance: e.target.value as ManualFormState['importance'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="low">{label('低', '低')}</option><option value="normal">{label('普通', '通常')}</option><option value="high">{label('高', '高')}</option><option value="critical">{label('关键', '最重要')}</option></select></label>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <label><span className="block mb-1">属性/谓词 *</span><input value={manualForm.predicate} onChange={e => setManualForm(f => ({ ...f, predicate: e.target.value }))} placeholder="如：持有 / 身份 / 出身" className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
@@ -747,15 +753,15 @@ export default function MemoryCenter({
             {manual.type === 'story_event' && <>
               <div className="grid grid-cols-2 gap-3">
                 <label><span className="block mb-1">事件标题 *</span><input value={manualForm.title} onChange={e => setManualForm(f => ({ ...f, title: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
-                <label><span className="block mb-1">发生地点（可选）</span><select value={manualForm.locationEntityId} onChange={e => setManualForm(f => ({ ...f, locationEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">未指定</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
+                <label><span className="block mb-1">发生地点（可选）</span><select value={manualForm.locationEntityId} onChange={e => setManualForm(f => ({ ...f, locationEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('未指定', '指定なし')}</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
               </div>
               <label className="block"><span className="block mb-1">事件概述</span><input value={manualForm.summary} onChange={e => setManualForm(f => ({ ...f, summary: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
               <div><span className="block mb-1">参与实体</span><div className="flex flex-wrap gap-2">{snapshot.entities.map(ent => <label key={ent.id} className="inline-flex items-center gap-1 bg-white border border-stone-200 rounded px-2 py-1"><input type="checkbox" checked={manualForm.participantEntityIds.includes(ent.id)} onChange={e => setManualForm(f => ({ ...f, participantEntityIds: e.target.checked ? [...f.participantEntityIds, ent.id] : f.participantEntityIds.filter(id => id !== ent.id) }))} />{ent.canonicalName}</label>)}</div></div>
             </>}
             {manual.type === 'character_state' && <>
               <div className="grid grid-cols-2 gap-3">
-                <label><span className="block mb-1">角色 *</span><select value={manualForm.characterEntityId} onChange={e => setManualForm(f => ({ ...f, characterEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">选择角色</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
-                <label><span className="block mb-1">当前地点（可选）</span><select value={manualForm.locationEntityId} onChange={e => setManualForm(f => ({ ...f, locationEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">未指定</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
+                <label><span className="block mb-1">角色 *</span><select value={manualForm.characterEntityId} onChange={e => setManualForm(f => ({ ...f, characterEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('选择角色', '人物を選択')}</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
+                <label><span className="block mb-1">当前地点（可选）</span><select value={manualForm.locationEntityId} onChange={e => setManualForm(f => ({ ...f, locationEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('未指定', '指定なし')}</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <label><span className="block mb-1">身体状态</span><input value={manualForm.physicalCondition} onChange={e => setManualForm(f => ({ ...f, physicalCondition: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
@@ -765,31 +771,31 @@ export default function MemoryCenter({
             </>}
             {manual.type === 'character_knowledge' && <>
               <div className="grid grid-cols-3 gap-3">
-                <label><span className="block mb-1">角色 *</span><select value={manualForm.characterEntityId} onChange={e => setManualForm(f => ({ ...f, characterEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">选择角色</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
-                <label><span className="block mb-1">认知状态</span><select value={manualForm.knowledgeStatus} onChange={e => setManualForm(f => ({ ...f, knowledgeStatus: e.target.value as ManualFormState['knowledgeStatus'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="unknown">unknown</option><option value="suspected">suspected</option><option value="believed">believed</option><option value="confirmed">confirmed</option><option value="disproved">disproved</option></select></label>
+                <label><span className="block mb-1">角色 *</span><select value={manualForm.characterEntityId} onChange={e => setManualForm(f => ({ ...f, characterEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('选择角色', '人物を選択')}</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
+                <label><span className="block mb-1">认知状态</span><select value={manualForm.knowledgeStatus} onChange={e => setManualForm(f => ({ ...f, knowledgeStatus: e.target.value as ManualFormState['knowledgeStatus'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="unknown">{label('未知', '不明')}</option><option value="suspected">{label('怀疑', '疑っている')}</option><option value="believed">{label('相信', '信じている')}</option><option value="confirmed">{label('已确认', '確認済み')}</option><option value="disproved">{label('已证伪', '否定済み')}</option></select></label>
                 <label><span className="block mb-1">置信度 (0–1)</span><input type="number" min={0} max={1} step={0.1} value={manualForm.confidence} onChange={e => setManualForm(f => ({ ...f, confidence: Number(e.target.value) }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <label><span className="block mb-1">关联事实（与事件二选一）</span><select value={manualForm.targetFactId} onChange={e => setManualForm(f => ({ ...f, targetFactId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">不选</option>{snapshot.facts.map(fact => <option key={fact.id} value={fact.id}>{names.get(fact.subjectEntityId) ?? fact.subjectEntityId} · {fact.predicate} = {fact.objectValue}</option>)}</select></label>
-                <label><span className="block mb-1">关联事件（与事实二选一）</span><select value={manualForm.targetEventId} onChange={e => setManualForm(f => ({ ...f, targetEventId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">不选</option>{snapshot.events.map(ev => <option key={ev.id} value={ev.id}>{ev.title}</option>)}</select></label>
+                <label><span className="block mb-1">关联事实（与事件二选一）</span><select value={manualForm.targetFactId} onChange={e => setManualForm(f => ({ ...f, targetFactId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('不选', '選択なし')}</option>{snapshot.facts.map(fact => <option key={fact.id} value={fact.id}>{names.get(fact.subjectEntityId) ?? fact.subjectEntityId} · {fact.predicate} = {fact.objectValue}</option>)}</select></label>
+                <label><span className="block mb-1">关联事件（与事实二选一）</span><select value={manualForm.targetEventId} onChange={e => setManualForm(f => ({ ...f, targetEventId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('不选', '選択なし')}</option>{snapshot.events.map(ev => <option key={ev.id} value={ev.id}>{ev.title}</option>)}</select></label>
               </div>
             </>}
             {manual.type === 'relationship' && <>
               <div className="grid grid-cols-2 gap-3">
-                <label><span className="block mb-1">主体 *</span><select value={manualForm.fromEntityId} onChange={e => setManualForm(f => ({ ...f, fromEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">选择实体</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
-                <label><span className="block mb-1">对象 *</span><select value={manualForm.toEntityId} onChange={e => setManualForm(f => ({ ...f, toEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">选择实体</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
+                <label><span className="block mb-1">主体 *</span><select value={manualForm.fromEntityId} onChange={e => setManualForm(f => ({ ...f, fromEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('选择实体', '対象を選択')}</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
+                <label><span className="block mb-1">对象 *</span><select value={manualForm.toEntityId} onChange={e => setManualForm(f => ({ ...f, toEntityId: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="">{label('选择实体', '対象を選択')}</option>{snapshot.entities.map(ent => <option key={ent.id} value={ent.id}>{ent.canonicalName}（{ent.type}）</option>)}</select></label>
               </div>
               <div className="grid grid-cols-3 gap-3">
                 <label><span className="block mb-1">关系类型 *</span><input value={manualForm.relationType} onChange={e => setManualForm(f => ({ ...f, relationType: e.target.value }))} placeholder="如：搭档 / 敌对" className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
                 <label><span className="block mb-1">当前阶段</span><input value={manualForm.currentStage} onChange={e => setManualForm(f => ({ ...f, currentStage: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
-                <label><span className="block mb-1">状态</span><select value={manualForm.currentStatus} onChange={e => setManualForm(f => ({ ...f, currentStatus: e.target.value as ManualFormState['currentStatus'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="active">active</option><option value="ended">ended</option><option value="unknown">unknown</option></select></label>
+                <label><span className="block mb-1">状态</span><select value={manualForm.currentStatus} onChange={e => setManualForm(f => ({ ...f, currentStatus: e.target.value as ManualFormState['currentStatus'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="active">{label('持续中', '継続中')}</option><option value="ended">{label('已结束', '終了')}</option><option value="unknown">{label('未知', '不明')}</option></select></label>
               </div>
             </>}
             {manual.type === 'plot_thread' && <>
               <div className="grid grid-cols-3 gap-3">
-                <label><span className="block mb-1">线索类型</span><select value={manualForm.threadType} onChange={e => setManualForm(f => ({ ...f, threadType: e.target.value as ManualFormState['threadType'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="foreshadowing">伏笔</option><option value="promise">承诺</option><option value="mystery">谜团</option></select></label>
+                <label><span className="block mb-1">线索类型</span><select value={manualForm.threadType} onChange={e => setManualForm(f => ({ ...f, threadType: e.target.value as ManualFormState['threadType'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="foreshadowing">{label('伏笔', '伏線')}</option><option value="promise">{label('承诺', '約束')}</option><option value="mystery">{label('谜团', '謎')}</option></select></label>
                 <label><span className="block mb-1">标题 *</span><input value={manualForm.title} onChange={e => setManualForm(f => ({ ...f, title: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>
-                <label><span className="block mb-1">状态</span><select value={manualForm.threadStatus} onChange={e => setManualForm(f => ({ ...f, threadStatus: e.target.value as ManualFormState['threadStatus'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="open">open</option><option value="developing">developing</option><option value="resolved">resolved</option><option value="abandoned">abandoned</option></select></label>
+                <label><span className="block mb-1">状态</span><select value={manualForm.threadStatus} onChange={e => setManualForm(f => ({ ...f, threadStatus: e.target.value as ManualFormState['threadStatus'] }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white"><option value="open">{label('已埋下', '未回収')}</option><option value="developing">{label('推进中', '進行中')}</option><option value="resolved">{label('已回收', '回収済み')}</option><option value="abandoned">{label('已放弃', '破棄')}</option></select></label>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <label><span className="block mb-1">描述</span><input value={manualForm.description} onChange={e => setManualForm(f => ({ ...f, description: e.target.value }))} className="w-full border border-stone-300 rounded px-2.5 py-1.5 bg-white" /></label>

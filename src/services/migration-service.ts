@@ -137,6 +137,7 @@ function validateDatabaseBackup(value: unknown): DatabaseBackupV1 {
     'relationshipEvents', 'plotThreads', 'memorySources', 'aiCandidates', 'memoryProposals',
     'memoryConflicts',
   );
+  if ((backup.schemaVersion ?? 0) >= 4) required.push('editionRevisions', 'syncBases');
   if (required.some(name => !Object.prototype.hasOwnProperty.call(backup.stores, name))) {
     throw new Error('数据库备份缺少当前 schema 必需的对象仓库。');
   }

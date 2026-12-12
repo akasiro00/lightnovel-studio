@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
 import type { Project, Volume } from '../types';
 import { newVolume } from '../storage';
-import { generateStoryOutline, generateVolumeOutline } from '../generation';
+import { generateVolumeOutline } from '../generation';
+import { planStory, titleNotice } from '../services/story-plan';
 import { useAIActivity } from './AIActivity';
 import { updateStoryOutline, updateVolumePlan, confirmAllOutlinesReviewed, confirmVolumeOutlinesReviewed, getStaleOutlineSummary } from '../planning';
 import { useProjectSession } from '../store/ProjectStoreContext';
-import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import { capturePlanningBase, savePlanningCandidate } from '../services/ai-candidate-helpers';
 import CandidateBanner from './CandidateBanner';
 import { promptConfigStore } from '../services/prompt-config-store';
 import { composeGenrePlannerDirective } from '../utils/genre-presets';
@@ -22,18 +23,21 @@ export function StoryOutlinePanel({ project, onChange, onNavigateCandidates }: P
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
+  const [bookNotice, setBookNotice] = useState('');
   const generate = async () => {
     const release = activity.begin();
     if (!release) return;
     setBusy(true); setError(''); setCandidateId(undefined);
     try {
+      const baseHash = await capturePlanningBase(session, project);
       const plannerPrompt = composeGenrePlannerDirective(
         promptConfigStore.getRolePrompt(project.id, project.lang, 'planner'),
         project.genre,
         project.lang,
       );
-      const next = updateStoryOutline(project, await generateStoryOutline(project, plannerPrompt));
-      setCandidateId(await createProjectSnapshotCandidate(session, next, 'story_outline', project.id));
+      const next = await planStory(project, 'rewrite', plannerPrompt);
+      setCandidateId(await savePlanningCandidate(session, next, 'story_outline', baseHash));
+      setBookNotice(titleNotice(project, next));
     }
     catch (e) { setError(e instanceof Error ? e.message : `${labels.storyTitle}生成失败`); }
     finally { setBusy(false); release(); }
@@ -57,7 +61,7 @@ export function StoryOutlinePanel({ project, onChange, onNavigateCandidates }: P
         <CandidateBanner
           key={candidateId}
           candidateId={candidateId}
-          message={`${labels.storyTitle}候选已生成，确认后将覆盖并标记旧${labels.volumeOutline}/${labels.chapterOutline}待复核：`}
+          message={`${bookNotice}${labels.storyTitle}候选已生成，确认后将覆盖并标记旧${labels.volumeOutline}/${labels.chapterOutline}待复核。`}
           onAccepted={() => setCandidateId(undefined)}
           onNavigateCandidates={onNavigateCandidates}
           onDismiss={() => setCandidateId(undefined)}
@@ -105,7 +109,7 @@ export function VolumeOutlinePanel({ project, onChange, onNavigateCandidates }: 
   };
   const generate = async () => {
     if (!selected) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { volumeId: selected.id });
     if (!release) return;
     setBusy(true); setError(''); setCandidateId(undefined);
     try {
@@ -114,8 +118,9 @@ export function VolumeOutlinePanel({ project, onChange, onNavigateCandidates }: 
         project.genre,
         project.lang,
       );
+      const base = await capturePlanningBase(session, project);
       const result = await generateVolumeOutline(project, selected, plannerPrompt);
-      setCandidateId(await createProjectSnapshotCandidate(session, updateVolumePlan(project, selected.id, result), 'volume_outline', selected.id));
+      setCandidateId(await savePlanningCandidate(session, updateVolumePlan(project, selected.id, result), 'volume_outline', base, undefined, selected.id));
     }
     catch (e) { setError(e instanceof Error ? e.message : `${labels.volumeOutline}生成失败`); }
     finally { setBusy(false); release(); }

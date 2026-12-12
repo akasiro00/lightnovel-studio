@@ -6,7 +6,7 @@ import { updateStoryOutline, updateVolumePlan } from '../planning';
 import { newCharacter } from '../storage';
 import type { ProjectSession } from '../store/ProjectStoreContext';
 import type { Character, Project, WorldBuilding } from '../types';
-import { createChapterContentCandidate, createProjectSnapshotCandidate } from './ai-candidate-helpers';
+import { capturePlanningBase, captureWritingBase, saveDraftCandidate, savePlanningCandidate } from './ai-candidate-helpers';
 
 export type ChatApplyTarget =
   | { kind: 'chapter_append'; chapterId: string }
@@ -225,24 +225,24 @@ ${contentExcerpt}`;
   if (isJa) {
     return `あなたはライトノベル創作の優秀な編集者・壁打ち相手です。作家（ユーザー）と複数ターンの対話を通じて、設定・プロット・キャラクター・文体のアイデアを一緒に磨き上げてください。
 
-【作品情報】${project.title}（${project.genre}）
-${scopeBlock}
-
 【対話の進め方】
 1. 会話中は JSON を出力せず、自然な日本語で具体的に議論・提案・違和感の指摘をすること
 2. 作者の意図が固まるまで先走って完成原稿を押し付けず、選択肢・メリットデメリット・矛盾点をわかりやすく提示すること
-3. 常に作品既存の設定・キャラの口調・世界制約（禁止語）を尊重すること`;
+3. 常に作品既存の設定・キャラの口調・世界制約（禁止語）を尊重すること
+
+【作品情報】${project.title}（${project.genre}）
+${scopeBlock}`;
   }
 
   return `你是一位经验丰富的轻小说策划编辑与创作搭档。请通过多轮对话，陪作者一起构思、推敲和打磨剧情、角色、世界观或章节写法，而不是草率直接给一锤子定音的模板稿。
 
-【作品】${project.title}（${project.genre}）
-${scopeBlock}
-
 【讨论原则】
 1. 讨论阶段直接用自然中文交流，不要输出 JSON 代码块；除非作者明确要求试写一段，否则优先讨论结构、冲突、动机、伏笔与取舍建议
 2. 多给出可比较的 2-3 个思路及其利弊/后续连锁影响，及时指出与现有设定、角色口调或时代禁用词冲突的地方
-3. 严守作品既有事实与人物认知边界，后续作者点击「应用讨论结果」时才会从对话共识中正式落地改动`;
+3. 严守作品既有事实与人物认知边界，后续作者点击「应用讨论结果」时才会从对话共识中正式落地改动
+
+【作品】${project.title}（${project.genre}）
+${scopeBlock}`;
 }
 
 export function formatTranscriptForExtraction(messages: ChatMessageRecord[], maxTurns = 18): string {
@@ -499,6 +499,7 @@ export async function stageChatApplication(params: {
   if (target.kind === 'chapter_append' || target.kind === 'chapter_replace') {
     const chapter = project.chapters.find(c => c.id === target.chapterId);
     if (!chapter) throw new Error('目标章节不存在');
+    const base = await captureWritingBase(project.id, chapter);
     const prompt = buildExtractionPrompt(project, transcript, target, extraNote);
     const raw = await gen(prompt, 4096, signal, onDelta, 'chat');
     const generatedText = raw.trim();
@@ -506,14 +507,7 @@ export async function stageChatApplication(params: {
     const fullContent = target.kind === 'chapter_replace'
       ? generatedText
       : (chapter.content.trim() ? `${chapter.content}\n\n${generatedText}` : generatedText);
-    const candidateId = await createChapterContentCandidate(
-      session,
-      project.id,
-      chapter.id,
-      'chat_apply_chapter',
-      fullContent,
-      generatedText,
-    );
+    const candidateId = await saveDraftCandidate(session, base, 'chat_apply_chapter', fullContent, generatedText);
     return {
       kind: 'chapter',
       candidateId,
@@ -525,6 +519,7 @@ export async function stageChatApplication(params: {
     };
   }
 
+  const base = await capturePlanningBase(session, project);
   const prompt = buildExtractionPrompt(project, transcript, target, extraNote);
   const raw = await gen(prompt, 4096, signal, onDelta, 'chat');
   const parsedPatch = extractJSON(raw);
@@ -537,12 +532,7 @@ export async function stageChatApplication(params: {
         ? target.chapterId
         : project.id;
 
-  const candidateId = await createProjectSnapshotCandidate(
-    session,
-    nextProject,
-    `chat_apply_${target.kind}`,
-    targetId,
-  );
+  const candidateId = await savePlanningCandidate(session, nextProject, `chat_apply_${target.kind}`, base, undefined, targetId);
   return {
     kind: 'snapshot',
     candidateId,

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { saveRules, loadRules } from '../../src/services/reference-preferences';
 import { db } from '../../src/database/db';
 import { contextBuilder } from '../../src/services/context-builder';
 import { retrievalService } from '../../src/services/retrieval-service';
@@ -41,6 +42,25 @@ describe('POV disclosure across structured context and excerpts', () => {
     expect(pack.promptPreview).toContain('银钥匙在桌上');
     expect(pack.promptPreview).not.toContain('密室真正的主人是国王');
     expect(pack.excerpts.every(excerpt => !excerpt.text.includes('密室真正'))).toBe(true);
+  });
+
+  it('applies persistent preferences only within a book and after knowledge checks', async () => {
+    await seed();
+    const state = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: state.get.bind(state), setItem: state.set.bind(state) });
+    try {
+      saveRules('project-a', { 'excerpt:evidence-v1:1': 'pin', 'excerpt:evidence-v1:0': 'omit' });
+      expect(loadRules('project-b')).toEqual({});
+      const pack = await contextBuilder.buildContext({
+        projectId: 'project-a', taskType: 'dialogue', chapterId: 'target', povEntityId: 'pov', participantEntityIds: ['pov'],
+        storyTime: { timelineId: 'main', order: 5 }, userInstruction: '洛晴谈论钥匙和密室', tokenBudget: 8000,
+        reserveForOutput: 1200, disclosure: 'pov_only',
+      });
+      expect(pack.promptPreview).not.toContain('密室真正的主人是国王');
+      expect(pack.excerpts.some(e => e.documentVersionId === 'evidence-v1')).toBe(false);
+      expect(pack.dropped.some(d => d.reason === '作者长期排除')).toBe(true);
+      expect(pack.promptPreview).toContain('银钥匙在桌上');
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('keeps unknown material explicitly tagged in pov_plus_tagged mode', async () => {

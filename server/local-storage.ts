@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { projectBackupSchema } from '../src/database/schemas.ts';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -8,6 +9,7 @@ const LOCAL_STORAGE_PREFIX = '/api/local-storage';
 const MAX_BODY = 50 * 1024 * 1024;
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES']);
+const writingProjects = new Set<string>();
 
 export interface LocalDiskProjectMeta {
   id: string;
@@ -25,6 +27,7 @@ export interface LocalDiskProjectMeta {
 }
 
 interface BackupLike {
+  schemaVersion?: number;
   format?: unknown;
   checksum?: { value?: unknown };
   project?: {
@@ -341,7 +344,7 @@ export async function handleLocalStorageRequest(
       }
 
       if (req.method === 'PUT') {
-        let parsedBody: { backup?: BackupLike; manuscriptText?: unknown };
+        let parsedBody: { backup?: BackupLike; manuscriptText?: unknown; expectedChecksum?: string | null };
         try {
           parsedBody = JSON.parse(await readBody(req)) as { backup?: BackupLike; manuscriptText?: unknown };
         } catch (error) {
@@ -359,16 +362,33 @@ export async function handleLocalStorageRequest(
           return;
         }
 
-        const manuscriptText = typeof parsedBody.manuscriptText === 'string' && parsedBody.manuscriptText.length > 0
-          ? parsedBody.manuscriptText
-          : renderManuscriptText(backup);
-        const meta = buildMetaFromBackup(backup, projectId);
-
-        await atomicWriteFile(path.join(projectDir, 'project.json'), JSON.stringify(backup, null, 2));
-        await atomicWriteFile(path.join(projectDir, 'manuscript.txt'), manuscriptText);
-        await atomicWriteFile(path.join(projectDir, 'meta.json'), JSON.stringify(meta, null, 2));
-
-        sendJson(res, 200, { ok: true, dataDir, meta });
+        const digest = (data: BackupLike) => createHash('sha256').update(JSON.stringify(data.project)).digest('hex');
+        if ((backup.schemaVersion ?? 0) > 4 || (backup.schemaVersion === 4 && (!projectBackupSchema.safeParse(backup).success
+          || !Array.isArray((backup.project as { editionRevisions?: unknown }).editionRevisions)
+          || digest(backup) !== backup.checksum?.value))) {
+          sendError(res, 400, '不支持的备份版本或校验和错误');
+          return;
+        }
+        if (writingProjects.has(projectDir)) { sendError(res, 409, '该作品正在写入，请重试'); return; }
+        writingProjects.add(projectDir);
+        try {
+          let existing: BackupLike | undefined;
+          try { existing = JSON.parse(await readFile(path.join(projectDir, 'project.json'), 'utf8')); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+          if ((existing && (existing.schemaVersion ?? 0) >= 4 && (backup.schemaVersion !== 4 || parsedBody.expectedChecksum === undefined))
+            || (parsedBody.expectedChecksum !== undefined && parsedBody.expectedChecksum !== (existing ? digest(existing) : null))) {
+            sendError(res, 409, '磁盘稿件已变化，请先同步以保留冲突副本');
+            return;
+          }
+          const manuscriptText = typeof parsedBody.manuscriptText === 'string' && parsedBody.manuscriptText.length > 0
+            ? parsedBody.manuscriptText
+            : renderManuscriptText(backup);
+          const meta = buildMetaFromBackup(backup, projectId);
+          await atomicWriteFile(path.join(projectDir, 'project.json'), JSON.stringify(backup, null, 2));
+          await atomicWriteFile(path.join(projectDir, 'manuscript.txt'), manuscriptText);
+          await atomicWriteFile(path.join(projectDir, 'meta.json'), JSON.stringify(meta, null, 2));
+          sendJson(res, 200, { ok: true, dataDir, meta });
+        } finally { writingProjects.delete(projectDir); }
         return;
       }
 

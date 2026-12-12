@@ -3,12 +3,15 @@ import { readLLMStream, type StreamDeltaCallback, type StreamProgressCallback, t
 import type { GenerationInput, LLMChatMessage, LLMConfig, LLMRoutingConfig, LLMModuleKey, LLMOperation, LLMProfile, Provider } from './llm-api.ts';
 import { LLM_MODULE_META } from './llm-api.ts';
 import { tokenUsageCalibration } from './services/token-usage-calibration.ts';
+import { recordUsage, type BillingTarget } from './services/usage-ledger.ts';
+import { startTrace, type CacheScope } from './services/cache-telemetry.ts';
+import { readUsage, sumUsage, type LLMUsage } from './services/llm-usage.ts';
 export type { APIFormat, LLMChatMessage, LLMConfig, LLMRoutingConfig, LLMModuleKey, LLMModuleMeta, LLMProfile, Provider, ReasoningEffort } from './llm-api.ts';
 export { LLM_MODULE_META };
 export type { StreamDeltaCallback, StreamProgressCallback, StreamProgressEvent } from './llm-stream.ts';
 
 export interface LLMModel { id: string; name: string; }
-export interface LLMUsage { inputTokens?: number; outputTokens?: number; }
+export type { LLMUsage } from './services/llm-usage.ts';
 export interface LLMResult {
   text: string;
   usage?: LLMUsage;
@@ -63,6 +66,9 @@ export function stripProfileMeta(profile: LLMConfig): LLMConfig {
     ...(profile.apiFormat !== undefined ? { apiFormat: profile.apiFormat } : {}),
     ...(profile.reasoningEffort !== undefined ? { reasoningEffort: profile.reasoningEffort } : {}),
     ...(profile.temperature !== undefined ? { temperature: profile.temperature } : {}),
+    ...(profile.cacheMode !== undefined ? { cacheMode: profile.cacheMode } : {}),
+    ...(profile.cacheRetention !== undefined ? { cacheRetention: profile.cacheRetention } : {}),
+    ...(profile.prices !== undefined ? { prices: profile.prices } : {}),
   };
 }
 
@@ -114,6 +120,7 @@ function parseLegacyLLMConfig(): LLMConfig | null {
       apiFormat: parsed.apiFormat,
       reasoningEffort: parsed.reasoningEffort,
       temperature: parsed.temperature,
+      cacheMode: parsed.cacheMode, cacheRetention: parsed.cacheRetention, prices: parsed.prices,
     });
   } catch { return null; }
 }
@@ -243,20 +250,25 @@ export function hasConfiguredLLM(): boolean {
 
 // The UI allows only one generation at a time. Legacy helpers inherit its signal
 // so existing function signatures remain compatible while Stop cancels all fetches.
-export function setDefaultGenerationSignal(signal?: AbortSignal) { _defaultSignal = signal; }
+let currentScope: CacheScope | undefined;
+let runningScope: (CacheScope & BillingTarget) | undefined;
+export function setBillingTarget(target?: BillingTarget) {
+  if (runningScope) runningScope = { projectId: runningScope.projectId, lang: runningScope.lang, ...target };
+}
+export function setGenerationScope(scope?: CacheScope) { currentScope = scope; }
+export function setDefaultGenerationSignal(signal?: AbortSignal) {
+  _defaultSignal = signal;
+  runningScope = signal ? currentScope : undefined;
+}
 export function setGenerationProgressListener(listener?: StreamProgressCallback) { _progressListener = listener; }
 export function clearGenerationResults() { _generationResults = []; }
+export function currentGenerationUsage() { return sumUsage(_generationResults.map(result => result.usage)); }
 export function consumeGenerationResults(): GenerationBatchMeta {
-  const results = _generationResults;
+  const usage = currentGenerationUsage();
+  const last = _generationResults.at(-1);
   _generationResults = [];
-  const input = results.map(result => result.usage?.inputTokens).filter((value): value is number => value !== undefined);
-  const output = results.map(result => result.usage?.outputTokens).filter((value): value is number => value !== undefined);
-  const last = results[results.length - 1];
   return {
-    usage: input.length || output.length ? {
-      ...(input.length ? { inputTokens: input.reduce((sum, value) => sum + value, 0) } : {}),
-      ...(output.length ? { outputTokens: output.reduce((sum, value) => sum + value, 0) } : {}),
-    } : undefined,
+    usage,
     modelInfo: last ? { provider: last.provider, model: last.model } : undefined,
   };
 }
@@ -354,6 +366,7 @@ async function request(
   input?: GenerationInput,
   signal?: AbortSignal,
   onDelta?: StreamDeltaCallback,
+  rejectExtension?: (status: number, detail: string) => boolean,
 ) {
   const upstream = buildLLMRequest(config, operation, input);
   const useProxy = import.meta.env?.DEV === true;
@@ -366,7 +379,7 @@ async function request(
     response = await fetch(useProxy ? '/api/llm' : upstream.url, {
       method: useProxy ? 'POST' : upstream.method,
       headers: useProxy ? { 'Content-Type': 'application/json', 'X-LN-Studio': '1' } : upstream.headers,
-      body: useProxy ? JSON.stringify({ config, operation, input }) : upstream.body,
+      body: useProxy ? JSON.stringify({ config: { ...stripProfileMeta(config), prices: undefined }, operation, input }) : upstream.body,
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   } catch (error) {
@@ -397,6 +410,9 @@ async function request(
     if ([408, 504, 524].includes(response.status)) throw new Error(`上游网关等待模型响应超时（HTTP ${response.status}）。请降低思考强度、减少单次生成内容或稍后重试；增加本地超时无法延长服务商的网关时限。`);
     const detail = object(data.error).message || data.message || (typeof data.error === 'string' ? data.error : '') || response.statusText;
     const safeDetail = String(detail).split(config.apiKey.trim()).join('[密钥已隐藏]').slice(0, 300);
+    if (rejectExtension?.(response.status, `${safeDetail} ${String(object(data.error).param ?? '')}`)) {
+      throw new Error('接口不支持缓存扩展，本次未自动重发。此页面后续请求将使用标准兼容模式。');
+    }
     throw new Error(`接口错误（HTTP ${response.status}）：${safeDetail}`);
   }
   return data;
@@ -419,16 +435,6 @@ export async function listModels(config: LLMConfig, signal?: AbortSignal): Promi
   return [...models.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-const number = (value: unknown): number | undefined =>
-  typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-
-function readUsage(data: Record<string, unknown>, provider: Provider): LLMUsage | undefined {
-  const raw = object(provider === 'gemini' ? data.usageMetadata : data.usage);
-  const inputTokens = number(raw.input_tokens ?? raw.prompt_tokens ?? raw.promptTokenCount ?? raw.inputTokenCount);
-  const outputTokens = number(raw.output_tokens ?? raw.completion_tokens ?? raw.candidatesTokenCount ?? raw.outputTokenCount);
-  return inputTokens === undefined && outputTokens === undefined ? undefined : { inputTokens, outputTokens };
-}
-
 function normalizeFinishReason(value: unknown): LLMResult['finishReason'] {
   if (typeof value !== 'string' || !value) return undefined;
   const reason = value.toLowerCase();
@@ -443,9 +449,16 @@ async function generateWithInput(
   input: GenerationInput,
   signal?: AbortSignal,
   onDelta?: StreamDeltaCallback,
+  moduleKey?: LLMModuleKey,
+  scope = _defaultSignal ? runningScope : currentScope,
 ): Promise<LLMResult> {
+  const trace = startTrace(config, input, scope, moduleKey);
   const started = performance.now();
-  const data = await request(config, 'generate', input, signal, onDelta);
+  let first: number | undefined;
+  const data = await request(config, 'generate', trace.input, signal, (delta, accumulated) => {
+    first ??= Math.round(performance.now() - started);
+    onDelta?.(delta, accumulated);
+  }, trace.reject);
   let content: unknown;
   let finishReason: LLMResult['finishReason'];
   if (config.provider === 'gemini') {
@@ -475,13 +488,17 @@ async function generateWithInput(
     finishReason = normalizeFinishReason(choice.finish_reason);
   }
   if (typeof content !== 'string' || !content.trim()) throw new Error('接口没有返回文本，请确认所选模型支持对话生成并检查输出额度');
+  const durationMs = Math.round(performance.now() - started);
+  const usage = readUsage(data, config.provider);
+  trace.finish(durationMs, first, usage);
+  if (scope && moduleKey) recordUsage(scope, usage, config.prices);
   return {
     text: content,
-    usage: readUsage(data, config.provider),
+    usage,
     model: config.model,
     provider: config.provider,
     finishReason,
-    durationMs: Math.round(performance.now() - started),
+    durationMs,
   };
 }
 
@@ -510,17 +527,30 @@ export async function testConnection(config: LLMConfig, signal?: AbortSignal): P
   }
 }
 
+export const PREVIEW_OTHER_TASKS = 'ln:preview-other-tasks';
+export type RequestPreview = { prompt: string; maxTokens: number; model?: string; signal?: AbortSignal; prices?: LLMConfig['prices'] };
+let requestPreview: ((input: RequestPreview) => Promise<boolean>) | undefined;
+export function setRequestPreview(handler?: typeof requestPreview) { requestPreview = handler; }
+
 export async function genWithMeta(
   prompt: string,
   maxTokens = 4096,
   signal?: AbortSignal,
   onDelta?: StreamDeltaCallback,
   moduleKey?: LLMModuleKey,
+  alreadyReviewed = false,
 ): Promise<LLMResult> {
-  const activeConfig = resolveLLMConfig(moduleKey);
-  if (!activeConfig) throw new Error('请先配置 AI API');
+  const activeConfig = resolveLLMProfile(moduleKey) ?? _config;
+  const scope = _defaultSignal ? runningScope : currentScope;
   const inherited = signal ?? _defaultSignal;
-  const result = await generate(activeConfig, prompt, maxTokens, inherited, onDelta);
+  if (requestPreview && !alreadyReviewed && moduleKey && ['planning', 'review', 'memory', 'analysis', 'deai'].includes(moduleKey)
+    && globalThis.localStorage?.getItem(PREVIEW_OTHER_TASKS) === '1') {
+    const approved = await requestPreview({ prompt, maxTokens, model: activeConfig?.model, signal: inherited, prices: activeConfig?.prices });
+    if (!approved) throw new DOMException('已取消发送', 'AbortError');
+  }
+  inherited?.throwIfAborted();
+  if (!activeConfig) throw new Error('请先配置 AI API');
+  const result = await generateWithInput(activeConfig, { prompt, maxTokens }, inherited, onDelta, moduleKey, scope);
   _generationResults.push(result);
   tokenUsageCalibration.record(prompt, result.usage?.inputTokens);
   return result;
@@ -546,7 +576,7 @@ export async function genChatWithMeta(
     moduleKey?: LLMModuleKey;
   },
 ): Promise<LLMResult> {
-  const activeConfig = resolveLLMConfig(options?.moduleKey);
+  const activeConfig = resolveLLMProfile(options?.moduleKey) ?? _config;
   if (!activeConfig) throw new Error('请先配置 AI API');
   const maxTokens = options?.maxTokens ?? 4096;
   const inherited = options?.signal ?? _defaultSignal;
@@ -555,6 +585,7 @@ export async function genChatWithMeta(
     { messages, systemPrompt: options?.systemPrompt, maxTokens },
     inherited,
     options?.onDelta,
+    options?.moduleKey ?? 'chat',
   );
   _generationResults.push(result);
   const promptText = [

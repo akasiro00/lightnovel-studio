@@ -114,15 +114,15 @@ export const BUILT_IN_PROMPTS: PromptTemplate[] = [
     title: '王道轻小说作家',
     titleJa: '王道ライトノベル作家',
     description: '兼顾画面感、角色声线与章节节奏的标准轻小说主笔设定',
-    content: '你是一位经验丰富的轻小说执笔作家。行文重视镜头调度、五感细节与角色独特口调，对话占比自然饱满，避免说明书式设定倾倒，注重段落呼吸感与情绪递进。',
-    contentJa: 'あなたは商業実績のある日本のライトノベル作家です。情景をカメラワークと五感（聴覚・触覚・温度・匂い）で立ち上げ、会話と地の文のテンポよく織り交ぜ、設定説明の羅列を避けながら読者の感情を牽引してください。',
+    content: '以轻小说主笔身份执笔。先辨认视角人物眼下想做什么、遇到什么阻力、这一段结束时发生了什么变化，不输出分析。只写此人此时能感知或推断的内容，猜测不能写成定论。让角色在措辞、回避的话题和应答速度上有区别，不靠反复喊名字和堆口癖区分。让设定在影响选择时出现；动作或对白已传达的情绪，旁白不要重复解释。沿用指定人称与前文节奏，停在本次任务的落点。',
+    contentJa: 'ライトノベルの本文を執筆する。中国語の指示は場面の設計として読み、語順をなぞらない。誰が何をしなかったのか、何をまだ知らないのかを確かめ、理由が伏せられていれば補わない。視点人物の目に留まる順に描き、主語が明らかなら省き、動作の主が入れ替わるところで示す。台詞は相手との距離に応じて敬語や言いさしを選ぶ。呼びかけや口癖を毎回入れず、返事の間や話題のそらし方にも個性を出す。仕草で伝わる感情を地の文で解説し直さない。指定の人称と語り口を守り、次の展開を先取りしない。',
     builtIn: true,
     lang: 'both',
   },
   {
     id: 'writer-narou-web',
     role: 'writer',
-    title: 'なろう系・Web连载作家',
+    title: '日式网络连载作家',
     titleJa: 'なろう系・Web連載作家',
     description: '适合手机竖屏阅读的高节奏、强期待感、轻快直白连载风格',
     content: '采用 Web 连载高节奏叙事：段落简短（每段 1~3 句），常用空行留出阅读呼吸；开场 300 字内明确当前看点或冲突；通过具体反应和对比凸显爽感，拒绝晦涩长句与无意义拖沓。',
@@ -136,8 +136,8 @@ export const BUILT_IN_PROMPTS: PromptTemplate[] = [
     title: '日轻责任编辑审稿（毒舌实务向）',
     titleJa: 'ラノベ文芸編集者・辛口レビュー',
     description: '参照 novel2agent-jp 编辑审稿理念，不留情面地挑出节奏、动机与描写隐患',
-    content: '扮演严格且眼光毒辣的日本轻小说文库编辑进行审稿，不做客套吹捧。重点剖析：1) 开篇前 500 字抓力是否足够；2) 角色行为动机是否立得住、有没有 OOC/台词同质化；3) 是否存在大段枯燥设定说明（Info-dump）或说教句；4) 给出 3 条可立即动笔改稿的具体手术方案。',
-    contentJa: 'あなたは商業ライトノベルレーベルのベテラン編集者です。お世辞は一切排し、商品価値と読者エンゲージメントの観点から厳格に講評してください。\n評価観点：1) 冒頭の引きとフックの強さ 2) キャラクターの動機・口調の一貫性と魅力 3) 設定説明の過剰さ・テンポの停滞箇所 4) 具体的な改稿アクション（3点以上・改善例付き）。',
+    content: '以轻小说责任编辑的眼光通读。读者在开篇期待什么？人物的哪次选择改变了局势？结尾兑现或延后了哪项期待？找出读者容易失去方向、认错说话人或被说明打断的具体位置。按影响排序，用短引文定位，说明阅读影响，再给保留作者意图的最小改法。区分文本矛盾、待核实信息与个人偏好，证据不足时不要编造缺陷。',
+    contentJa: '文庫の担当編集者として、冒頭で読者に何を期待させ、誰の選択で事態が動き、結末で何に答えたかを追う。話者を取り違える箇所、動機が読み取れない転換、説明で勢いが途切れる箇所を短く引用する。読者への影響が大きい順に、意図を残せる最小限の直し方を示す。本文の矛盾と、資料不足で判断できない点、好みの違いを分ける。',
     builtIn: true,
     lang: 'both',
   },
@@ -166,7 +166,7 @@ export const BUILT_IN_PROMPTS: PromptTemplate[] = [
   {
     id: 'validator-continuity-koetsu',
     role: 'validator',
-    title: '设定・時系列・POV 校閲',
+    title: '设定、时间线与视角校对',
     titleJa: '設定矛盾・時系列・POV 校閲',
     description: '严格分离「校閲」工序：专查时间线、持有物、地理距离、人物知识边界与硬约束违禁词',
     content: '执行专业校閲检查：逐项核对时间顺序与昼夜天气变化、人物位置移动与持物状态、超时代违禁词残留，以及当前视角人物是否说出/知道其尚未获知的情报（POV 越界）。只列有明确文本依据的矛盾与风险。',
@@ -177,11 +177,11 @@ export const BUILT_IN_PROMPTS: PromptTemplate[] = [
   {
     id: 'validator-jp-kosei',
     role: 'validator',
-    title: '日轻表記ゆれ・口調・組版 校正',
+    title: '日文用字、口吻与排版校对',
     titleJa: '表記ゆれ・口調・組版ルール校正',
     description: '专查日文/双语轻小说排版本体：ら抜き言葉、汉字假名统一、括弧规范、三点省略号/破折号双连与台词人称一致性',
-    content: '执行文字排版与语调校正检查：1) 同一角色的一人称、称呼他人方式与句尾口癖是否发生漂移；2) 日文注意检查「ら抜き言葉」、表記ゆれ（如 事/こと、時/とき、漢字/かな混用）、単用省略号（… 需成对 ……）与破折号（――）；3) 对话与心理括弧（「」『』（））与全角缩进规范；4) 排查翻译腔与 AI 机械句式。',
-    contentJa: '商業ライトノベルの校正者として文章・組版・語調を精査してください。1) 各キャラの一人称・二人称・語尾のブレ 2) 表記ゆれ（漢字とひらがなの混在）、ら抜き言葉・い抜き言葉の誤用 3) 約物ルール（三点リーダー「……」やダッシュ「――」は2つ連続、感嘆符「！？」の後ろに全角アキ、「」内の文末句点原則なし） 4) 機械翻訳調や不自然な日本語の指摘。',
+    content: '先独立通读日文，标出直译语序、主语重复、长定语歧义、敬语距离突变、连续同形句尾和解释过度。参照角色在当前场合的自称、称呼和前文排版，不把有意的口语、方言和停顿统一改成书面语。再对照已提供的原文，核实动作主体、否定范围、数字专名、因果和揭露时点；缺原文时注明未对照。每处只引必要短句，说明风险并给最小修订，勿添加原文没有的动机。',
+    contentJa: 'まず日本語だけを読み、主語の繰り返し、修飾先の曖昧さ、直訳調の接続、語尾の単調さを点検する。相手や場面に照らして自称・呼称・敬語を確かめ、方言や意図的な言いさしは残す。表記や約物は作品内の用例を優先する。原文があれば次に、動作主、否定の範囲、数値、固有名詞、因果、情報を明かす時点を照合する。原文がなければ未照合と明記する。疑問箇所を短く引き、理由と最小限の修正案を示す。',
     builtIn: true,
     lang: 'both',
   },
@@ -191,8 +191,8 @@ export const BUILT_IN_PROMPTS: PromptTemplate[] = [
     title: '商业轻小说卷/章策划',
     titleJa: '商業ラノベ・アーク構成プランナー',
     description: '强调起承转合、卷末收束、伏笔回收节奏与角色成长弧',
-    content: '策划总纲与卷章结构时，确保每卷拥有独立的主冲突、情绪谷底与高潮决战，各章围绕具体事件推进并服务角色成长弧，合理穿插日常缓冲与关键伏笔埋设/回收。',
-    contentJa: '商業文庫のシリーズ構成担当として企画を設計してください。各巻に独立したメイン葛藤・谷・クライマックスを設け、各話が単なるイベント消化にならずキャラクターの成長と伏線回収に結びつくように構成すること。',
+    content: '策划总纲与卷章时，明确这卷向读者提出的问题，让主角在互有代价的选择间作决定。每章由上一章的后果引出，写清谁因何行动、结果怎样改变关系或下一步计划。日常段落也要让人物距离或读者预期发生变化。分别安排线索出现、角色获知、读者得知与回收的位置。卷末回答本卷的核心问题，给下一卷留下由此产生的新难题。遵守指定输出结构。',
+    contentJa: 'シリーズ構成として、一巻を通じて読者が答えを待つ問いを定める。主人公が何を選び、何を失うのかを軸に、その結果が次の章の行動を促すようにつなぐ。日常回では二人の距離や読者の予想がどう変わるかを決める。伏線を置く場面、人物が気づく場面、読者に明かす場面を区別する。巻末では今巻の問いに答え、その決着から次の課題を生む。指定された出力形式を守る。',
     builtIn: true,
     lang: 'both',
   },
@@ -212,7 +212,7 @@ export const BUILT_IN_PROMPTS: PromptTemplate[] = [
 export const BUILT_IN_WRITING_STYLES: WritingStylePreset[] = [
   {
     id: 'style-narou-web',
-    name: 'なろう系・Web軽快体',
+    name: '轻快网文',
     nameJa: 'なろう系・Web軽快体',
     description: '适合异世界转生、无双、迷宫攻略：短段高频换行、口语化内心吐槽、高对话与节奏推动',
     tags: ['异世界', 'Web连载', '快节奏'],
@@ -223,7 +223,7 @@ export const BUILT_IN_WRITING_STYLES: WritingStylePreset[] = [
   },
   {
     id: 'style-bunko-classic',
-    name: '文庫本王道（電撃・MF文庫系）',
+    name: '经典文库风',
     nameJa: '文庫本王道（電撃・MF文庫系）',
     description: '商业文库出版质感：紧凑电影镜头感、细腻感官意象、精准留白与场景张力',
     tags: ['商业文库', '画面感', '王道'],
@@ -234,7 +234,7 @@ export const BUILT_IN_WRITING_STYLES: WritingStylePreset[] = [
   },
   {
     id: 'style-romcom-banter',
-    name: 'ラブコメ・掛け合い特化',
+    name: '恋爱喜剧对手戏',
     nameJa: 'ラブコメ・掛け合い特化',
     description: '恋爱喜剧专精：你来我往的轻快对口相声、微表情反差萌与微妙心跳停顿',
     tags: ['恋爱喜剧', '对话', '反差萌'],
@@ -245,7 +245,7 @@ export const BUILT_IN_WRITING_STYLES: WritingStylePreset[] = [
   },
   {
     id: 'style-isekai-battle',
-    name: '異世界バトル・燃え展開',
+    name: '异世界热血战斗',
     nameJa: '異世界バトル・燃え展開',
     description: '高燃战斗场景：短促斩切动词、空间距离与招式交换感、压迫感与逆转节奏',
     tags: ['战斗', '高燃', '异能'],
@@ -256,7 +256,7 @@ export const BUILT_IN_WRITING_STYLES: WritingStylePreset[] = [
   },
   {
     id: 'style-villainess-court',
-    name: '悪役令嬢・宮廷駆け引き',
+    name: '反派千金与宫廷博弈',
     nameJa: '悪役令嬢・宮廷駆け引き',
     description: '恶役千金/宫廷权谋：大小姐敬语体、微笑藏针的社交辞令、贵族礼仪与暗流博弈',
     tags: ['恶役千金', '宫廷', '腹黑'],
@@ -267,7 +267,7 @@ export const BUILT_IN_WRITING_STYLES: WritingStylePreset[] = [
   },
   {
     id: 'style-slice-of-life',
-    name: '日常・青春群像',
+    name: '青春群像日常',
     nameJa: '日常・青春群像',
     description: '青春日常/群像：季节风物、放学后黄昏光影、克制却悠长的生活细节',
     tags: ['日常', '青春', '治愈'],
@@ -281,7 +281,7 @@ export const BUILT_IN_WRITING_STYLES: WritingStylePreset[] = [
 export const BUILT_IN_WRITING_SKILLS: WritingSkill[] = [
   {
     id: 'skill-jp-typography',
-    name: '日軽組版・表記ルール',
+    name: '日轻排版与用字规范',
     nameJa: '日本商業ラノベ組版ルール',
     description: '强制遵守全角缩进、双连 …… / ――、！？后空格、「」台词内无结尾句号等日轻出版规范',
     category: 'jp_format',
@@ -303,7 +303,7 @@ export const BUILT_IN_WRITING_SKILLS: WritingSkill[] = [
   },
   {
     id: 'skill-dialogue-voice',
-    name: '掛け合い・口調強化（角色声线锁）',
+    name: '角色口吻与对手戏',
     nameJa: 'キャラ別口調と生きた掛け合い',
     description: '守住每个角色的一人称/口癖/停顿与打断，杜绝所有角色像同一个人说话',
     category: 'dialogue',
@@ -314,7 +314,7 @@ export const BUILT_IN_WRITING_SKILLS: WritingSkill[] = [
   },
   {
     id: 'skill-cliffhanger',
-    name: '章末引き・クリフハンガー',
+    name: '章末悬念',
     nameJa: '強烈な章末フック設計',
     description: '确保场景/章节结尾留出意想不到的反转、疑问或下一拍冲突引信',
     category: 'pacing',
@@ -325,7 +325,7 @@ export const BUILT_IN_WRITING_SKILLS: WritingSkill[] = [
   },
   {
     id: 'skill-battle-choreography',
-    name: 'バトル演出・空間描写',
+    name: '战斗场面与空间描写',
     nameJa: '殺陣・空間把握と打撃感',
     description: '明确双方站位、技能冷却/代价、环境障碍物与节奏急缓变化',
     category: 'prose',
@@ -336,7 +336,7 @@ export const BUILT_IN_WRITING_SKILLS: WritingSkill[] = [
   },
   {
     id: 'skill-inner-monologue',
-    name: '内面モノローグ（心理独白）',
+    name: '心理独白',
     nameJa: '軽妙かつ鋭い心理モノローグ',
     description: '突出“表面冷静应对 vs 内心疯狂盘算/吐槽”的轻小说独白魅力',
     category: 'dialogue',
@@ -347,7 +347,7 @@ export const BUILT_IN_WRITING_SKILLS: WritingSkill[] = [
   },
   {
     id: 'skill-web-pacing',
-    name: 'Web連載テンポ最適化',
+    name: '网络连载节奏',
     nameJa: 'Web向け段落・テンポ最適化',
     description: '控制单段长度不超过 3 行，高信息密度且不连堆长段落',
     category: 'pacing',
@@ -358,7 +358,7 @@ export const BUILT_IN_WRITING_SKILLS: WritingSkill[] = [
   },
   {
     id: 'skill-foreshadow-pov',
-    name: '伏線仕込み・POV制御',
+    name: '伏笔与视角控制',
     nameJa: '自然な伏線配置とPOV厳守',
     description: '把伏笔自然藏进日常物件或对话顺带提及，同时死守当前视角认知边界',
     category: 'plot',

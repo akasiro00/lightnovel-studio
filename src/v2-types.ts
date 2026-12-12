@@ -20,6 +20,8 @@ export interface WorldSettings {
 }
 
 export interface PlanningData {
+  glossary?: ProjectView['glossary'];
+  writingSamples?: ProjectView['writingSamples'];
   storyOutline: string;
   theme: string;
   emotionCurve: string;
@@ -289,6 +291,8 @@ export interface RelationshipEvent extends Timestamps, FlatStoryTime {
 export type PlotThreadType = 'foreshadowing' | 'promise' | 'mystery';
 
 export interface PlotThread extends Timestamps {
+  milestone?: 'planned' | 'planted' | 'hinted' | 'partial';
+  lastProgressChapter?: number;
   id: ID;
   projectId: ID;
   type: PlotThreadType;
@@ -355,7 +359,7 @@ export interface AICandidate extends Timestamps {
   id: ID;
   projectId: ID;
   taskType: string;
-  targetType: 'chapter' | 'scene' | 'memory' | 'outline';
+  targetType: 'chapter' | 'scene' | 'memory' | 'outline' | 'edition';
   targetId?: ID;
   baseVersionId?: ID;
   baseContentHash?: string;
@@ -363,7 +367,7 @@ export interface AICandidate extends Timestamps {
   payload: unknown;
   status: CandidateStatus;
   modelInfo?: { provider?: string; model?: string; temperature?: number };
-  usage?: { inputTokens?: number; outputTokens?: number };
+  usage?: import('./services/llm-usage').LLMUsage;
   acceptedAt?: number;
   acceptedVersionId?: ID;
 }
@@ -471,7 +475,25 @@ export type BackupTableName =
   | 'characterKnowledge' | 'relationships' | 'relationshipEvents' | 'plotThreads'
   | 'memorySources' | 'aiCandidates' | 'memoryProposals' | 'memoryConflicts';
 
+export interface EditionRevision {
+  id: ID;
+  projectId: ID;
+  chapterId: ID;
+  revision: number;
+  parentId?: ID;
+  source: SourceAnchor;
+  targetStart: number;
+  targetEnd: number;
+  content: string;
+  contentHash: string;
+  createdAt: number;
+  reason: 'translation' | 'manual' | 'restore' | 'proofread';
+  candidateId?: ID;
+  partial: boolean;
+}
+
 export interface ProjectData {
+  editionRevisions: EditionRevision[];
   project: ProjectRecord;
   volumes: VolumeRecord[];
   chapters: ChapterRecord[];

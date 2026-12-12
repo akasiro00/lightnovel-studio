@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
 import type { Project, View } from '../types';
 import { newCharacter, newVolume } from '../storage';
-import { generateWorld, generateCharacterCast, generateStoryOutline, generateVolumeOutline,
+import { generateWorld, generateCharacterCast, generateVolumeOutline,
   generateVolumeChapterOutlines, generateNextEpisodeOutlines } from '../generation';
 import { db } from '../database/db';
+import { setBillingTarget } from '../llm';
+import { History, Play } from 'lucide-react';
+import { recentTasks, logTask, resumePlan, resumeChapter, failureReason, type Progress } from '../services/workshop-progress';
 import {
   appendSectionContent,
   draftSection,
@@ -21,18 +24,22 @@ import {
   unitLabels,
   type WritingMode,
 } from '../utils/writing-mode';
-import { mergeVolumeOutlines, volumeOutlineSlots, updateStoryOutline, updateVolumePlan, confirmAllOutlinesReviewed, getStaleOutlineSummary } from '../planning';
+import { mergeVolumeOutlines, volumeOutlineSlots, updateVolumePlan, confirmAllOutlinesReviewed, getStaleOutlineSummary } from '../planning';
 import { StoryOutlinePanel, VolumeOutlinePanel } from './OutlinePanels';
 import WorldPanel from './WorldPanel';
 import CharacterPanel from './CharacterPanel';
 import PlotPanel from './PlotPanel';
 import { useAIActivity } from './AIActivity';
 import { useProjectSession } from '../store/ProjectStoreContext';
-import { createChapterContentCandidate, createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import { capturePlanningBase, captureWritingBase, saveDraftCandidate, savePlanningCandidate } from '../services/ai-candidate-helpers';
+import { planStory, titleNotice } from '../services/story-plan';
+import { needsTitle } from '../utils/project-title';
 import CandidateBanner from './CandidateBanner';
+import IdeaPicker from './IdeaPicker';
 import GenrePresetPicker from './GenrePresetPicker';
 import { promptConfigStore } from '../services/prompt-config-store';
 import { NARRATIVE_VOICE_OPTIONS, type NarrativeVoice } from '../utils/prompt-presets';
+import { DisplayOrder, usePresetDisplay } from './PresetDisplay';
 import { buildGenreWorldGuidance, composeGenrePlannerDirective, type GenrePreset } from '../utils/genre-presets';
 
 interface Props {
@@ -71,6 +78,8 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
   const [promptTick, setPromptTick] = useState(0);
   const [notice, setNotice] = useState('');
   const [pendingCandidateId, setPendingCandidateId] = useState<string | undefined>(undefined);
+  const [bookNotice, setBookNotice] = useState('');
+  const [editingTitle, setEditingTitle] = useState(false);
   const [error, setError] = useState('');
   const totalTargets = project.volumes.reduce((s, v) => s + v.targetChapterCount, 0);
   const filled = project.chapters.filter(c => c.content.trim()).length;
@@ -79,6 +88,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
   const staleSummary = getStaleOutlineSummary(project);
   void promptTick;
   const promptWorkspace = promptConfigStore.getEffective(project.id, project.lang);
+  const { label, voiceLabel } = usePresetDisplay();
 
   const handleModeChange = (nextMode: WritingMode) => {
     if (nextMode === mode) return;
@@ -123,7 +133,10 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
     }
   };
 
-  const planAll = async () => {
+  const [tasks, setTasks] = useState(() => recentTasks(project.id));
+  const log = (task: Progress) => setTasks(logTask(project.id, task));
+  const planAll = async (resume?: Progress) => {
+    setBookNotice('');
     setError('');
     setNotice('');
     setPendingCandidateId(undefined);
@@ -134,22 +147,25 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
     }
     const release = activity.begin('AI 一键规划全书');
     if (!release) return;
-    const setStageStatus = (text: string) => { setMessage(text); activity.setStatus(text); };
+    let task: Progress = { kind: 'plan', time: resume?.time ?? Date.now(), status: 'running', stage: '准备规划', candidate: resume?.candidate };
+    const setStageStatus = (text: string) => { setMessage(text); activity.setStatus(text); log(task = { ...task, stage: text }); };
     let working = project;
     let stage: Step = 'story';
     let draftCandidateId: string | undefined;
-    let checkpointQueue = Promise.resolve();
+    let baseHash: string;
     let generated = false;
     const save = (p: Project) => { working = p; };
-    const checkpoint = () => {
-      const snapshot = working;
-      checkpointQueue = checkpointQueue.then(async () => {
-        draftCandidateId = await createProjectSnapshotCandidate(session, snapshot, 'one_click_planning', snapshot.id, draftCandidateId);
-      });
-      return checkpointQueue;
+    const checkpoint = async () => {
+      draftCandidateId = await savePlanningCandidate(session, working, 'one_click_planning', baseHash, draftCandidateId);
+      log(task = { ...task, candidate: draftCandidateId });
     };
     try {
-      await session.saveNow();
+      baseHash = await capturePlanningBase(session, project);
+      if (resume?.candidate) {
+        working = await resumePlan(project.id, resume.candidate, baseHash);
+        draftCandidateId = resume.candidate;
+        generated = true;
+      }
       if (!working.volumes.length) {
         const volumes = Array.from({ length: volumeCount }, (_, i) => ({
           ...newVolume(i + 1, Math.floor(chapterCount / volumeCount) + (i < chapterCount % volumeCount ? 1 : 0)),
@@ -157,15 +173,16 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
         }));
         save({ ...working, volumes });
       }
-      if (!working.storyOutline.trim()) {
-        setStageStatus(`规划${labels.storyTitle}…`);
+      if (!working.storyOutline.trim() || needsTitle(working.title)) {
+        setStageStatus(working.storyOutline.trim() ? '为作品拟定书名…' : `规划${labels.storyTitle}…`);
         const plannerPrompt = composeGenrePlannerDirective(
           promptConfigStore.getRolePrompt(working.id, working.lang, 'planner'),
           working.genre,
           working.lang,
         );
-        save(updateStoryOutline(working, await generateStoryOutline(working, plannerPrompt)));
+        save(await planStory(working, 'fill', plannerPrompt));
         generated = true; await checkpoint();
+        setBookNotice(titleNotice(project, working));
       }
       stage = 'world';
       if (!working.world.overview.trim()) {
@@ -193,6 +210,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
           working.genre,
           working.lang,
         );
+        setBillingTarget({ volumeId: volume.id });
         const result = await generateVolumeOutline(working, volume, plannerPrompt);
         save(updateVolumePlan(working, volume.id, {
           ...result,
@@ -211,6 +229,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
           if (existingCount > 0) continue;
           const batchSize = Math.max(1, Math.min(20, volume.targetChapterCount || rollingCount));
           setStageStatus(`规划第${volume.number}篇首批 ${batchSize} 话大纲…`);
+          setBillingTarget({ volumeId: volume.id });
           const outlines = await generateNextEpisodeOutlines(working, volume, batchSize, openThreads);
           save(mergeVolumeOutlines(working, volume.id, outlines));
           generated = true;
@@ -220,30 +239,30 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
         for (const volume of working.volumes) {
           if (working.chapters.some(c => c.volumeId === volume.id && c.outlineStale)) throw new Error(`第${volume.number}卷已有章纲需要复核，请在章纲模块确认或重写`);
           setStageStatus(`展开第${volume.number}卷章纲…`);
-          await generateVolumeChapterOutlines(working, volume, outlines => {
+          setBillingTarget({ volumeId: volume.id });
+          await generateVolumeChapterOutlines(working, volume, async outlines => {
             save(mergeVolumeOutlines(working, volume.id, outlines));
             generated = true;
-            void checkpoint();
+            await checkpoint();
             setStageStatus(`第${volume.number}卷章纲候选 ${outlines.length}/${volume.targetChapterCount}`);
           }, volumeOutlineSlots(working, volume.id));
-          await checkpointQueue;
         }
       }
       if (generated && !draftCandidateId) await checkpoint();
-      await checkpointQueue;
       setStep('writing');
+      log({ ...task, status: 'done', stage: '全书规划完成' });
       setPendingCandidateId(draftCandidateId);
       setNotice(generated ? '全书规划候选已保存，你可以立即接受并生效，或去候选审核逐项查看。' : '当前规划没有缺失内容，无需生成候选。');
     } catch (e) {
-      await checkpointQueue.catch(() => {});
+      log({ ...task, status: 'paused', reason: failureReason(e) });
       setStep(stage);
       setPendingCandidateId(draftCandidateId);
-      setError(`${steps.find(s => s.key === stage)?.label}生成失败：${e instanceof Error ? e.message : '请重试'}。${draftCandidateId ? '已完成部分已保存为待审核候选，点击下方「立即接受并生效」后即可再次点击继续补全。' : '尚未产生可审核结果。'}`);
+      setError(`${steps.find(s => s.key === stage)?.label}生成失败：${e instanceof Error ? e.message : '请重试'}。${draftCandidateId ? '已保留待审候选，可从最近任务继续。' : '尚未产生可审核结果。'}`);
     } finally { setMessage(''); release(); }
   };
 
-  const write = async (chapterId?: string) => {
-    const chapters = chapterId ? project.chapters.filter(c => c.id === chapterId) : project.chapters.filter(c => !c.content.trim());
+  const write = async (chapterId?: string, resume?: Progress) => {
+    const chapters = chapterId ? project.chapters.filter(c => c.id === chapterId) : project.chapters.filter(c => !c.content.trim() && (!resume || resume.chapters?.includes(c.id)));
     if (!chapterId && chapters.length > 3) {
       const ok = window.confirm(`即将依次生成 ${chapters.length} 章正文，耗时可能较长（可随时点击右下角停止，已完成章节会自动保留）。是否继续？`);
       if (!ok) return;
@@ -256,9 +275,20 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
     setPendingCandidateId(undefined);
     let working = project;
     const createdIds: string[] = [];
+    let task: Progress = { kind: 'write', time: resume?.time ?? Date.now(), stage: '准备正文', status: 'running', chapters: chapters.map(c => c.id), completed: resume?.completed };
     try {
       await session.saveNow();
       for (const chapter of chapters) {
+        log(task = { ...task, stage: `第 ${chapter.number} 章 · ${createdIds.length}/${chapters.length} 已完成` });
+        const previous = task.completed?.[chapter.id];
+        if (previous) {
+          const content = await resumeChapter(project.id, chapter.id, previous);
+          working = { ...working, chapters: working.chapters.map(c => c.id === chapter.id ? { ...c, content } : c) };
+          createdIds.push(previous);
+          continue;
+        }
+        setBillingTarget({ volumeId: chapter.volumeId, chapterId: chapter.id });
+        const base = await captureWritingBase(project.id, chapter);
         const volume = working.volumes.find(v => v.id === chapter.volumeId);
         if (!working.storyOutline.trim() || !volume?.outline.trim() || !chapter.summary.trim()) {
           throw new Error(`请先完成${labels.storyTitle}、本${labels.volume}${labels.volumeOutline}和本${labels.chapter}${labels.chapterOutline}`);
@@ -332,9 +362,11 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
           chapters: working.chapters.map(c => c.id === chapter.id
             ? { ...c, content: finalContent, wordCount: finalContent.replace(/\s/g, '').length } : c),
         };
-        const id = await createChapterContentCandidate(session, working.id, chapter.id, 'chapter_draft', finalContent, finalContent);
+        const id = await saveDraftCandidate(session, base, 'chapter_draft', finalContent, finalContent);
         createdIds.push(id);
+        log(task = { ...task, completed: { ...task.completed, [chapter.id]: id } });
       }
+      log({ ...task, status: 'done', stage: `正文完成 ${createdIds.length} 章` });
       if (createdIds.length === 1) {
         setPendingCandidateId(createdIds[0]);
         setNotice('正文候选已保存，你可以立即接受并生效，或去候选审核查看对比。');
@@ -343,7 +375,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
       } else {
         setNotice('当前没有需要生成的缺失正文。');
       }
-    } catch (e) { setError(`正文生成已暂停：${e instanceof Error ? e.message : '请重试'}。此前完成的候选已保留。`); }
+    } catch (e) { log({ ...task, status: 'paused', reason: failureReason(e) }); setError(`正文生成已暂停：${e instanceof Error ? e.message : '请重试'}。此前完成的候选已保留。`); }
     finally { setMessage(''); setStreamingPreview(''); release(); }
   };
 
@@ -353,6 +385,12 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
       {steps.map((s, i) => <button key={s.key} disabled={activity.busy} className={`whitespace-nowrap text-sm px-3 py-2 rounded-lg ${step === s.key ? 'text-rose-700 bg-rose-50' : 'text-stone-500 hover:bg-stone-100'}`}
         onClick={() => { setStep(s.key); setError(''); }}>{i + 1} {s.label}</button>)}
     </nav>
+    {!!tasks.length && <details className="max-h-44 shrink-0 overflow-auto border-b bg-white px-6 py-2 text-xs text-stone-600">
+      <summary className="cursor-pointer"><History className="mr-2 inline" size={14}/>最近任务 · {tasks[0].stage} {tasks[0].reason}</summary>
+      {tasks.map(t => <div key={t.time} className="flex flex-wrap items-center gap-3 py-1"><time>{new Date(t.time).toLocaleString()}</time>{t.stage} {t.reason}
+        {t.status !== 'done' && <button disabled={activity.busy} className="btn-ghost" onClick={() => t.kind === 'plan' ? planAll(t) : write(undefined, t)}><Play size={13}/>从断点继续</button>}
+        <button className="text-rose-700" onClick={() => onNavigate('candidates')}>查看候选</button></div>)}
+    </details>}
     {message && <p role="status" className="text-sm text-rose-700 bg-rose-50 px-6 py-3">{message}</p>}
     {error && <p role="alert" className="text-sm text-rose-700 bg-rose-50 px-6 py-3">{error}</p>}
     {error && staleSummary.hasStale && step !== 'writing' && (
@@ -369,7 +407,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
           key={pendingCandidateId ?? notice}
           candidateId={pendingCandidateId}
           tone={error && pendingCandidateId ? 'warning' : 'success'}
-          message={error && pendingCandidateId ? '已完成前面阶段的规划，点击右侧按钮立即应用已生成部分：' : notice}
+          message={(pendingCandidateId ? bookNotice : '') + (error && pendingCandidateId ? '已完成部分规划，可审核后应用。' : notice)}
           onAccepted={() => { setError(''); setNotice('已接受规划并写入当前作品，可继续补全或微调。'); setPendingCandidateId(undefined); }}
           onNavigateCandidates={() => onNavigate('candidates')}
           onDismiss={() => { setNotice(''); setPendingCandidateId(undefined); }}
@@ -420,8 +458,13 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
             </div>
           </div>
         )}
+        <label className="field-label" htmlFor="work-title">{label('作品名（可选）', '作品名（任意）')}</label>
+        <input id="work-title" className="field-input mb-4" value={!editingTitle && needsTitle(project.title) ? '' : project.title}
+          placeholder={label('留空由 AI 规划时拟名', '空欄なら構成時に AI が提案')}
+          onBlur={() => setEditingTitle(false)} onChange={e => { setEditingTitle(true); onChange({ ...project, title: e.target.value }); }}/>
         <label className="field-label" htmlFor="concept">作品概念</label>
         <textarea id="concept" rows={5} className="field-input mb-5" value={project.summary} onChange={e => onChange({ ...project, summary: e.target.value })} placeholder="用一句话描述你想写的轻小说……" />
+        <IdeaPicker project={project} onStage={id => { setBookNotice(''); setError(''); setNotice('已保存创意候选。'); setPendingCandidateId(id); }}/>
         <GenrePresetPicker
           project={project}
           onChange={onChange}
@@ -511,7 +554,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
           <label className="text-sm">{mode === 'web' ? '首批规划话数' : '全书目标章节数'}<input className="field-input mt-2" type="number" min={volumeCount} max={500} value={chapterCount} onChange={e => setChapterCount(Number(e.target.value))} /></label>
         </div> : <p className="text-sm text-stone-500 mb-5">已规划 {project.volumes.length} {labels.volume}，共 {totalTargets} {labels.chapter}。可在「{labels.volumeTitle}」模块添加{labels.volume}并调整{labels.chapter}数。</p>}
         <div className="flex flex-wrap gap-3 mb-4">
-          <button className="btn-primary" onClick={planAll}>{mode === 'web' ? 'AI 一键补全主线、篇纲与首批话纲' : 'AI 一键补全总纲、卷纲与章纲'}</button>
+          <button className="btn-primary" onClick={() => planAll()}>{mode === 'web' ? 'AI 一键补全主线、篇纲与首批话纲' : 'AI 一键补全总纲、卷纲与章纲'}</button>
           <button className="btn-ghost" onClick={() => setStep('story')}>手动规划{labels.storyTitle}</button>
         </div>
         <p className="text-xs text-stone-400">保留已手填的总纲、卷纲和章纲。逐层生成并保存，失败后再次点击继续；每批最多生成 10 章章纲。</p>
@@ -537,7 +580,8 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
         <p className="text-sm text-stone-500 mb-4">已完成 {filled}/{project.chapters.length} {labels.chapter}正文（单{labels.chapter}目标约 {effectiveTargetLength} 字{mode === 'bunko' ? '，未拆节将自动拆节后逐节写' : ''}）。</p>
         <div className="bg-white border border-stone-200 rounded-xl p-3.5 mb-5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-stone-700">写作风格与 Skill 配置（写入正文时自动生效）</span>
+            <span className="text-xs font-semibold text-stone-700">写作风格与技巧</span>
+            <DisplayOrder />
             <button type="button" className="text-xs text-rose-600 hover:underline" onClick={() => onNavigate('prompts')}>
               前往提示词与文风管理 →
             </button>
@@ -555,7 +599,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
               <option value="">默认文风（不额外限定）</option>
               {promptWorkspace.styles.map(style => (
                 <option key={style.id} value={style.id}>
-                  {project.lang === 'ja' && style.nameJa ? style.nameJa : style.name}
+                  {label(style.name, style.nameJa)}
                 </option>
               ))}
             </select>
@@ -569,7 +613,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
               }}
             >
               {NARRATIVE_VOICE_OPTIONS.map(opt => (
-                <option key={opt.value || 'default'} value={opt.value}>{opt.label}</option>
+                <option key={opt.value || 'default'} value={opt.value}>{voiceLabel(opt.value)}</option>
               ))}
             </select>
           </div>
@@ -589,7 +633,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
                     active ? 'border-rose-300 bg-rose-50 text-rose-700' : 'border-stone-200 bg-stone-50 text-stone-600 hover:bg-stone-100'
                   }`}
                 >
-                  {active ? '✓ ' : ''}{project.lang === 'ja' && skill.nameJa ? skill.nameJa : skill.name}
+                  {active ? '✓ ' : ''}{label(skill.name, skill.nameJa)}
                 </button>
               );
             })}

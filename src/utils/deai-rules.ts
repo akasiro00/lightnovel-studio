@@ -418,11 +418,12 @@ export function buildDeaiPrompt(params: {
     return `あなたは熟練の日本のライトノベル編集者兼作家です。以下の本文を「AIらしさ・機械的な定型文・説明調（スロップ）」を徹底的に取り除いた、人間味と呼吸感のある自然な小説本文へ磨き直してください。
 
 【作品】${params.title}（${params.genre}）
-${params.contextPreview ? `【参照コンテキスト】\n${params.contextPreview}\n` : ''}【適用する脱AIルール】
+【適用する脱AIルール】
 ${rulesText}
 
 【絶対に使用禁止の語句・表現（以下の語句は別の具体的な描写や自然な言い回しへ必ず置き換えること）】
 ${bannedText}
+${params.contextPreview ? `【参照コンテキスト】\n${params.contextPreview}\n` : ''}
 ${hitSummary ? `\n【今回検出された要修正箇所】\n${hitSummary}\n` : ''}${params.extraInstruction?.trim() ? `【作者からの追加指示】${params.extraInstruction.trim()}\n` : ''}
 【出力ルール】
 1. 物語の事実関係・時系列・人物の知識境界・前後の文脈接続は絶対に変えないこと
@@ -436,11 +437,12 @@ ${params.text}`;
   return `你是一位经验丰富的中文轻小说主编与人类作家。请对下面的小说正文做「去 AI 味」精修：剥离机械句式、翻译腔、套路描写与说教总结，恢复真人作家的细节质感、节奏呼吸感与克制留白。
 
 【作品】${params.title}（${params.genre}）
-${params.contextPreview ? `【参考上下文】\n${params.contextPreview}\n` : ''}【必须执行的去 AI 味规则】
+【必须执行的去 AI 味规则】
 ${rulesText}
 
 【严格禁用词与套话（正文中绝不能原样出现，出现时必须拆解改写为具体动作、感官或口语表达）】
 ${bannedText}
+${params.contextPreview ? `【参考上下文】\n${params.contextPreview}\n` : ''}
 ${hitSummary ? `\n【本次本地体检命中的待清洗项（请重点替换）】\n${hitSummary}\n` : ''}${params.extraInstruction?.trim() ? `【作者额外要求】${params.extraInstruction.trim()}\n` : ''}
 【输出红线】
 1. 只重塑文风、句式与表达质感，严禁改动剧情事实、时间顺序、因果逻辑与角色认知边界

@@ -276,7 +276,8 @@ export class ProjectRepository {
 
   async purge(id: string): Promise<void> {
     const projectTables = PROJECT_DATA_TABLES.map(name => this.database.table(name));
-    await this.database.transaction('rw', projectTables, async () => {
+    await this.database.transaction('rw', [...projectTables, this.database.syncBases], async () => {
+      await this.database.syncBases.delete(id);
       for (const name of PROJECT_DATA_TABLES) {
         const table = this.database.table(name);
         if (name === 'projects') await table.delete(id);

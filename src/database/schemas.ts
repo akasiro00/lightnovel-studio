@@ -28,6 +28,11 @@ const webSerialSchema = z.object({
 }).strict();
 
 const planningSchema = z.object({
+  glossary: z.array(z.object({
+    source: z.string().trim().min(1), japanese: z.string().trim().min(1), reading: z.string(), aliases: z.array(z.string()),
+    category: z.enum(['person', 'place', 'other']), locked: z.boolean(), fromChapter: z.number().int().positive(),
+  }).strict()).optional(),
+  writingSamples: z.object({ zh: z.string().max(2000).optional(), ja: z.string().max(2000).optional() }).strict().optional(),
   storyOutline: z.string(), theme: z.string(), emotionCurve: z.string(),
   foreshadowing: z.string(), targetLength: z.string(),
   targetChapterCount: z.number().int().nonnegative().optional(),
@@ -86,6 +91,19 @@ const relationNoteSchema = z.object({ name: z.string(), type: z.string(), feelin
 const characterVersionSchema = z.object({
   id, label: z.string(), appearance: z.string(), personality: z.string(), speech: z.string(),
 }).strict();
+const voiceFields = z.object({
+  archetype: z.object({ id, voiceId: id, revision: z.number().int().positive() }).optional(),
+  lockedTraits: z.array(z.enum(['personalityKeywords', 'publicFace', 'privateFace', 'goal', 'weaknesses', 'arc', 'habits', 'speech'])).optional(),
+  voice: z.object({
+    enabled: z.boolean(), pronoun: z.string(), register: z.enum(['casual', 'polite', 'adaptive']),
+    style: z.string(), phrase: z.string(), trigger: z.string(), frequency: z.enum(['off', 'rare', 'occasional']),
+  }).optional(),
+  addressRules: z.array(z.object({
+    targetId: id, timelineId: id, from: z.number().int(), address: z.string().trim().min(1),
+    occasion: z.enum(['general', 'public', 'private']).optional(),
+  })).optional(),
+});
+
 const characterProfileSchema = z.object({
   name: z.string(), role: z.enum(['主角', '女主', '反派', '配角', '其他']),
   age: z.string(), gender: z.string(), height: z.string(), build: z.string(), affiliation: z.string(),
@@ -103,7 +121,8 @@ export const storyEntitySchema = z.object({
   canonicalName: z.string(), aliases: z.array(z.string()),
   profile: z.union([characterProfileSchema, z.record(z.string(), z.unknown())]).optional(),
   ...timestamps,
-}).strict();
+}).strict().refine(row => row.type !== 'character' || !row.profile || voiceFields.safeParse(row.profile).success,
+  '角色的原型、锁定字段或称呼配置无效');
 
 export const documentVersionSchema = z.object({
   id, projectId: id, chapterId: id, sceneId: id.optional(), revision: z.number().int().positive(),
@@ -163,6 +182,8 @@ export const relationshipEventSchema = z.object({
 }).strict();
 
 export const plotThreadSchema = z.object({
+  milestone: z.enum(['planned', 'planted', 'hinted', 'partial']).optional(),
+  lastProgressChapter: z.number().int().positive().optional(),
   id, projectId: id, type: z.enum(['foreshadowing', 'promise', 'mystery']), title: z.string(),
   description: z.string(), introducedAt: storyTimeSchema, introducedInChapterId: id.optional(),
   introducedInSceneId: id.optional(), status: z.enum(['open', 'developing', 'resolved', 'abandoned']),
@@ -184,7 +205,7 @@ export const memorySourceSchema = z.object({
 }).strict();
 
 export const aiCandidateSchema = z.object({
-  id, projectId: id, taskType: z.string(), targetType: z.enum(['chapter', 'scene', 'memory', 'outline']),
+  id, projectId: id, taskType: z.string(), targetType: z.enum(['chapter', 'scene', 'memory', 'outline', 'edition']),
   targetId: id.optional(), baseVersionId: id.optional(),
   baseContentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   baseProjectHash: z.string().regex(/^[a-f0-9]{64}$/).optional(), payload: z.unknown(),
@@ -192,7 +213,12 @@ export const aiCandidateSchema = z.object({
   modelInfo: z.object({
     provider: z.string().optional(), model: z.string().optional(), temperature: z.number().optional(),
   }).strict().optional(),
-  usage: z.object({ inputTokens: z.number().nonnegative().optional(), outputTokens: z.number().nonnegative().optional() }).strict().optional(),
+  usage: z.object({
+    inputTokens: z.number().nonnegative().optional(), outputTokens: z.number().nonnegative().optional(),
+    cachedInputTokens: z.int().nonnegative().optional(), cacheWriteTokens: z.int().nonnegative().optional(),
+    uncachedInputTokens: z.int().nonnegative().optional(), reasoningTokens: z.int().nonnegative().optional(),
+    totalTokens: z.int().nonnegative().optional(), partial: z.boolean().optional(),
+  }).strict().optional(),
   acceptedAt: timestamp.optional(), acceptedVersionId: id.optional(), ...timestamps,
 }).strict();
 
@@ -212,7 +238,24 @@ export const memoryConflictSchema = z.object({
   severity: z.enum(['low', 'medium', 'high', 'critical']),
 }).strict();
 
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+export const editionPayloadSchema = z.object({
+  base: z.object({
+    projectId: id, chapterId: id, projectHash: hash, sourceHash: hash, source: sourceAnchorSchema,
+    targetId: id.optional(), targetHash: hash, partial: z.boolean(),
+    range: z.object({ start: z.number().int().nonnegative(), end: z.number().int().nonnegative() }).strict(),
+  }).strict(), replacement: z.string().min(1), note: z.string(), mode: z.enum(['natural', 'faithful', 'adapt', 'proofread']),
+}).strict();
+
+export const editionRevisionSchema = z.object({
+  id, projectId: id, chapterId: id, revision: z.number().int().positive(), parentId: id.optional(),
+  source: sourceAnchorSchema, targetStart: z.number().int().nonnegative(), targetEnd: z.number().int().positive(),
+  content: z.string().min(1), contentHash: z.string().regex(/^[a-f0-9]{64}$/), createdAt: timestamp,
+  reason: z.enum(['translation', 'manual', 'restore', 'proofread']), candidateId: id.optional(), partial: z.boolean(),
+}).strict();
+
 export const projectDataSchema = z.object({
+  editionRevisions: z.array(editionRevisionSchema).optional(),
   project: projectRecordSchema,
   volumes: z.array(volumeRecordSchema), chapters: z.array(chapterRecordSchema),
   scenes: z.array(sceneRecordSchema), entities: z.array(storyEntitySchema),

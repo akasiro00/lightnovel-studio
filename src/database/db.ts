@@ -6,6 +6,7 @@ import type {
   CharacterKnowledge,
   CharacterState,
   DocumentVersion,
+  EditionRevision,
   MemoryConflict,
   MemoryProposal,
   MemorySource,
@@ -21,19 +22,21 @@ import type {
 } from '../v2-types';
 
 export const DB_NAME = 'lightnovel-studio-v2';
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export const PROJECT_DATA_TABLES = [
   'projects', 'volumes', 'chapters', 'scenes', 'entities', 'documentVersions',
   'canonFacts', 'storyEvents', 'characterStates', 'characterKnowledge',
   'relationships', 'relationshipEvents', 'plotThreads', 'memorySources',
-  'aiCandidates', 'memoryProposals', 'memoryConflicts',
+  'aiCandidates', 'memoryProposals', 'memoryConflicts', 'editionRevisions',
 ] as const;
 
-export const ALL_DATA_TABLES = [...PROJECT_DATA_TABLES, 'schemaMigrations'] as const;
+export const ALL_DATA_TABLES = [...PROJECT_DATA_TABLES, 'schemaMigrations', 'syncBases'] as const;
 export type ProjectDataTableName = typeof PROJECT_DATA_TABLES[number];
 
 export class LightNovelStudioDatabase extends Dexie {
+  editionRevisions!: Table<EditionRevision, string>;
+  syncBases!: Table<{ projectId: string; checksum: string; localChecksum: string }, string>;
   documentVersions!: Table<DocumentVersion, string>;
   schemaMigrations!: Table<SchemaMigrationRun, string>;
   projects!: Table<ProjectRecord, string>;
@@ -88,6 +91,10 @@ export class LightNovelStudioDatabase extends Dexie {
       memoryProposals: 'id, projectId, status, candidateId, createdAt',
       memoryConflicts: 'id, projectId, proposalId, type, severity',
       scenes: 'id, projectId, chapterId, [chapterId+order], *participantEntityIds',
+    });
+    this.version(4).stores({
+      editionRevisions: 'id, projectId, chapterId, &[chapterId+revision], [projectId+chapterId]',
+      syncBases: 'projectId',
     });
   }
 }

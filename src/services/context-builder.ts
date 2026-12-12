@@ -1,4 +1,6 @@
 import { db } from '../database/db';
+import { compilePrompt } from './prompt-compiler';
+import { loadRules, prioritize, referenceId } from './reference-preferences';
 import type {
   CanonFact,
   CharacterKnowledge,
@@ -25,6 +27,7 @@ const HISTORY_KEY = 'lns_context_debug_history_v2';
 const HISTORY_SETTINGS_KEY = 'lns_context_debug_settings_v2';
 
 interface DebugSettings {
+  fullText?: boolean;
   enabled: boolean;
   maxEntries: number;
 }
@@ -53,9 +56,9 @@ const TASK_WEIGHTS: Record<WritingTaskType, SectionWeights> = {
 const TECHNIQUES: Record<WritingTaskType, { zh: string; ja: string }> = {
   chapter_plan: { zh: '先确定本章的目标、冲突、转折与结尾悬念；每个节拍必须推进至少一条剧情线。', ja: '章の目標、対立、転換、最後の引きを先に定め、各ビートで少なくとも一つの筋を進める。' },
   scene_plan: { zh: '用目标—阻力—转折—结果组织场景，明确进入和离开场景时发生了什么变化。', ja: '目標・障害・転換・結果でシーンを組み、開始時と終了時の変化を明確にする。' },
-  draft_scene: { zh: '以可观察的动作、感官和对话承载信息，避免用说明替代戏剧行动。', ja: '観察できる行動、感覚、会話で情報を運び、説明でドラマ上の行動を置き換えない。' },
-  continue_scene: { zh: '承接当前文本最后一个动作或话轮，保持语气、时态与空间连续。', ja: '現在の本文の最後の動作または発話から続け、語調・時制・空間の連続性を保つ。' },
-  rewrite_selection: { zh: '保留原段落的事实功能和上下文接口，只重写用户指定的表达问题。', ja: '元の段落の事実上の役割と前後の接続を保ち、指定された表現上の問題だけを書き直す。' },
+  draft_scene: { zh: '从眼下要做的事切入。让阻力改变人物的下一步，用读者看得见的选择或变化收住，不替人物总结感受。', ja: '視点人物が観察できる行動や会話から、相手の狙いをにじませる。思惑が外れた瞬間の反応を追い、選択の結果を見せたところで止める。' },
+  continue_scene: { zh: '沿用前文人称、时态和叙述距离。先回应尚未结束的动作或问话，保持空间与持物连续，不另起一遍开场。', ja: '直前の人称と語りの距離を保つ。返事を待つ台詞や途中の動作を受け、立ち位置と手にした物を引き継ぐ。場面を最初から説明し直さない。' },
+  rewrite_selection: { zh: '只处理指定的表达问题。逐一核对动作主体、否定范围、先后与专名，保留原有歧义，不把暗示改成明说。', ja: '指定箇所の表現だけを直す。動作主、否定の範囲、出来事の順序、固有名詞は変えない。意図的な曖昧さを残し、行間を説明で埋めない。' },
   dialogue: { zh: '每个角色使用其已知信息和说话习惯；潜台词来自目标差异，不用台词直接解释设定。', ja: '各人物は自分が知る情報と話し方だけを使い、目的のずれを含意にし、台詞で設定を直接説明しない。' },
   continuity_review: { zh: '逐项核对时间、地点、持有物、角色知识、关系阶段与未回收承诺。', ja: '時間、場所、所持品、人物の認識、関係段階、未回収の約束を順に照合する。' },
 };
@@ -187,21 +190,31 @@ function renderExcerpts(excerpts: SourceExcerpt[], lang: 'zh' | 'ja'): string {
   ).join('\n');
 }
 
-function renderPrompt(pack: Omit<ContextPack, 'promptPreview'>, lang: 'zh' | 'ja'): string {
+function taskLayers(pack: Omit<ContextPack, 'promptPreview'>, lang: 'zh' | 'ja') {
   const request = pack.request;
   const ja = lang === 'ja';
-  const lines = [
+  const rules = [
     ja ? '# システムと境界' : '# 系统与边界',
     ja ? 'あなたは小説執筆の協力者である。確認済みの正典を類似本文より優先し、提示されていない事実を捏造せず、人物の認識境界を越えさせないこと。' : '你是小说写作协作者。已确认正典高于相似文本；不得编造未提供的事实或让角色越过知识边界。',
     '',
     ja ? '# 現在のタスク' : '# 当前任务',
     `${ja ? 'タスク種別' : '任务类型'}：${request.taskType}`,
-    `${ja ? '作者指示' : '作者指令'}：${request.userInstruction}`,
+  ].join('\n');
+  const focus = [
     `${ja ? '章' : '章节'}：${request.chapterId ?? (ja ? '未指定' : '未指定')}；${ja ? 'シーン' : '场景'}：${request.sceneId ?? (ja ? '未指定' : '未指定')}；${ja ? '物語時刻' : '故事时刻'}：${storyTimeLabel(request.storyTime, lang)}`,
     `POV：${pack.pov.name}；${ja ? '開示モード' : '披露模式'}：${request.disclosure}`,
-    '',
+  ].join('\n');
+  return { rules, focus, instruction: `${ja ? '作者指示' : '作者指令'}：${request.userInstruction}` };
+}
+
+export function renderPrompt(pack: Omit<ContextPack, 'promptPreview'>, lang: 'zh' | 'ja'): string {
+  const ja = lang === 'ja';
+  const { rules, focus, instruction } = taskLayers(pack, lang);
+  const references = [
     ja ? '# ハード制約と正典' : '# 硬约束与正典',
     renderItems(pack.hardConstraints) || (ja ? '- なし' : '- 无'),
+    '',
+    focus,
     '',
     ja ? '# POVの認識' : '# POV 认知',
     renderItems(pack.pov.knowledge) || (ja ? '- 設定済みの認識なし' : '- 无已建立认知'),
@@ -217,23 +230,25 @@ function renderPrompt(pack: Omit<ContextPack, 'promptPreview'>, lang: 'zh' | 'ja
     '',
     ja ? '# プロットスレッド' : '# 剧情线',
     renderItems(pack.threads) || (ja ? '- なし' : '- 无'),
+  ].join('\n');
+  const body = [
+    ja ? '# 動的技法' : '# 动态技法',
+    renderItems(pack.techniques) || (ja ? '- なし' : '- 无'),
     '',
     ja ? '# 原文根拠' : '# 原文证据',
     renderExcerpts(pack.excerpts, lang) || (ja ? '- なし' : '- 无'),
     '',
     ja ? '# 現在の本文' : '# 当前文本',
     pack.currentText.map(text => `- ${text}`).join('\n') || (ja ? '- なし' : '- 无'),
-    '',
-    ja ? '# 動的技法' : '# 动态技法',
-    renderItems(pack.techniques) || (ja ? '- なし' : '- 无'),
-  ];
-  return lines.join('\n');
+  ].join('\n');
+  return compilePrompt({ rules: [rules], references: [references], body: [body], request: [instruction] });
 }
 
-function sectionBudgets(pack: Omit<ContextPack, 'promptPreview'>, promptPreview: string, lang: 'zh' | 'ja'): Record<string, number> {
-  const prefix = promptPreview.split(lang === 'ja' ? '# ハード制約と正典' : '# 硬约束与正典')[0] ?? '';
+export function sectionBudgets(pack: Omit<ContextPack, 'promptPreview'>, promptPreview: string, lang: 'zh' | 'ja'): Record<string, number> {
+  const { rules, focus, instruction } = taskLayers(pack, lang);
+  const extra = Math.max(0, estimateTokens(promptPreview) - estimateTokens(renderPrompt(pack, lang)));
   return {
-    task: estimateTokens(prefix),
+    task: estimateTokens([rules, focus, instruction].join('\n')) + extra,
     hardConstraints: estimateTokens(renderItems(pack.hardConstraints)),
     knowledge: estimateTokens(renderItems(pack.pov.knowledge)),
     characters: estimateTokens(renderItems(pack.characters)),
@@ -251,6 +266,12 @@ function safeStorage(): Storage | undefined {
   catch { return undefined; }
 }
 
+type DebugSummary = { request: Pick<ContextRequest, 'projectId' | 'taskType'>; budget: { used: number } };
+export type DebugEntry = ContextPack | DebugSummary;
+function summary(entry: DebugEntry): DebugSummary {
+  return { request: { projectId: entry.request.projectId, taskType: entry.request.taskType }, budget: { used: entry.budget.used } };
+}
+
 export class ContextDebugHistory {
   getSettings(): DebugSettings {
     const storage = safeStorage();
@@ -259,6 +280,7 @@ export class ContextDebugHistory {
       const parsed = JSON.parse(storage.getItem(HISTORY_SETTINGS_KEY) ?? '{}') as Partial<DebugSettings>;
       return {
         enabled: parsed.enabled ?? true,
+        fullText: parsed.fullText === true,
         maxEntries: Math.max(1, Math.min(100, parsed.maxEntries ?? 30)),
       };
     } catch { return { enabled: true, maxEntries: 30 }; }
@@ -268,17 +290,27 @@ export class ContextDebugHistory {
     const next = { ...this.getSettings(), ...settings };
     next.maxEntries = Math.max(1, Math.min(100, Math.round(next.maxEntries)));
     const storage = safeStorage();
-    if (storage) storage.setItem(HISTORY_SETTINGS_KEY, JSON.stringify(next));
+    if (storage) {
+      if (!next.fullText || !this.getSettings().fullText) this.read(false);
+      storage.setItem(HISTORY_SETTINGS_KEY, JSON.stringify(next));
+    }
     return next;
   }
 
-  list(projectId: ID): ContextPack[] {
+  private read(fullText = this.getSettings().fullText): DebugEntry[] {
     const storage = safeStorage();
     if (!storage) return [];
     try {
-      const entries = JSON.parse(storage.getItem(HISTORY_KEY) ?? '[]') as ContextPack[];
-      return entries.filter(entry => entry.request.projectId === projectId);
+      const entries = JSON.parse(storage.getItem(HISTORY_KEY) ?? '[]') as DebugEntry[];
+      if (fullText) return entries;
+      const safe = entries.map(summary);
+      if (entries.some(e => 'promptPreview' in e)) storage.setItem(HISTORY_KEY, JSON.stringify(safe));
+      return safe;
     } catch { return []; }
+  }
+
+  list(projectId: ID) {
+    return this.read().filter(entry => entry.request.projectId === projectId);
   }
 
   record(pack: ContextPack): void {
@@ -286,8 +318,8 @@ export class ContextDebugHistory {
     const settings = this.getSettings();
     if (!storage || !settings.enabled) return;
     try {
-      const existing = JSON.parse(storage.getItem(HISTORY_KEY) ?? '[]') as ContextPack[];
-      storage.setItem(HISTORY_KEY, JSON.stringify([pack, ...existing].slice(0, settings.maxEntries)));
+      const existing = this.read(settings.fullText);
+      storage.setItem(HISTORY_KEY, JSON.stringify([settings.fullText ? pack : summary(pack), ...existing].slice(0, settings.maxEntries)));
     } catch {
       // Debug history must never block generation when browser storage is full.
     }
@@ -305,6 +337,7 @@ export class ContextDebugHistory {
 }
 
 export const contextDebugHistory = new ContextDebugHistory();
+contextDebugHistory.list(''); // Sanitize legacy histories before an opt-in can expose them.
 
 export class ContextBuilder {
   async buildContext(request: ContextRequest): Promise<ContextPack> {
@@ -507,6 +540,7 @@ export class ContextBuilder {
 
     const relatedThreads: Array<{ thread: PlotThread; historicalStatus: PlotThread['status'] }> = [];
     for (const thread of threads) {
+      if (thread.milestone === 'planned') continue;
       const resolved = resolvePlotThreadAtTime(thread, request.storyTime);
       if (resolved.include) relatedThreads.push({ thread, historicalStatus: resolved.historicalStatus });
       else if (resolved.reason) {
@@ -620,7 +654,7 @@ export class ContextBuilder {
       const aOrder = a.fact.validFrom?.order ?? -1;
       const bOrder = b.fact.validFrom?.order ?? -1;
       if (bOrder !== aOrder) return bOrder - aOrder;
-      return b.fact.createdAt - a.fact.createdAt;
+      return b.fact.createdAt - a.fact.createdAt || (a.fact.id < b.fact.id ? -1 : a.fact.id > b.fact.id ? 1 : 0);
     });
 
     const emptyBudget = { total: request.tokenBudget, used: 0, reserveForOutput: request.reserveForOutput, bySection: {} as Record<string, number> };
@@ -759,6 +793,14 @@ export class ContextBuilder {
       text: TECHNIQUES[request.taskType][project.lang], priority: 35, sourceIds: [], recordIds: [], knownToPov: true,
     })];
     const rawCurrentText = chapter ? splitParagraphs(chapter.content).map(paragraph => paragraph.text) : [];
+    if (!rawCurrentText.length && chapter && request.disclosure === 'omniscient' && !request.isFlashback
+      && ['draft_scene', 'continue_scene'].includes(request.taskType)) {
+      const n = chapterOrderById.get(chapter.id)!;
+      const prev = chapterRows.find(row => chapterOrderById.get(row.id) === n - 1);
+      if (prev && n - 1 <= (request.cutoffChapterNumber ?? n) && prev.content.trim()) {
+        rawCurrentText.push((project.lang === 'ja' ? '【前章の末尾】' : '【上章结尾】') + prev.content.trimEnd().slice(-450));
+      }
+    }
     let currentText = rawCurrentText;
     if (request.disclosure === 'pov_only') {
       const canonicalRecordIds = new Set<ID>([
@@ -830,11 +872,17 @@ export class ContextBuilder {
     }
 
     const weights = TASK_WEIGHTS[request.taskType];
+    const rules = loadRules(request.projectId);
     const takeItems = (entries: ContextItem[], section: keyof SectionWeights): ContextItem[] => {
       const cap = Math.max(0, Math.floor(request.tokenBudget * weights[section]));
       let used = 0;
       const kept: ContextItem[] = [];
-      for (const entry of [...entries].sort((left, right) => right.priority - left.priority)) {
+      const ordered = [...entries].sort((left, right) => right.priority - left.priority);
+      for (const entry of prioritize(ordered, rules)) {
+        if (rules[entry.id] === 'omit') {
+          dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: '作者长期排除' });
+          continue;
+        }
         if (used + entry.tokens <= cap) { kept.push(entry); used += entry.tokens; }
         else dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: `${section} 分区预算不足` });
       }
@@ -849,8 +897,12 @@ export class ContextBuilder {
 
     const excerptCap = Math.floor(request.tokenBudget * weights.excerpts);
     let excerptUsed = 0;
-    for (const excerpt of excerpts) {
+    for (const excerpt of prioritize(excerpts, rules)) {
       const tokens = estimateTokens(excerpt.text);
+      if (rules[referenceId(excerpt)] === 'omit') {
+        dropped.push({ itemId: referenceId(excerpt), title: excerpt.chapterTitle, tokens, reason: '作者长期排除' });
+        continue;
+      }
       if (excerptUsed + tokens <= excerptCap) { mutable.excerpts.push(excerpt); excerptUsed += tokens; }
       else dropped.push({ itemId: `excerpt:${excerpt.documentVersionId}:${excerpt.paragraphIndex}`, title: excerpt.chapterTitle, tokens, reason: 'excerpts 分区预算不足' });
     }

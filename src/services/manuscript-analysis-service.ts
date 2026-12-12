@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { needsTitle } from '../utils/project-title';
 import type { Character, Lang, Project, WorldBuilding } from '../types';
 import { newCharacter } from '../storage';
 import { clearGenerationResults, consumeGenerationResults, genWithMeta } from '../llm';
@@ -323,11 +324,6 @@ async function callStructuredJSON<T>(
   }
 }
 
-function isDefaultTitle(title: string): boolean {
-  const clean = title.trim();
-  return !clean || clean === '新建作品' || clean === '导入作品' || clean === 'インポート作品';
-}
-
 function isDefaultGenre(genre: string): boolean {
   const clean = genre.trim();
   return !clean || clean === '轻小说';
@@ -388,7 +384,7 @@ export function mergeReverseAnalysisIntoProject(
     return isDefaultGenre(baseProject.genre) ? normalized : baseProject.genre;
   })();
 
-  const resolvedTitle = synthesized.titleSuggestion?.trim() && isDefaultTitle(baseProject.title)
+  const resolvedTitle = synthesized.titleSuggestion?.trim() && needsTitle(baseProject.title)
     ? synthesized.titleSuggestion.trim()
     : baseProject.title;
 
@@ -672,13 +668,13 @@ export async function analyzeProjectManuscript(
   let candidateId: string | undefined;
   let workingProject: Project = structuredClone(project);
 
+  const baseProjectHash = await projectService.getAggregateHash(project.id);
   const persistCheckpoint = async (snapshot: Project) => {
     await options.onBeforeCheckpoint?.();
     const telemetry = consumeGenerationResults();
     if (candidateId) {
       await candidateService.updateProjectSnapshot(candidateId, snapshot, telemetry);
     } else {
-      const baseProjectHash = await projectService.getAggregateHash(snapshot.id);
       if (!baseProjectHash) {
         throw new Error('作品尚未保存，不能生成反向分析候选。');
       }

@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense } from 'react';
+import { Activity, BookDown } from 'lucide-react';
 import type { ChatScope } from './database/chat-store';
 import { Project, SaveState, View } from './types';
 import { attachProjectLifecycle, createProjectStore } from './store/project-store';
-import { hasConfiguredLLM, initLLM, loadLLMConfig, loadLLMRoutingConfig, subscribeLLMConfig } from './llm';
+import { hasConfiguredLLM, initLLM, loadLLMConfig, loadLLMRoutingConfig, subscribeLLMConfig, setGenerationScope } from './llm';
 import { AIActivityProvider, useAIActivity } from './components/AIActivity';
+import { PresetDisplayProvider } from './components/PresetDisplay';
 import { ProjectSessionProvider } from './store/ProjectStoreContext';
 import { projectService } from './services/project-service';
 import { versionService } from './services/version-service';
@@ -29,6 +31,9 @@ const VolumeOutlinePanel = React.lazy(() => import('./components/OutlinePanels')
 const PlotPanel = React.lazy(() => import('./components/PlotPanel'));
 const WritingPanel = React.lazy(() => import('./components/WritingPanel'));
 const RevisionPanel = React.lazy(() => import('./components/RevisionPanel'));
+const EditionPanel = React.lazy(() => import('./components/EditionPanel'));
+const PublicationPanel = React.lazy(() => import('./components/PublicationPanel'));
+const HealthPanel = React.lazy(() => import('./components/HealthPanel'));
 const MemoryCenter = React.lazy(() => import('./components/MemoryCenter'));
 const CandidateReview = React.lazy(() => import('./components/CandidateReview'));
 const ContextDebugger = React.lazy(() => import('./components/ContextDebugger'));
@@ -64,7 +69,10 @@ const NAV: { key: View; label: string; icon: React.ReactNode; sub?: string }[] =
   { key: 'volumes',    label: '分卷与卷纲',  icon: Icon.book2  },
   { key: 'plot',       label: '章节与章纲',  icon: Icon.book   },
   { key: 'write',      label: '写作台',      icon: Icon.pen    },
+  { key: 'edition',    label: '双语对照',    icon: Icon.book, sub: '日文化与日文审稿' },
   { key: 'revise',     label: '推敲',        icon: Icon.shield },
+  { key: 'health', label: '作品健康', icon: <Activity size={16}/>, sub: '衔接 · 伏笔 · AI 费用' },
+  { key: 'publish',    label: '作品导出',    icon: <BookDown size={16}/>, sub: 'TXT · Markdown · EPUB' },
   { key: 'prompts',    label: '提示词与文风', icon: Icon.sliders, sub: '作家/审核/校验/Skill' },
   { key: 'memory',     label: '记忆中心',    icon: Icon.users },
   { key: 'candidates', label: '候选审核',    icon: Icon.shield },
@@ -89,7 +97,7 @@ function ProjectCard({ project, onOpen, onDelete, featured = false }: {
         <div className="flex items-start justify-between mb-2">
           <div className="flex-1 min-w-0 pr-2">
             <h3 style={{ fontSize: featured ? 18 : 15 }} className="font-semibold text-stone-900 group-hover:text-rose-700 transition-colors truncate">
-              {project.title}
+              {project.title.trim() || '未命名作品'}
             </h3>
             <div className="flex items-center gap-2 mt-1">
               <span className="text-xs text-stone-400">{genreLabel}</span>
@@ -126,6 +134,10 @@ function AppContent() {
   const { busy: aiBusy } = useAIActivity();
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
+  React.useLayoutEffect(() => {
+    setGenerationScope(activeProject ? { projectId: activeProject.id, lang: activeProject.lang } : undefined);
+    return () => setGenerationScope();
+  }, [activeProject?.id, activeProject?.lang]);
   const [view, setView] = useState<View>('workshop');
   const [chatInitialScope, setChatInitialScope] = useState<ChatScope | undefined>(undefined);
   const [memoryEntry, setMemoryEntry] = useState<'entities' | 'proposals'>('entities');
@@ -324,10 +336,15 @@ function AppContent() {
   const session = useMemo(() => ({
     saveNow: store.saveNow, reload: store.reload, getCurrent: store.getCurrent,
     onError: (error: unknown) => setActionError(error instanceof Error ? error.message : '操作失败。'),
-    runExclusive: async <T,>(action: () => Promise<T>): Promise<T> => {
+    runExclusive: async <T,>(action: () => Promise<T>, options?: { alreadySyncing?: boolean }): Promise<T> => {
       if (operationLock.current) throw new Error('正在保存作品，请稍候再操作。');
       operationLock.current = true; setOperationPending(true);
-      try { const result = await action(); const currentId = store.getCurrent()?.id; if (currentId) localStorageSync.scheduleProjectSync(currentId); return result; }
+      try {
+        const result = await action();
+        const currentId = store.getCurrent()?.id;
+        if (currentId && !options?.alreadySyncing) localStorageSync.scheduleProjectSync(currentId);
+        return result;
+      }
       finally { operationLock.current = false; setOperationPending(false); }
     },
   }), [store]);
@@ -520,6 +537,7 @@ function AppContent() {
             <div style={{ minWidth: 0, flex: 1 }}>
               <input
                 value={activeProject.title}
+                placeholder="未命名作品"
                 onChange={e => handleChange({ ...activeProject, title: e.target.value })}
                 style={{ fontSize: 13, fontWeight: 600, color: '#1c1917', background: 'transparent', border: 'none', outline: 'none', width: '100%', lineHeight: 1.2 }}
                 title="点击编辑作品名"
@@ -646,6 +664,9 @@ function AppContent() {
             {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
             {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} initialChapterId={writingInitialChapterId} onConsumeInitialChapter={() => setWritingInitialChapterId(undefined)} onOpenChatForChapter={chapterId => { setChatInitialScope({ kind: 'chapter', targetId: chapterId }); setView('chat'); }} />}
             {view === 'revise'     && <RevisionPanel    project={activeProject} onNavigate={v => setView(v as View)} />}
+            {view === 'edition'    && <EditionPanel project={activeProject} onChange={handleChange} />}
+            {view === 'health' && <HealthPanel project={activeProject} navigate={(v, id) => { if (v === 'write') setWritingInitialChapterId(id); setView(v); }} />}
+            {view === 'publish' && <PublicationPanel key={activeProject.id} project={activeProject} />}
             {view === 'prompts'    && <PromptStudioPanel project={activeProject} />}
             {view === 'memory'     && <MemoryCenter projectId={activeProject.id} initialTab={memoryEntry} onNavigateCandidates={() => setView('candidates')} />}
             {view === 'candidates' && <CandidateReview projectId={activeProject.id} afterChange={refreshPendingCandidates} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
@@ -665,5 +686,5 @@ function AppContent() {
 }
 
 export default function App() {
-  return <AIActivityProvider><AppContent /></AIActivityProvider>;
+  return <AIActivityProvider><PresetDisplayProvider><AppContent /></PresetDisplayProvider></AIActivityProvider>;
 }

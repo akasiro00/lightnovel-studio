@@ -262,6 +262,9 @@ describe('memory-extract-workflow (batch + diff incremental)', () => {
     expect(result.modeUsed).toBe('incremental');
     expect(result.proposalCount).toBe(1);
     expect(result.diffSummary).toMatchObject({ addedParagraphs: 1, removedParagraphs: 1 });
+    const repeated = await extractSingleChapterMemory('p1', 'c1', { mode: 'full' });
+    expect(repeated.skipReason).toBe('synced');
+    expect(vi.mocked(genWithMeta)).toHaveBeenCalledTimes(1);
 
     const prompt = vi.mocked(genWithMeta).mock.calls[0][0];
     expect(prompt).toContain('增量变更比对模式');

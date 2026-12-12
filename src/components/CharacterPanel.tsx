@@ -5,12 +5,18 @@ import { fillCharacterFromConcept } from '../generation';
 import { useAIActivity } from './AIActivity';
 import { Plus, Trash2, User, Wand2, Loader2, Users } from 'lucide-react';
 import { useProjectSession } from '../store/ProjectStoreContext';
-import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import { capturePlanningBase, savePlanningCandidate } from '../services/ai-candidate-helpers';
 import CandidateBanner from './CandidateBanner';
+import CharacterPresetPicker from './CharacterPresetPicker';
+import AddressEditor from './AddressEditor';
+import CharacterVoiceEditor from './CharacterVoiceEditor';
+import { usePresetDisplay } from './PresetDisplay';
+import { mergeCharacterSuggestion } from '../utils/character-presets';
 
 interface Props { project: Project; onChange: (p: Project) => void; onNavigateCandidates?: () => void; }
 
 const roles = ['主角', '女主', '反派', '配角', '其他'] as const;
+const roleNames = { 主角: '主人公', 女主: 'ヒロイン', 反派: '敵役', 配角: '脇役', 其他: 'その他' };
 
 function roleColor(role: string) {
   if (role === '主角') return { bg: '#eff6ff', text: '#3b82f6' };
@@ -46,6 +52,7 @@ function Group({ title, cols = 1, children }: { title: string; cols?: number; ch
 
 export default function CharacterPanel({ project, onChange, onNavigateCandidates }: Props) {
   const activity = useAIActivity();
+  const { label } = usePresetDisplay();
   const session = useProjectSession();
   const [selectedId, setSelectedId] = useState<string | null>(project.characters[0]?.id ?? null);
   const [aiLoading, setAiLoading] = useState(false);
@@ -61,7 +68,9 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
     setSelectedId(c.id);
   };
   const deleteChar = (id: string) => {
-    const updated = { ...project, characters: project.characters.filter(c => c.id !== id) };
+    const updated = { ...project, characters: project.characters.filter(c => c.id !== id).map(c =>
+      c.addressRules?.some(rule => rule.targetId === id)
+        ? { ...c, addressRules: c.addressRules.filter(rule => rule.targetId !== id) } : c) };
     onChange(updated);
     setSelectedId(updated.characters[0]?.id ?? null);
   };
@@ -76,14 +85,15 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
     if (!release) return;
     setAiLoading(true); setAiResult(''); setCandidateId(undefined);
     try {
+      const base = await capturePlanningBase(session, project);
       const result_obj = await fillCharacterFromConcept(project.summary, project.world.overview, aiPrompt);
       if (selected) {
-        const next = { ...project, characters: project.characters.map(character => character.id === selected.id ? { ...character, ...result_obj } : character) };
-        setCandidateId(await createProjectSnapshotCandidate(session, next, 'character_design', selected.id));
+        const next = { ...project, characters: project.characters.map(character => character.id === selected.id ? mergeCharacterSuggestion(character, result_obj) : character) };
+        setCandidateId(await savePlanningCandidate(session, next, 'character_design', base, undefined, selected.id));
         setAiResult('角色设定候选已保存：');
       } else {
         const c = { ...newCharacter(), ...result_obj, name: (result_obj as any).name || '新角色' };
-        setCandidateId(await createProjectSnapshotCandidate(session, { ...project, characters: [...project.characters, c] }, 'character_design', c.id));
+        setCandidateId(await savePlanningCandidate(session, { ...project, characters: [...project.characters, c] }, 'character_design', base, undefined, c.id));
         setAiResult('新角色候选已保存：');
       }
     } catch (e: any) {
@@ -127,7 +137,7 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
                 onFocus={e => e.currentTarget.style.borderBottomColor = '#e11d5a'} onBlur={e => e.currentTarget.style.borderBottomColor = 'transparent'} />
               <select value={selected.role} onChange={e => updateChar({ role: e.target.value as any })}
                 style={{ fontSize: 12, border: '1px solid #e7e5e4', borderRadius: 20, padding: '2px 10px', color: '#57534e', background: '#fff', outline: 'none', cursor: 'pointer' }}>
-                {roles.map(r => <option key={r}>{r}</option>)}
+                {roles.map(r => <option key={r} value={r}>{label(r, roleNames[r])}</option>)}
               </select>
             </div>
             <button onClick={() => deleteChar(selected.id)} style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#d6d3d1', display: 'flex' }}
@@ -136,6 +146,7 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
 
           {/* 所有字段平铺，可滚动 */}
           <div style={{ flex: 1, overflow: 'auto', padding: '24px 28px' }} className="scrollbar-thin">
+            <CharacterPresetPicker key={selected.id} person={selected} onApply={updateChar} />
             <Group title="基本信息" cols={2}>
               <Field label="年龄" value={selected.age} onChange={v => updateChar({ age: v })} rows={1} placeholder="18岁" />
               <Field label="性别" value={selected.gender} onChange={v => updateChar({ gender: v })} rows={1} placeholder="女" />
@@ -161,9 +172,10 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
               <Field label="真实性格（亲密面）" value={selected.privateFace} onChange={v => updateChar({ privateFace: v })} rows={3} placeholder="私下其实话多，爱撒娇……" />
               <Field label="优点" value={selected.strengths} onChange={v => updateChar({ strengths: v })} rows={2} placeholder="忠诚/观察力敏锐/临危不乱" />
               <Field label="缺点" value={selected.weaknesses} onChange={v => updateChar({ weaknesses: v })} rows={2} placeholder="不善表达/自我牺牲过度/偏执" />
-              <Field label="口调/一人称" value={selected.speech} onChange={v => updateChar({ speech: v })} rows={2} placeholder="一人称「我」，少用敬语，句尾常加「……」" />
             </Group>
 
+            <CharacterVoiceEditor person={selected} onChange={updateChar} />
+            <AddressEditor key={selected.id} person={selected} characters={project.characters} onChange={addressRules => updateChar({ addressRules })} />
             <Group title="内心">
               <Field label="核心创伤" value={selected.trauma} onChange={v => updateChar({ trauma: v })} rows={3} placeholder="幼年目睹父母因战乱分离，形成对「失去」的极度恐惧……" />
               <Field label="行动原理（最深的驱动）" value={selected.motivation} onChange={v => updateChar({ motivation: v })} rows={2} placeholder="「我不想再失去任何人」" />
@@ -202,7 +214,7 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
           <div style={{ borderTop: '1px solid #ede9e3', padding: 16, background: '#faf9f7', flexShrink: 0 }}>
             <div style={{ display: 'flex', gap: 8 }}>
               <input value={aiPrompt} onChange={e => setAiPrompt(e.target.value)} className="field-input" style={{ flex: 1 }}
-                placeholder="描述角色概念，让 AI 生成设定……（例：一个腹黑的图书馆少女）" />
+                placeholder="描述角色概念，让 AI 补全空白项（保留已有和锁定设定）" />
               <button onClick={runAI} disabled={aiLoading} className="btn-primary" style={{ flexShrink: 0 }}>
                 {aiLoading ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}
                 AI 生成

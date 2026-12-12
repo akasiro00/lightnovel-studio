@@ -18,6 +18,7 @@ export interface LLMTask<I, O> {
   repair?: (raw: string, error: string, input: I, ctx: TaskContext) => string;
 }
 export interface TaskRunOptions {
+  requireCurrentChapter?: boolean;
   targetType?: 'chapter' | 'scene' | 'memory' | 'outline';
   targetId?: string;
   baseVersionId?: string;
@@ -544,7 +545,8 @@ export const registeredTasks = {
 重要规则：
 1. 每条 proposal 都必须包含非空 sources 数组，sources[].quote 必须与正文某单一 [P序号] 段落的原文逐字一致（不要带 [P0] 前缀）；startOffset、endOffset 和 quoteHash 由应用自动计算，无需手算。
 2. 若正文中包含回忆、倒叙或转述过往剧情，请将其 storyTime / validFrom 标注为该回忆对应的过往时刻（order 填对应的过往章节号或 <= 0 的整数，并在 label 中注明“回忆”），切勿把日期写成整数填入 order（如 20170101、201708、830），也勿混入当前章节的新状态时间点。
-3. 若正文推进或回收了下方「未回收伏笔」，请填 resolvesThreadId 并更新状态；「当前人物关系」若无明显阶段变动请勿重复提取。${diffSection}
+3. 若正文推进或回收了下方「未回收伏笔」，请填 resolvesThreadId 并更新状态；「当前人物关系」若无明显阶段变动请勿重复提取。
+4. 明确改口时在关系提案中记录谁对谁、旧称与新称、场合与生效时点。戏言、引用和单次省略不能证明关系升级。状态与已确认事实矛盾时保留原句、时间和当事人，交由作者判断。${diffSection}
 ${guide}
 实体：${JSON.stringify(input.entities ?? [])}
 已确认事实：${JSON.stringify(compactFacts)}
@@ -554,7 +556,8 @@ ${indexedContent}`,
 重要ルール：
 1. 各 proposal には必ず空でない sources 配列を含め、sources[].quote は本文の単一の [P番号] 段落から一字一句変えずに引用してください（[P0] プレフィックスは不要）。startOffset、endOffset、quoteHash はアプリが自動計算します。
 2. 回想・過去の振り返りに該当する出来事や状態は、現在章の時刻ではなく過去時点の章番号ベース order（または 0 以下）に設定し、label に「回想」と明記してください。日付の整数化（20170101 や 201708 等）を order に記入することは禁止です。
-3. 下の「未回収伏線」が進展・回収された場合は resolvesThreadId を指定して更新し、「現在の人物関係」に実質変化がなければ重複抽出しないでください。${diffSection}
+3. 下の「未回収伏線」が進展・回収された場合は resolvesThreadId を指定して更新し、「現在の人物関係」に実質変化がなければ重複抽出しないでください。
+4. 呼び方の変更が明示された場合は、話者、相手、新旧の呼称、場面、時点を関係の提案に記す。冗談・引用・省略だけで親密になったと判断しない。既存の事実と食い違う状態は原文と時点を残して作者の判断に委ねる。${diffSection}
 ${guide}
 エンティティ：${JSON.stringify(input.entities ?? [])}
 確定済み事実：${JSON.stringify(compactFacts)}
@@ -689,18 +692,31 @@ export class TaskRunner {
     let candidateId: string | undefined;
     const telemetry = consumeGenerationResults();
     if (options.persistCandidate !== false) {
-      const candidate = await candidateService.create({
+      const persist = () => candidateService.create({
         projectId: ctx.projectId,
         taskType: task.id,
         targetType: options.targetType ?? DEFAULT_TARGET[task.id as RegisteredTaskId] ?? 'memory',
         targetId: options.targetId,
         baseVersionId: options.baseVersionId,
-        baseProjectHash: options.baseProjectHash,
+        baseProjectHash: options.baseProjectHash ?? project.aggregateHash,
         payload: output,
         modelInfo: telemetry.modelInfo ?? { provider: meta.provider, model: meta.model },
         usage: telemetry.usage ?? meta.usage,
       });
-      candidateId = candidate.id;
+      const versionId = options.baseVersionId;
+      if (taskId === 'memory_extract' && versionId && options.targetId === versionId) {
+        candidateId = await db.transaction('rw', [db.projects, db.chapters, db.documentVersions, db.aiCandidates], async () => {
+          const version = await db.documentVersions.get(versionId);
+          const chapter = version && await db.chapters.get(version.chapterId);
+          if (!version || version.projectId !== ctx.projectId || (input as MemoryExtractInput).documentVersionId !== versionId) throw new Error('记忆提取的原稿版本不匹配。');
+          if (options.requireCurrentChapter && (chapter?.projectId !== ctx.projectId
+            || chapter.currentVersionId !== versionId || chapter.content !== version.content)) throw new Error('提取期间正文已变化，请重新提取。');
+          const prior = await db.aiCandidates.where('targetId').equals(versionId).and(c => c.projectId === ctx.projectId
+            && c.taskType === taskId && c.baseVersionId === versionId && !['rejected', 'invalid', 'stale'].includes(c.status)).first();
+          if (prior) warnings.push('此版本已提取，保留已有候选');
+          return prior?.id ?? (await persist()).id;
+        });
+      } else candidateId = (await persist()).id;
     }
     return { output, candidateId, usage: telemetry.usage ?? meta.usage, warnings, durationMs: Math.round(performance.now() - started) };
   }

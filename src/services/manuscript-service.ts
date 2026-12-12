@@ -63,7 +63,7 @@ export class ManuscriptService {
           ? await this.database.aiCandidates.get(input.candidateId)
           : undefined;
         if (input.origin === 'ai_accept') {
-          if (!candidate || candidate.projectId !== chapter.projectId
+          if (!candidate || candidate.targetType !== 'chapter' || candidate.projectId !== chapter.projectId
             || candidate.targetId !== chapter.id || candidate.status !== 'pending') {
             throw new Error('AI 候选不存在、目标不匹配或已处理。');
           }

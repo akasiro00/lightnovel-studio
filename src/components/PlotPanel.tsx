@@ -9,7 +9,7 @@ import { getEffectiveChapterTargetLength, getRecommendedSectionCount, getWebRoll
 import { mergeVolumeOutlines, orderChapters, volumeOutlineSlots, confirmVolumeOutlinesReviewed } from '../planning';
 import { useAIActivity } from './AIActivity';
 import { useProjectSession } from '../store/ProjectStoreContext';
-import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import { capturePlanningBase, savePlanningCandidate } from '../services/ai-candidate-helpers';
 import CandidateBanner from './CandidateBanner';
 import { contextBuilder } from '../services/context-builder';
 import { taskRunner } from '../services/task-runner';
@@ -87,11 +87,12 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
 
   const generate = async (rewriteChapterId?: string) => {
     if (!volume) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { volumeId: volume.id, chapterId: rewriteChapterId === 'all' ? undefined : rewriteChapterId });
     if (!release) return;
     setBusy(true); setBusyMessage(mode === 'web' ? '正在生成话纲…' : '正在按卷纲生成章纲，完成的批次会自动保存…'); setError(''); setNotice(''); setCandidateId(undefined);
     let working = project;
     try {
+      const base = await capturePlanningBase(session, project);
       const save = (outlines: { number: number; title: string; summary: string }[]) => {
         working = mergeVolumeOutlines(working, volume.id, outlines);
       };
@@ -106,7 +107,7 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
       } else {
         await generateVolumeChapterOutlines(project, volume, save, volumeOutlineSlots(project, volume.id));
       }
-      const id = await createProjectSnapshotCandidate(session, working, rewriteChapterId ? 'chapter_outline_rewrite' : 'chapter_outlines', rewriteChapterId && rewriteChapterId !== 'all' ? rewriteChapterId : volume.id);
+      const id = await savePlanningCandidate(session, working, rewriteChapterId ? 'chapter_outline_rewrite' : 'chapter_outlines', base, undefined, rewriteChapterId && rewriteChapterId !== 'all' ? rewriteChapterId : volume.id);
       setCandidateId(id);
       setNotice('章纲候选已保存：');
       if (!selectedChapterId) setSelectedChapterId(working.chapters.find(c => c.volumeId === volume.id)?.id || null);
@@ -115,10 +116,11 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
 
   const generateRollingEpisodes = async () => {
     if (!volume) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { volumeId: volume.id });
     if (!release) return;
     setBusy(true); setBusyMessage(`正在滚动规划接下来 ${rollingCount} 话…`); setError(''); setNotice(''); setCandidateId(undefined);
     try {
+      const base = await capturePlanningBase(session, project);
       const threads = await db.plotThreads.where('projectId').equals(project.id).toArray();
       const openThreads = threads
         .filter(t => t.status === 'open' || t.status === 'developing')
@@ -130,7 +132,7 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
         ...working,
         volumes: working.volumes.map(v => v.id === volume.id ? { ...v, targetChapterCount: Math.max(v.targetChapterCount, nextArcCount) } : v),
       };
-      const id = await createProjectSnapshotCandidate(session, working, 'web_episode_outlines', volume.id);
+      const id = await savePlanningCandidate(session, working, 'web_episode_outlines', base, undefined, volume.id);
       setCandidateId(id);
       setNotice(`已生成接下来 ${nextOutlines.length} 话大纲候选：`);
       if (!selectedChapterId) setSelectedChapterId(working.chapters.find(c => c.volumeId === volume.id)?.id || null);
@@ -141,17 +143,17 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
 
   const splitChapterSections = async () => {
     if (!selectedChapter) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { volumeId: selectedChapter.volumeId, chapterId: selectedChapter.id });
     if (!release) return;
     setBusy(true); setBusyMessage('正在智能拆节…'); setError(''); setNotice(''); setCandidateId(undefined);
     try {
-      await session.saveNow();
+      const base = await capturePlanningBase(session, project);
       const sections = await generateChapterSections(project, selectedChapter, {
         sectionCount: splitCount,
         chapterTargetLength: splitTargetLength,
       });
       const nextProject = mergeChapterSections(project, selectedChapter.id, sections);
-      const id = await createProjectSnapshotCandidate(session, nextProject, 'chapter_sections', selectedChapter.id);
+      const id = await savePlanningCandidate(session, nextProject, 'chapter_sections', base, undefined, selectedChapter.id);
       setCandidateId(id);
       setNotice(`已将第${selectedChapter.number}${labels.chapter}拆为候选分节方案（保留已写节），请确认：`);
     } catch (e) {
@@ -186,11 +188,11 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
 
   const planSelectedScene = async () => {
     if (!selectedScene || !selectedChapter) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { volumeId: selectedChapter.volumeId, chapterId: selectedChapter.id });
     if (!release) return;
     setBusy(true); setBusyMessage('正在 AI 规划节（场景）…'); setError(''); setNotice(''); setCandidateId(undefined);
     try {
-      await session.saveNow();
+      const baseProjectHash = await capturePlanningBase(session, project);
       const context = await contextBuilder.buildContext({
         projectId: project.id,
         taskType: 'scene_plan',
@@ -208,7 +210,12 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
         disclosure: sceneDisclosure,
       });
       if (context.budgetExceeded) throw new Error('硬约束已超过上下文预算，请缩小场景范围');
-      const run = await taskRunner.run('scene_plan', { context }, { projectId: project.id, signal: release.signal }, { targetType: 'scene', targetId: selectedScene.id });
+      const run = await session.runExclusive(async () => {
+        await session.saveNow();
+        const result = await taskRunner.run('scene_plan', { context }, { projectId: project.id, signal: release.signal }, { targetType: 'scene', targetId: selectedScene.id, baseProjectHash });
+        await session.reload();
+        return result;
+      });
       setCandidateId(run.candidateId);
       setNotice('场景规划候选已保存：');
     } catch (cause) {

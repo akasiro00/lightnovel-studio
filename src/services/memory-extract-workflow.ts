@@ -161,7 +161,7 @@ export function computeMemoryDiffMetrics(previousContent: string, currentContent
 async function loadChapterBaselines(projectId: ID): Promise<Map<string, BaselineEntry>> {
   const candidates = await db.aiCandidates.where('projectId').equals(projectId).toArray();
   const validCandidates = candidates
-    .filter(c => c.taskType === 'memory_extract' && c.status !== 'rejected' && c.status !== 'invalid')
+    .filter(c => c.taskType === 'memory_extract' && !['rejected', 'invalid', 'stale'].includes(c.status))
     .sort((a, b) => b.createdAt - a.createdAt);
 
   if (!validCandidates.length) return new Map();
@@ -491,6 +491,9 @@ export async function extractSingleChapterMemory(
     ? await options.ensureSnapshot()
     : await resolveOrCreateChapterSnapshot(projectId, chapterId);
 
+  const currentChapter = await db.chapters.get(chapterId);
+  if (version.projectId !== projectId || version.chapterId !== chapterId || currentChapter?.projectId !== projectId
+    || currentChapter.content !== version.content || currentChapter.currentVersionId !== version.id) throw new Error('提取基准已变化，请重新载入章节。');
   if (!version.content.trim()) {
     return {
       chapterId,
@@ -506,13 +509,13 @@ export async function extractSingleChapterMemory(
   const requestedMode = options.mode ?? 'auto';
   const diffInfo = await getChapterMemoryDiff(projectId, chapterId, version.content);
 
-  if (requestedMode === 'incremental' && diffInfo?.syncStatus === 'synced') {
+  if (diffInfo?.lastExtractedVersionId === version.id || (requestedMode !== 'full' && diffInfo?.syncStatus === 'synced')) {
     return {
       chapterId,
       chapterTitle: chapter.title,
       skipped: true,
       skipReason: 'synced',
-      modeUsed: 'incremental',
+      modeUsed: requestedMode === 'full' ? 'full' : 'incremental',
       proposalCount: 0,
       warnings: [],
     };
@@ -540,7 +543,7 @@ export async function extractSingleChapterMemory(
   const snapshot = await memoryService.getSnapshot(projectId);
   const entityNames = new Map(snapshot.entities.map(e => [e.id, e.canonicalName]));
   const openThreads = snapshot.threads
-    .filter(t => t.status === 'open' || t.status === 'developing')
+    .filter(t => t.milestone !== 'planned' && (t.status === 'open' || t.status === 'developing'))
     .slice(-40)
     .map(t => ({
       id: t.id,
@@ -574,7 +577,7 @@ export async function extractSingleChapterMemory(
       ...(diffContext ? { diffContext } : {}),
     },
     { projectId, signal: options.signal },
-    { targetType: 'memory', targetId: version.id, baseVersionId: version.id },
+    { targetType: 'memory', targetId: version.id, baseVersionId: version.id, requireCurrentChapter: true },
   );
 
   const proposals = (run.output as { proposals?: unknown[] }).proposals;

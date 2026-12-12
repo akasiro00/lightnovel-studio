@@ -1,5 +1,6 @@
 import Dexie from 'dexie';
 import { z } from 'zod';
+import { splitParagraphs } from '../database/paragraphs';
 import { db } from '../database/db';
 import { sha256Sync } from '../database/hash';
 import { normalizeStoryOrder } from '../utils/memory-organizer';
@@ -212,16 +213,7 @@ export interface MemoryCenterSnapshot {
   sources: MemorySource[];
 }
 
-export function splitParagraphs(content: string): DerivedParagraph[] {
-  const paragraphs: DerivedParagraph[] = [];
-  const linePattern = /[^\r\n]+/g;
-  for (const match of content.matchAll(linePattern)) {
-    const start = match.index ?? 0;
-    const text = match[0];
-    paragraphs.push({ index: paragraphs.length, start, end: start + text.length, text });
-  }
-  return paragraphs;
-}
+export { splitParagraphs };
 
 export async function sha256(value: string): Promise<string> {
   return sha256Sync(value);
@@ -904,6 +896,8 @@ export class MemoryService {
           updatedAt: now,
         };
         if (restPayload.status !== 'resolved') delete updatedThread.payoffAt;
+        delete updatedThread.milestone;
+        delete updatedThread.lastProgressChapter;
         await db.plotThreads.put(updatedThread);
       } else {
         const record = this.buildConfirmedRecord(reviewedProposal, recordId, sanitizedParsed, now);
@@ -1087,6 +1081,8 @@ export class MemoryService {
     projectId: ID,
     threadId: ID,
     input: {
+      milestone?: PlotThread['milestone'];
+      lastProgressChapter?: number;
       status: PlotThread['status'];
       payoffAt?: StoryTime;
       expectedPayoff?: string;
@@ -1115,6 +1111,9 @@ export class MemoryService {
         ...(input.expectedPayoff !== undefined ? { expectedPayoff: input.expectedPayoff } : {}),
         updatedAt: now,
       };
+      if (input.milestone) updated.milestone = input.milestone;
+      else if (input.status !== existing.status) delete updated.milestone;
+      if (input.lastProgressChapter !== undefined) updated.lastProgressChapter = input.lastProgressChapter;
       if (input.status === 'resolved') {
         if (input.payoffAt) updated.payoffAt = input.payoffAt;
       } else if (input.status === 'open' || input.status === 'developing') {
@@ -1182,6 +1181,7 @@ export class MemoryService {
         payoffSourceIds: [...mergedPayoffSourceIds],
         updatedAt: Date.now(),
       };
+      if (nextStatus !== keep.status) delete updated.milestone;
       if (nextStatus === 'resolved' && nextPayoffAt) {
         updated.payoffAt = nextPayoffAt;
       } else if (nextStatus === 'open' || nextStatus === 'developing') {

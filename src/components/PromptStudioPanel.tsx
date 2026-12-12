@@ -14,6 +14,8 @@ import {
   Upload,
 } from 'lucide-react';
 import type { Project } from '../types';
+import { DisplayOrder, usePresetDisplay } from './PresetDisplay';
+import { PREVIEW_OTHER_TASKS } from '../llm';
 import { promptConfigStore, type PromptScope } from '../services/prompt-config-store';
 import {
   BUILT_IN_PROMPTS,
@@ -32,16 +34,12 @@ interface Props {
 
 type Section = PromptRole | 'styles' | 'skills';
 
-const SKILL_CATEGORY_LABELS: Record<WritingSkillCategory, string> = {
-  jp_format: '日轻组版规范',
-  prose: '文笔与演出',
-  dialogue: '对话与内心',
-  pacing: '节奏与钩子',
-  plot: '伏笔与视角',
-  custom: '自定义',
-};
-
 export default function PromptStudioPanel({ project }: Props) {
+  const { label, voiceLabel } = usePresetDisplay();
+  const SKILL_CATEGORY_LABELS: Record<WritingSkillCategory, string> = {
+    jp_format: label('日轻组版规范', '組版ルール'), prose: label('文笔与演出', '文章と演出'), dialogue: label('对话与内心', '会話と心情'),
+    pacing: label('节奏与钩子', 'テンポと引き'), plot: label('伏笔与视角', '伏線と視点'), custom: label('自定义', 'カスタム'),
+  };
   const [scopeKind, setScopeKind] = useState<'project' | 'global'>('project');
   const [section, setSection] = useState<Section>('writer');
   const [tick, setTick] = useState(0);
@@ -435,6 +433,7 @@ export default function PromptStudioPanel({ project }: Props) {
   ];
 
   const hasOverrideInScope = Boolean(selectedPrompt && workspace.scopeData.promptOverrides[selectedPrompt.id]);
+  const baseline = BUILT_IN_PROMPTS.find(p => p.id === selectedPrompt?.id);
   const hasStyleOverrideInScope = Boolean(selectedStyle && workspace.scopeData.styleOverrides[selectedStyle.id]);
   const hasSkillOverrideInScope = Boolean(selectedSkill && workspace.scopeData.skillOverrides[selectedSkill.id]);
 
@@ -445,7 +444,10 @@ export default function PromptStudioPanel({ project }: Props) {
         <div className="flex items-center gap-2 mb-3">
           <SlidersHorizontal size={16} className="text-rose-600" />
           <h2 className="text-sm font-semibold text-stone-800">提示词与文风工作台</h2>
+          <DisplayOrder />
         </div>
+        <label className="mb-4 flex items-start gap-2 text-xs leading-relaxed"><input type="checkbox" className="mt-1" defaultChecked={localStorage.getItem(PREVIEW_OTHER_TASKS) === '1'}
+          onChange={e => localStorage.setItem(PREVIEW_OTHER_TASKS, e.target.checked ? '1' : '0')}/>{label('本机：规划、推敲与记忆发送前确认', 'プロット・推敲・記憶の送信前確認')}</label>
 
         <div className="mb-4 p-1 bg-stone-100 rounded-lg grid grid-cols-2 gap-1 text-xs">
           <button
@@ -491,7 +493,7 @@ export default function PromptStudioPanel({ project }: Props) {
               className="field-input mt-1 text-xs py-1.5"
             >
               {NARRATIVE_VOICE_OPTIONS.map(opt => (
-                <option key={opt.value || 'default'} value={opt.value}>{opt.label}</option>
+                <option key={opt.value || 'default'} value={opt.value}>{voiceLabel(opt.value)}</option>
               ))}
             </select>
           </label>
@@ -650,12 +652,11 @@ export default function PromptStudioPanel({ project }: Props) {
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <p className="text-xs font-semibold text-stone-800 flex items-center gap-1.5 flex-wrap">
-                            <span>{tpl.title}</span>
+                            <span>{label(tpl.title, tpl.titleJa)}</span>
                             {active && <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">当前生效</span>}
                             {!tpl.builtIn && <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-700">自定义</span>}
                             {overridden && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">已改写</span>}
                           </p>
-                          {tpl.titleJa && <p className="text-[11px] text-stone-400 mt-0.5">{tpl.titleJa}</p>}
                         </div>
                         <button
                           type="button"
@@ -748,6 +749,12 @@ export default function PromptStudioPanel({ project }: Props) {
                       />
                     </div>
 
+                    {baseline && <details className="text-xs"><summary className="cursor-pointer">{label('对照内置版本', '標準版と比較')} · 2026.12 · {baseline.content === editContent && (baseline.contentJa ?? '') === editContentJa ? '一致' : '有差异'}</summary>
+                      <div className="mt-3 grid gap-4 md:grid-cols-2">{[baseline.content, baseline.contentJa].map((value, i) => <div key={i}>
+                        <strong>{i ? '日本語' : '中文'} · 内置</strong><p className="my-2 whitespace-pre-wrap leading-relaxed">{value || '未设置'}</p>
+                        <strong>编辑稿</strong><p className="my-2 whitespace-pre-wrap leading-relaxed">{(i ? editContentJa : editContent) || '未设置'}</p>
+                      </div>)}</div>
+                    </details>}
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button onClick={handleSavePrompt} className="btn-primary text-xs">
                         <Save size={13} /> 保存到{scopeKind === 'global' ? '全局' : '当前作品'}
@@ -840,12 +847,11 @@ export default function PromptStudioPanel({ project }: Props) {
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
                             <p className="text-xs font-semibold text-stone-800 flex items-center gap-1.5 flex-wrap">
-                              <span>{style.name}</span>
+                              <span>{label(style.name, style.nameJa)}</span>
                               {active && <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">使用中</span>}
                               {!style.builtIn && <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-700">自定义</span>}
                               {overridden && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">已改写</span>}
                             </p>
-                            {style.nameJa && style.nameJa !== style.name && <p className="text-[11px] text-stone-400 mt-0.5">{style.nameJa}</p>}
                           </div>
                           <button
                             type="button"
@@ -1046,14 +1052,13 @@ export default function PromptStudioPanel({ project }: Props) {
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
                             <p className="text-xs font-semibold text-stone-800 flex items-center gap-1.5 flex-wrap">
-                              <span>{skill.name}</span>
+                              <span>{label(skill.name, skill.nameJa)}</span>
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-stone-100 text-stone-600 font-normal">
                                 {SKILL_CATEGORY_LABELS[skill.category]}
                               </span>
                               {!skill.builtIn && <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-700 font-normal">自定义</span>}
                               {overridden && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-normal">已改写</span>}
                             </p>
-                            {skill.nameJa && <p className="text-[11px] text-stone-400 mt-0.5">{skill.nameJa}</p>}
                           </div>
                           <button
                             type="button"

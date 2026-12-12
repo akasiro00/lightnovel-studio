@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronDown, Clipboard, ExternalLink, Play, Trash2 } from 'lucide-react';
 import type { ContextItem, ContextPack, ContextRequest, SourceExcerpt, WritingTaskType } from '../v2-types';
-import { contextBuilder, contextDebugHistory } from '../services/context-builder';
+import { contextBuilder, contextDebugHistory, type DebugEntry } from '../services/context-builder';
 import { memoryService } from '../services/memory-service';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import SourceViewer from './SourceViewer';
+import CacheDiagnostics from './CacheDiagnostics';
+import { usePresetDisplay } from './PresetDisplay';
 
 export interface ContextDebuggerProps {
   projectId: string;
@@ -31,10 +33,13 @@ function ItemList({ title, items }: { title: string; items: ContextItem[] }) {
 }
 
 export default function ContextDebugger({ projectId, initialPack, onNavigateSource }: ContextDebuggerProps) {
+  const { label } = usePresetDisplay();
+  const taskNames: Record<WritingTaskType, string> = { chapter_plan: '章構成', scene_plan: '場面設計', draft_scene: '場面の下書き',
+    continue_scene: '場面の続き', rewrite_selection: '選択範囲の改稿', dialogue: '会話', continuity_review: '整合性チェック' };
   const session = useProjectSession();
   const project = session.getCurrent();
   const [pack, setPack] = useState<ContextPack | undefined>(initialPack);
-  const [history, setHistory] = useState<ContextPack[]>([]);
+  const [history, setHistory] = useState<DebugEntry[]>([]);
   const [entities, setEntities] = useState<Array<{ id: string; name: string; type: string }>>([]);
   const [taskType, setTaskType] = useState<WritingTaskType>('draft_scene');
   const [chapterId, setChapterId] = useState(project?.chapters[0]?.id ?? '');
@@ -106,8 +111,9 @@ export default function ContextDebugger({ projectId, initialPack, onNavigateSour
     } catch { setError('浏览器未允许复制，请在提示词框内手动选择。'); }
   };
 
-  const updateHistorySettings = (next: Partial<{ enabled: boolean; maxEntries: number }>) => {
+  const updateHistorySettings = (next: Partial<{ enabled: boolean; maxEntries: number; fullText: boolean }>) => {
     setSettings(contextDebugHistory.setSettings(next));
+    setHistory(contextDebugHistory.list(projectId));
   };
 
   return <div className="h-full overflow-auto bg-stone-50">
@@ -115,10 +121,11 @@ export default function ContextDebugger({ projectId, initialPack, onNavigateSour
       <h2 className="font-semibold text-stone-900">上下文调试器</h2>
       <p className="text-xs text-stone-500 mt-1">检查发送给模型的事实、知识边界、预算与完整提示词</p>
     </header>
+    <CacheDiagnostics projectId={projectId}/>
 
     <div className="grid grid-cols-1 xl:grid-cols-[320px_minmax(0,1fr)] min-h-[calc(100vh-150px)]">
       <aside className="bg-white border-r border-stone-200 p-5 space-y-4">
-        <label className="block"><span className="text-xs font-medium text-stone-600">任务</span><select value={taskType} onChange={event => setTaskType(event.target.value as WritingTaskType)} className="mt-1 w-full border border-stone-300 rounded px-3 py-2 text-sm bg-white">{TASKS.map(task => <option key={task.id} value={task.id}>{task.label}</option>)}</select></label>
+        <label className="block"><span className="text-xs font-medium text-stone-600">任务</span><select value={taskType} onChange={event => setTaskType(event.target.value as WritingTaskType)} className="mt-1 w-full border border-stone-300 rounded px-3 py-2 text-sm bg-white">{TASKS.map(task => <option key={task.id} value={task.id}>{label(task.label, taskNames[task.id])}</option>)}</select></label>
         <label className="block"><span className="text-xs font-medium text-stone-600">章节</span><select value={chapterId} onChange={event => setChapterId(event.target.value)} className="mt-1 w-full border border-stone-300 rounded px-3 py-2 text-sm bg-white"><option value="">不指定</option>{project?.chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.number}. {chapter.title || '未命名章节'}</option>)}</select></label>
         <label className="block"><span className="text-xs font-medium text-stone-600">POV 角色</span><select value={povEntityId} onChange={event => {
           setPovEntityId(event.target.value); if (event.target.value) setParticipantIds(previous => new Set(previous).add(event.target.value));
@@ -126,7 +133,7 @@ export default function ContextDebugger({ projectId, initialPack, onNavigateSour
         <fieldset><legend className="text-xs font-medium text-stone-600 mb-1">参与角色</legend><div className="max-h-36 overflow-auto border border-stone-200 rounded p-2 space-y-1">{characterEntities.length ? characterEntities.map(entity => <label key={entity.id} className="flex items-center gap-2 text-xs text-stone-700 py-1"><input type="checkbox" checked={participantIds.has(entity.id)} onChange={event => setParticipantIds(previous => {
           const next = new Set(previous); if (event.target.checked) next.add(entity.id); else next.delete(entity.id); return next;
         })} /> {entity.name}</label>) : <p className="text-xs text-stone-400">尚无角色实体</p>}</div></fieldset>
-        <label className="block"><span className="text-xs font-medium text-stone-600">披露模式</span><select value={disclosure} onChange={event => setDisclosure(event.target.value as ContextRequest['disclosure'])} className="mt-1 w-full border border-stone-300 rounded px-3 py-2 text-sm bg-white"><option value="pov_only">严格限知</option><option value="pov_plus_tagged">限知 + 未知标签</option><option value="omniscient">全知</option></select></label>
+        <label className="block"><span className="text-xs font-medium text-stone-600">披露模式</span><select value={disclosure} onChange={event => setDisclosure(event.target.value as ContextRequest['disclosure'])} className="mt-1 w-full border border-stone-300 rounded px-3 py-2 text-sm bg-white"><option value="pov_only">{label('严格限知', '一元視点')}</option><option value="pov_plus_tagged">{label('限知＋伏笔标记', '伏線付き')}</option><option value="omniscient">{label('全知', '全知視点')}</option></select></label>
         <div className="p-3 rounded border border-stone-200 bg-stone-50/70 space-y-2">
           <label className="flex items-center gap-2 text-xs font-medium text-stone-700 cursor-pointer">
             <input type="checkbox" checked={isFlashback} onChange={e => setIsFlashback(e.target.checked)} />
@@ -147,7 +154,8 @@ export default function ContextDebugger({ projectId, initialPack, onNavigateSour
         <div className="pt-4 border-t border-stone-200">
           <div className="flex items-center justify-between"><h3 className="text-xs font-medium text-stone-700">调试记录</h3><label className="flex items-center gap-1.5 text-xs text-stone-500"><input type="checkbox" checked={settings.enabled} onChange={event => updateHistorySettings({ enabled: event.target.checked })} />保留</label></div>
           <label className="flex items-center justify-between mt-2 text-xs text-stone-500"><span>最近条数</span><input aria-label="调试记录条数" type="number" min={1} max={100} value={settings.maxEntries} onChange={event => updateHistorySettings({ maxEntries: Number(event.target.value) })} className="w-16 border border-stone-300 rounded px-2 py-1" /></label>
-          <div className="mt-2 max-h-44 overflow-auto space-y-1">{history.map((entry, index) => <button key={`${entry.request.taskType}:${index}`} type="button" onClick={() => setPack(entry)} className="w-full text-left px-2 py-1.5 rounded hover:bg-stone-100 text-xs text-stone-600"><span className="font-medium">{TASKS.find(task => task.id === entry.request.taskType)?.label}</span><span className="float-right font-mono text-stone-400">{entry.budget.used}</span><span className="block truncate text-stone-400 mt-0.5">{entry.request.userInstruction}</span></button>)}</div>
+          <label className="mt-2 block text-xs text-stone-600"><input type="checkbox" checked={!!settings.fullText} onChange={e => updateHistorySettings({ fullText: e.target.checked })}/> 本机保留完整提示词和正文</label>
+          <div className="mt-2 max-h-44 overflow-auto space-y-1">{history.map((entry, index) => <button key={`${entry.request.taskType}:${index}`} disabled={!('promptPreview' in entry)} type="button" onClick={() => 'promptPreview' in entry && setPack(entry)} className="w-full text-left px-2 py-1.5 rounded hover:bg-stone-100 text-xs text-stone-600"><span className="font-medium">{TASKS.find(task => task.id === entry.request.taskType)?.label}</span><span className="float-right font-mono text-stone-400">{entry.budget.used}</span><span className="block truncate text-stone-400 mt-0.5">{'promptPreview' in entry ? entry.request.userInstruction : '仅统计'}</span></button>)}</div>
           {history.length > 0 && <button type="button" onClick={() => { contextDebugHistory.clear(projectId); setHistory([]); }} className="mt-2 inline-flex items-center gap-1 text-xs text-stone-500 hover:text-rose-700"><Trash2 size={12} /> 清空记录</button>}
         </div>
       </aside>

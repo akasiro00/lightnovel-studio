@@ -94,19 +94,22 @@ export class VersionRepository {
       this.database.chapters,
       this.database.memorySources,
       this.database.aiCandidates,
+      this.database.editionRevisions,
       async () => {
         const versions = await this.database.documentVersions.where('chapterId').equals(chapterId).toArray();
         const checkpoints = versions
           .filter(version => version.reason === 'auto_checkpoint')
           .sort((a, b) => b.createdAt - a.createdAt || b.revision - a.revision);
-        const [chapter, sources, candidates] = await Promise.all([
+        const [chapter, sources, candidates, editions] = await Promise.all([
           this.database.chapters.get(chapterId),
           this.database.memorySources.where('chapterId').equals(chapterId).toArray(),
           this.database.aiCandidates.where('targetId').equals(chapterId).toArray(),
+          this.database.editionRevisions.where('chapterId').equals(chapterId).toArray(),
         ]);
         const protectedIds = new Set<string>([
           ...(chapter?.currentVersionId ? [chapter.currentVersionId] : []),
           ...sources.map(source => source.documentVersionId),
+          ...editions.map(edition => edition.source.documentVersionId),
           ...candidates.flatMap(candidate => candidate.baseVersionId ? [candidate.baseVersionId] : []),
           ...versions
             .filter(version => version.reason !== 'auto_checkpoint' && version.parentVersionId)

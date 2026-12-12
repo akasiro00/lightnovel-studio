@@ -25,7 +25,8 @@ import { useAIActivity } from './AIActivity';
 import ModuleModelPicker from './ModuleModelPicker';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { candidateService } from '../services/candidate-service';
-import { createChapterContentCandidate } from '../services/ai-candidate-helpers';
+import { db } from '../database/db';
+import { captureWritingBase, saveDraftCandidate } from '../services/ai-candidate-helpers';
 import { deaiPolish, type DeaiPolishResult } from '../services/deai-service';
 import {
   buildChatSystemPrompt,
@@ -171,7 +172,9 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
   const sendMessage = async (textOverride?: string) => {
     const content = (textOverride ?? input).trim();
     if (!content || sending || !activeSession) return;
-    const release = activity.begin();
+    const { kind, targetId } = activeSession.scope;
+    const release = activity.begin(undefined, kind === 'chapter' ? { chapterId: targetId, volumeId: project.chapters.find(c => c.id === targetId)?.volumeId }
+      : kind === 'volume' ? { volumeId: targetId } : undefined);
     if (!release) return;
 
     setErrorMsg('');
@@ -268,7 +271,8 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
   };
 
   const handleStageApplication = async () => {
-    const release = activity.begin();
+    const release = activity.begin(undefined, applyKind.startsWith('chapter_') ? { chapterId: applyChapterId, volumeId: project.chapters.find(c => c.id === applyChapterId)?.volumeId }
+      : applyKind === 'volume_outline' ? { volumeId: applyVolumeId } : undefined);
     if (!release) return;
     setStaging(true);
     setStaged(null);
@@ -298,11 +302,17 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
 
   const handleDeaiBeforeApply = async () => {
     if (!staged || staged.kind !== 'chapter') return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { chapterId: staged.chapterId, volumeId: project.chapters.find(c => c.id === staged.chapterId)?.volumeId });
     if (!release) return;
     setDeaiState({ loading: true, streamText: '' });
     try {
       const chapter = project.chapters.find(c => c.id === staged.chapterId);
+      if (!chapter) throw new Error('目标章节不存在');
+      await session.saveNow();
+      const base = await captureWritingBase(project.id, chapter);
+      const prior = await db.aiCandidates.get(staged.candidateId);
+      if (!prior || prior.projectId !== project.id || prior.targetId !== chapter.id || prior.status !== 'pending'
+        || prior.baseVersionId !== base.currentVersionId || prior.baseContentHash !== base.contentHash) throw new Error('原候选已过期，请重新提炼');
       const outcome = await deaiPolish({
         project,
         text: staged.generatedText,
@@ -313,14 +323,7 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
       const fullContent = staged.mode === 'replace'
         ? outcome.polished
         : (chapter?.content.trim() ? `${chapter.content}\n\n${outcome.polished}` : outcome.polished);
-      const candidateId = await createChapterContentCandidate(
-        session,
-        project.id,
-        staged.chapterId,
-        'chat_apply_deai',
-        fullContent,
-        outcome.polished,
-      );
+      const candidateId = await saveDraftCandidate(session, base, 'chat_apply_deai', fullContent, outcome.polished);
       setDeaiState({ loading: false, result: outcome, candidateId });
     } catch (err) {
       setDeaiState({ loading: false });

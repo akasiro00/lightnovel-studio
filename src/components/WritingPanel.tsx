@@ -1,13 +1,20 @@
 import React, { Suspense, lazy, useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { Project, Chapter } from '../types';
+import type { SpeechOccasion } from '../types';
+import { occasions } from '../utils/character-voice';
 import { newChapter, newVolume } from '../storage';
 import { orderChapters, confirmVolumeOutlinesReviewed } from '../planning';
 import { useAIActivity } from './AIActivity';
-import { continueWriting, generateDialogue, generateScene, rewriteSelection, type WritingTimeOverride } from '../generation';
+import { continueWriting, generateDialogue, generateScene, resolveWritingFocus, rewriteSelection, type WritingRequestOptions } from '../generation';
+import WritingReviewDialog, { useWritingReview } from './WritingReviewDialog';
+import CandidateExplanation from './CandidateExplanation';
+import { currentGenerationUsage } from '../llm';
+import { cacheLabel, type LLMUsage } from '../services/llm-usage';
+import { usePresetDisplay } from './PresetDisplay';
 import { hasConfiguredLLM } from '../llm';
 import { Plus, Wand2, MessageSquare, Loader2, BookOpen, PenLine, ChevronDown, ChevronRight, Copy, Check, Trash2, Download, Maximize2, Minimize2, History, Sparkles, Database, ArrowRight, X, GitCompare, Layers, RotateCcw } from 'lucide-react';
 import { useProjectSession } from '../store/ProjectStoreContext';
-import { createChapterContentCandidate, createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import { captureWritingBase, checkWritingBase, createChapterContentCandidate, capturePlanningBase, savePlanningCandidate, saveDraftCandidate } from '../services/ai-candidate-helpers';
 import { candidateService } from '../services/candidate-service';
 import CandidateBanner from './CandidateBanner';
 import {
@@ -80,15 +87,20 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   const initialChapter = project.chapters.find(c => c.id === initialSelection.chapterId) ?? null;
   const [aiMode, setAiMode] = useState<AIMode>(() => resolveDefaultAiMode(initialChapter, getWritingMode(project)));
   const [aiInput, setAiInput] = useState('');
-  const [aiCharName, setAiCharName] = useState('');
+  const [contextMode, setContextMode] = useState<'auto' | 'assisted' | 'professional'>('auto');
+  const [inputBudget, setInputBudget] = useState('');
+  const { pending, requestReview } = useWritingReview();
+  const [speakerId, setSpeakerId] = useState('');
   const [aiSceneId, setAiSceneId] = useState('');
+  const [occasion, setOccasion] = useState<SpeechOccasion>('general');
   const [povEntityId, setPovEntityId] = useState('');
-  const [disclosure, setDisclosure] = useState<'pov_only' | 'pov_plus_tagged' | 'omniscient'>('omniscient');
+  const [disclosure, setDisclosure] = useState<'pov_only' | 'pov_plus_tagged' | 'omniscient'>('pov_only');
   const [flashbackEnabled, setFlashbackEnabled] = useState(false);
   const [flashbackChapterId, setFlashbackChapterId] = useState('');
   const [flashbackTimelineId, setFlashbackTimelineId] = useState('main');
   const [flashbackOrder, setFlashbackOrder] = useState('');
   const [aiResult, setAiResult] = useState('');
+  const [draftUsage, setDraftUsage] = useState<LLMUsage>();
   const [resultChapterId, setResultChapterId] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [accepting, setAccepting] = useState(false);
@@ -127,6 +139,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
 
   void promptTick;
   const promptWorkspace = promptConfigStore.getEffective(project.id, project.lang);
+  const { label, voiceLabel } = usePresetDisplay();
   const writingMode = getWritingMode(project);
   const labels = unitLabels(writingMode);
   const effectiveTargetLength = getEffectiveChapterTargetLength(project);
@@ -168,12 +181,24 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   }, [session]);
 
   const selected = project.chapters.find(c => c.id === selectedId);
+  useEffect(() => {
+    setSpeakerId(''); setAiSceneId(''); setPovEntityId(''); setDisclosure('pov_only');
+    setFlashbackEnabled(false); setFlashbackOrder(''); setFlashbackTimelineId('main'); setFlashbackChapterId('');
+  }, [project.id, selectedId]);
+  const speaker = speakerId ? project.characters.find(c => c.id === speakerId)
+    : project.characters.length === 1 ? project.characters[0] : undefined;
   const selectedVolume = selected ? project.volumes.find(v => v.id === selected.volumeId) : undefined;
   const selectedScenes = selected?.scenes ?? [];
   const nextUndraftedScene = selectedScenes.find(s => !s.drafted);
   const activeTargetScene = (aiSceneId ? selectedScenes.find(s => s.id === aiSceneId) : undefined)
     ?? nextUndraftedScene
     ?? selectedScenes[0];
+  const focus = selected && (aiMode !== 'section' || activeTargetScene || writingMode === 'web') ? resolveWritingFocus(project, selected, {
+    disclosure, sceneId: aiMode === 'section' ? activeTargetScene?.id : aiSceneId, povEntityId,
+  }) : undefined;
+  useEffect(() => {
+    setOccasion('general');
+  }, [project.id, selectedId, focus?.scene?.id, flashbackEnabled, flashbackTimelineId, flashbackOrder]);
   const activeTargetSectionLength = activeTargetScene
     ? Math.max(300, Math.round(
         activeTargetScene.targetLength
@@ -316,19 +341,19 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
 
   const triggerQuickSplitSections = async () => {
     if (!selected) return;
-    const release = activity.begin('写作台智能拆节');
+    const release = activity.begin('写作台智能拆节', { chapterId: selected.id, volumeId: selected.volumeId });
     if (!release) return;
     setResultChapterId(selected.id);
     setSplittingSections(true);
     setSectionSplitCandidateId(undefined);
     setAiResult('');
     try {
-      await session.saveNow();
+      const base = await capturePlanningBase(session, project);
       const planned = await generateChapterSections(project, selected, {
         chapterTargetLength: effectiveTargetLength,
       });
       const nextProject = mergeChapterSections(project, selected.id, planned);
-      const cid = await createProjectSnapshotCandidate(session, nextProject, 'chapter_sections', selected.id);
+      const cid = await savePlanningCandidate(session, nextProject, 'chapter_sections', base, undefined, selected.id);
       setSectionSplitCandidateId(cid);
     } catch (e) {
       setAiResult(`错误：${e instanceof Error ? e.message : 'AI 拆节失败'}`);
@@ -342,7 +367,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
     const activeProject = overrideProject ?? project;
     const targetChapter = overrideChapter ?? selected;
     if (!targetChapter) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { chapterId: targetChapter.id, volumeId: targetChapter.volumeId });
     if (!release) return;
     setResultChapterId(targetChapter.id);
     setAcceptError('');
@@ -355,12 +380,36 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
       if (latestChapter.outlineStale || volume?.outlineStale) throw new Error(`上层规划已修改，请先在${labels.volumeOutline}和${labels.chapterOutline}模块复核后再生成`);
       const onDelta = (_delta: string, accumulated: string) => setAiResult(accumulated);
       const directives = promptConfigStore.buildWritingDirectives(currentProject.id, currentProject.lang);
+      const chained = Boolean(overrideProject && overrideSectionSceneId);
+      const checked = resolveWritingFocus(currentProject, latestChapter, {
+        disclosure: chained ? 'pov_only' : disclosure,
+        sceneId: overrideSectionSceneId || aiSceneId || (aiMode === 'section' ? activeTargetScene?.id : undefined),
+        povEntityId: chained ? undefined : povEntityId,
+      });
+      if (checked.issue && (aiMode !== 'section' || latestChapter.scenes.length || writingMode === 'web')) throw new Error(checked.issue);
+      const base = await captureWritingBase(currentProject.id, latestChapter);
+      const saveDraft = (task: string, content: string, generated: string, sectionId?: string) => session.runExclusive(async () => {
+        const usage = currentGenerationUsage();
+        const range = task === 'rewrite_selection' && selection ? { start: selection.start, end: selection.end } : undefined;
+        const id = await createChapterContentCandidate(session, base.projectId, base.id, task, content, generated, sectionId, base, range);
+        await session.reload();
+        setCandidateId(id);
+        setDraftUsage(usage);
+      });
       const parsedFlashbackOrder = flashbackOrder.trim() !== '' ? Number(flashbackOrder) : NaN;
+      if (!chained && flashbackEnabled && !Number.isSafeInteger(parsedFlashbackOrder)) throw new Error('请指定回忆发生的时间');
       const anchoredFlashbackChapter = flashbackChapterId
         ? currentProject.chapters.find(c => c.id === flashbackChapterId)
         : undefined;
-      const timeOverride: WritingTimeOverride | undefined = flashbackEnabled && Number.isFinite(parsedFlashbackOrder)
-        ? {
+      const timeOverride: WritingRequestOptions = {
+        occasion: chained ? 'general' : occasion,
+        review: contextMode === 'auto' ? undefined : async review => {
+          const selection = await requestReview(release.signal, activity.setStatus)(review);
+          if (selection !== null) await checkWritingBase(base);
+          return release.signal.aborted ? null : selection;
+        },
+        inputBudget: contextMode === 'professional' && inputBudget ? Number(inputBudget) : undefined,
+        ...(!chained && flashbackEnabled ? {
             storyTime: {
               timelineId: flashbackTimelineId.trim() || 'main',
               order: Math.trunc(parsedFlashbackOrder),
@@ -370,29 +419,19 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
             },
             isFlashback: true,
             cutoffChapterNumber: anchoredFlashbackChapter?.number,
-          }
-        : undefined;
+          } : {}),
+      };
 
       const currentMode = getWritingMode(currentProject);
-      const prevChapter = currentProject.chapters.find(c => c.number === latestChapter.number - 1);
-      const recentChapterSummaries = currentProject.chapters
-        .filter(c => c.number < latestChapter.number && c.number >= latestChapter.number - 3 && c.summary.trim())
-        .sort((a, b) => a.number - b.number)
-        .map(c => `第${c.number}${labels.chapter}《${c.title}》：${c.summary.trim()}`);
 
       let result = '';
       if (aiMode === 'section') {
-        const scenes = latestChapter.scenes || [];
-        const sectionScene = overrideSectionSceneId
-          ? scenes.find(s => s.id === overrideSectionSceneId)
-          : (aiSceneId ? scenes.find(s => s.id === aiSceneId) : undefined) ?? scenes.find(s => !s.drafted) ?? scenes[0];
+        const sectionScene = checked.scene;
         if (sectionScene) {
           result = await draftSection(currentProject, latestChapter, sectionScene.id, {
             instruction: aiInput,
-            disclosure: sectionScene.povEntityId || povEntityId ? (disclosure === 'omniscient' ? 'pov_plus_tagged' : disclosure) : disclosure,
-            povEntityId: povEntityId || sectionScene.povEntityId || undefined,
-            prevChapterContent: prevChapter?.content,
-            recentChapterSummaries,
+            disclosure: chained ? 'pov_only' : disclosure,
+            povEntityId: checked.narrator?.id,
             onDelta,
             promptDirectives: directives,
             timeOverride,
@@ -400,21 +439,19 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
           setAiResult(result);
           const fullContent = appendSectionContent(latestChapter.content, result);
           setActiveSectionSceneId(sectionScene.id);
-          setCandidateId(await createChapterContentCandidate(session, currentProject.id, latestChapter.id, 'section_draft', fullContent, result, sectionScene.id));
+          await saveDraft('section_draft', fullContent, result, sectionScene.id);
         } else if (currentMode === 'web') {
           result = await draftWebEpisode(currentProject, latestChapter, {
             instruction: aiInput,
             disclosure,
             povEntityId: povEntityId || undefined,
-            prevChapterContent: prevChapter?.content,
-            recentChapterSummaries,
             onDelta,
             promptDirectives: directives,
             timeOverride,
           });
           setAiResult(result);
           const fullContent = appendSectionContent(latestChapter.content, result);
-          setCandidateId(await createChapterContentCandidate(session, currentProject.id, latestChapter.id, 'chapter_draft', fullContent, result));
+          await saveDraft('chapter_draft', fullContent, result);
         } else {
           throw new Error('本章还没有拆节，请先点击「AI 自动拆节」，或切换到续写/场景模式。');
         }
@@ -423,42 +460,44 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
         result = await continueWriting(currentProject, latestChapter, aiInput, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives, timeOverride, explicitScene?.targetLength);
         setAiResult(result);
         const fullContent = latestChapter.content ? `${latestChapter.content}\n\n${result}` : result;
-        setCandidateId(await createChapterContentCandidate(session, currentProject.id, latestChapter.id, aiMode, fullContent, result));
+        await saveDraft(aiMode, fullContent, result);
       } else if (aiMode === 'dialogue') {
-        const charName = aiCharName || currentProject.characters[0]?.name || '';
-        if (!charName) throw new Error('请先在角色页添加角色');
-        result = await generateDialogue(currentProject, charName, aiInput, latestChapter, disclosure, aiSceneId || undefined, onDelta, directives, timeOverride);
+        if (!speaker) throw new Error('请选择发言角色');
+        result = await generateDialogue(currentProject, speaker.name, aiInput, latestChapter, disclosure, aiSceneId || undefined, onDelta, directives, timeOverride, { speakerId: speaker.id, povEntityId });
         setAiResult(result);
         const fullContent = latestChapter.content ? `${latestChapter.content}\n\n${result}` : result;
-        setCandidateId(await createChapterContentCandidate(session, currentProject.id, latestChapter.id, aiMode, fullContent, result));
+        await saveDraft(aiMode, fullContent, result);
       } else if (aiMode === 'rewrite') {
         if (!selection || !selection.text.trim()) throw new Error('请先在左侧正文框中选中需要改写的片段');
         result = await rewriteSelection(currentProject, latestChapter, selection.text, aiInput, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives, timeOverride);
         setAiResult(result);
         const fullContent = applySelectionReplacement(latestChapter.content, selection.start, selection.end, selection.text, result);
         setRewriteOriginal(selection.text);
-        setCandidateId(await createChapterContentCandidate(session, currentProject.id, latestChapter.id, 'rewrite_selection', fullContent, result));
+        await saveDraft('rewrite_selection', fullContent, result);
       } else {
         const explicitScene = aiSceneId ? latestChapter.scenes?.find(s => s.id === aiSceneId) : undefined;
         result = await generateScene(currentProject, aiInput, latestChapter, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives, timeOverride, explicitScene?.targetLength);
         setAiResult(result);
         const fullContent = latestChapter.content ? `${latestChapter.content}\n\n${result}` : result;
-        setCandidateId(await createChapterContentCandidate(session, currentProject.id, latestChapter.id, aiMode, fullContent, result));
+        await saveDraft(aiMode, fullContent, result);
       }
     } catch (e: any) {
-      setAiResult('错误：' + e.message);
+      setAiResult(e.name === 'AbortError' || release.signal.aborted ? '' : '错误：' + e.message);
     } finally { setAiLoading(false); release(); }
   };
 
   const maybeChainNextSection = async (acceptedChapterId: string, acceptedSceneId?: string) => {
     if (aiMode !== 'section' || !autoChainNextSection || !acceptedSceneId) return;
-    const latestScenes = await db.scenes.where('chapterId').equals(acceptedChapterId).sortBy('order');
+    const latestScenes = await db.scenes.where('chapterId').equals(acceptedChapterId).and(scene => scene.projectId === project.id).sortBy('order');
     const nextScene = latestScenes.find(s => !s.drafted);
     const latestProject = session.getCurrent();
     const latestChapter = latestProject?.chapters.find(c => c.id === acceptedChapterId);
     if (nextScene && latestProject && latestChapter) {
       setAiSceneId(nextScene.id);
-      setPovEntityId(nextScene.povEntityId || '');
+      setOccasion('general');
+      setPovEntityId('');
+      setDisclosure('pov_only');
+      setFlashbackEnabled(false);
       void runAI(latestChapter, nextScene.id, latestProject);
     }
   };
@@ -513,7 +552,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   ) => {
     if (!selected || !targetText.trim()) return;
     const targetChapterId = selected.id;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { chapterId: selected?.id, volumeId: selected?.volumeId });
     if (!release) return;
     setResultChapterId(targetChapterId);
     setAcceptError('');
@@ -529,6 +568,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
       await session.saveNow();
       const currentProject = session.getCurrent() ?? project;
       const latestChapter = currentProject.chapters.find(c => c.id === targetChapterId) ?? selected;
+      const base = await captureWritingBase(currentProject.id, latestChapter);
       const outcome = await deaiPolish({
         project: currentProject,
         text: targetText,
@@ -542,7 +582,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
       const sectionIdForDeai = sourceKind === 'ai_result' ? activeSectionSceneId : undefined;
       const fullContent = buildDeaiFullContent(latestChapter, outcome.polished, sourceKind, selectionSnap, sectionIdForDeai);
       setDeaiCandidateId(
-        await createChapterContentCandidate(session, currentProject.id, latestChapter.id, 'deai_polish', fullContent, outcome.polished, sectionIdForDeai),
+        await saveDraftCandidate(session, base, 'deai_polish', fullContent, outcome.polished, sectionIdForDeai),
       );
     } catch (error: any) {
       if (!release.signal.aborted) {
@@ -612,7 +652,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
     const targetChapterNumber = override?.chapterNumber ?? selected?.number;
     const targetContent = override?.content ?? selected?.content ?? '';
     if (!targetChapterId || !targetChapterNumber || !targetContent.trim()) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, { chapterId: targetChapterId, volumeId: project.chapters.find(c => c.id === targetChapterId)?.volumeId });
     if (!release) return;
     setExtractingMemory(true);
     setMemoryNotice('');
@@ -632,13 +672,19 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
         return created;
       });
 
-      const result = await extractSingleChapterMemory(project.id, targetChapterId, {
-        mode,
-        signal: release.signal,
-        ensureSnapshot,
+      const snapshot = await ensureSnapshot();
+      const result = await session.runExclusive(async () => {
+        await session.saveNow();
+        const extracted = await extractSingleChapterMemory(project.id, targetChapterId, {
+          mode, signal: release.signal, ensureSnapshot: async () => snapshot,
+        });
+        await session.reload();
+        return extracted;
       });
 
-      if (result.skipped && result.skipReason === 'synced') {
+      if (result.skipReason === 'empty') {
+        setMemoryNotice('本章没有正文，已跳过记忆提取。');
+      } else if (result.skipped && result.skipReason === 'synced') {
         setMemoryNotice(`第${targetChapterNumber}章正文与上次记忆提取完全一致，无需重复提取。`);
       } else {
         const prefix = override?.trigger === 'complete' ? '已完稿并自动提取：' : '';
@@ -651,6 +697,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
       setDiffModalOpen(false);
       setDiffRefreshTick(t => t + 1);
     } catch (error) {
+      setMemoryNotice(release.signal.aborted ? '记忆提取已取消。' : '提取失败，正文已保留，可重新提取。');
       if (!release.signal.aborted) session.onError(error);
     } finally {
       setExtractingMemory(false);
@@ -734,6 +781,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   return (
     <div style={{ display: 'flex', height: '100%', width: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', position: 'relative' }}>
 
+      {pending && <WritingReviewDialog {...pending} professional={contextMode === 'professional'} />}
       {/* 章节列表（沉浸模式隐藏） */}
       {!immersive && (
         <div style={{ width: 196, flexShrink: 0, minHeight: 0, borderRight: '1px solid #ede9e3', background: '#fafaf9', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -1045,8 +1093,8 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                           className="field-input"
                           style={{ width: 76, fontSize: 12, padding: '6px 8px' }}
                         >
-                          <option value="project">本作</option>
-                          <option value="global">全局</option>
+                          <option value="project">{label('本作', 'この作品')}</option>
+                          <option value="global">{label('全局', '全作品')}</option>
                         </select>
                         <button
                           onClick={() => void addQuickBannedWordsAndRerun()}
@@ -1141,12 +1189,18 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
               </div>
             </div>
 
+            {barState.showBar && barState.mode === 'ai' && project.lang === 'ja' && candidateId && !aiLoading && selected.id === resultChapterId && (
+              <CandidateExplanation key={candidateId} projectId={project.id} text={aiResult} />
+            )}
             {barState.showBar && (
               <div style={{ flexShrink: 0, padding: '10px 24px', borderTop: '1px solid #ede9e3', background: '#fafaf9', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                 <div style={{ fontSize: 12, color: '#78716c', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   {barState.mode === 'ai' && (
-                    <span>{aiLoading ? '流式生成中…' : `AI 候选预览 · ${aiResult.replace(/\s/g, '').length.toLocaleString()} 字`}</span>
+                    <span>{pending ? '尚未发送' : aiLoading ? '流式生成中…' : `AI 候选预览 · ${aiResult.replace(/\s/g, '').length.toLocaleString()} 字`}</span>
                   )}
+                  {barState.mode === 'ai' && candidateId && !aiLoading && selected.id === resultChapterId && <span>
+                    输入 {draftUsage?.inputTokens ?? '—'} / 输出 {draftUsage?.outputTokens ?? '—'} · {cacheLabel(draftUsage)}
+                  </span>}
                   {barState.mode === 'deai' && (
                     <span>
                       {deaiLoading ? '去 AI 味精修中…' : '去 AI 味预览'}
@@ -1324,10 +1378,10 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                     className="field-input"
                     style={{ fontSize: 11, padding: '5px 8px', marginBottom: 6 }}
                   >
-                    <option value="">默认文风（不额外限定）</option>
+                    <option value="">{label('默认文风（不额外限定）', '既定の文体')}</option>
                     {promptWorkspace.styles.map(style => (
                       <option key={style.id} value={style.id}>
-                        {project.lang === 'ja' && style.nameJa ? style.nameJa : style.name}
+                        {label(style.name, style.nameJa)}
                       </option>
                     ))}
                   </select>
@@ -1342,7 +1396,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                     style={{ fontSize: 11, padding: '5px 8px', marginBottom: 6 }}
                   >
                     {NARRATIVE_VOICE_OPTIONS.map(opt => (
-                      <option key={opt.value || 'default'} value={opt.value}>{opt.label}</option>
+                      <option key={opt.value || 'default'} value={opt.value}>{voiceLabel(opt.value)}</option>
                     ))}
                   </select>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -1364,7 +1418,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                             color: active ? '#be123c' : '#78716c',
                           }}
                         >
-                          {active ? '✓ ' : ''}{project.lang === 'ja' && skill.nameJa ? skill.nameJa : skill.name}
+                          {active ? '✓ ' : ''}{label(skill.name, skill.nameJa)}
                         </button>
                       );
                     })}
@@ -1423,8 +1477,8 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                                 type="button"
                                 onClick={() => {
                                   setAiSceneId(s.id);
-                                  setPovEntityId(s.povEntityId || '');
-                                  setDisclosure(s.povEntityId ? 'pov_plus_tagged' : 'omniscient');
+                                  setPovEntityId('');
+                                  setDisclosure('pov_only');
                                 }}
                                 style={{
                                   display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
@@ -1501,32 +1555,47 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                     )}
                   </div>
                 )}
+                <div role="group" aria-label="上下文模式" className="mb-2 flex rounded-lg bg-stone-100 p-1">
+                  {([['auto', '自动', '自動'], ['assisted', '辅助', '補助'], ['professional', '专业', '詳細']] as const).map(([key, zh, ja]) =>
+                    <button key={key} type="button" aria-pressed={contextMode === key} onClick={() => setContextMode(key)}
+                      className={`min-w-0 flex-1 rounded-md py-1 text-xs ${contextMode === key ? 'bg-white text-stone-900 shadow-sm' : 'text-stone-500'}`}>
+                      {label(zh, ja)}
+                    </button>)}
+                </div>
+                {contextMode === 'professional' && <label className="mb-2 block text-xs text-stone-600">输入预算（tokens）
+                  <input type="number" min={1000} max={28000} step={1} className="field-input mt-1" value={inputBudget}
+                    placeholder={`默认 ${aiMode === 'section' || aiMode === 'scene' ? 28000 : 18000}`} onChange={e => setInputBudget(e.target.value)} />
+                </label>}
+                {focus && <p role="status" className="mb-2 text-xs leading-relaxed text-stone-600">
+                  {focus.issue || [focus.reason, focus.narrator && `${focus.narrator.name}视角`, aiMode === 'dialogue' && speaker && `${speaker.name}发言`].filter(Boolean).join(' · ')}
+                </p>}
                 {!!selected.scenes?.length && <div style={{ marginBottom: 8 }}>
                   <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>目标场景</label>
                   <select value={aiSceneId} onChange={event => {
                     const sceneId = event.target.value;
-                    const scene = selected.scenes.find(item => item.id === sceneId);
                     setAiSceneId(sceneId);
-                    setPovEntityId(scene?.povEntityId || '');
-                    setDisclosure(scene?.povEntityId ? 'pov_plus_tagged' : 'omniscient');
+                    setPovEntityId('');
+                    setDisclosure('pov_only');
                   }} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                    <option value="">自动选择</option>{selected.scenes.map(scene => <option key={scene.id} value={scene.id}>{scene.title || '未命名场景'}</option>)}
+                    <option value="">{selected.scenes.length > 1 && aiMode !== 'section' ? '请选择场景' : '自动选择'}</option>{selected.scenes.map((scene, index) => <option key={scene.id} value={scene.id}>{index + 1}. {scene.title || '未命名场景'}</option>)}
                   </select>
                 </div>}
                 <div style={{ marginBottom: 8 }}>
                   <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>视角角色</label>
                   <select value={povEntityId} onChange={event => {
                     const value = event.target.value; setPovEntityId(value);
-                    if (!value) setDisclosure('omniscient');
-                    else if (disclosure === 'omniscient') setDisclosure('pov_plus_tagged');
+                    if (disclosure === 'omniscient') setDisclosure('pov_only');
                   }} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                    <option value="">全知/未指定</option>{project.characters.map(character => <option key={character.id} value={character.id}>{character.name}</option>)}
+                    <option value="">沿用场景视角</option>{project.characters.map((character, index) => <option key={character.id} value={character.id}>{index + 1}. {character.name}（{character.role}）</option>)}
                   </select>
                 </div>
                 <div style={{ marginBottom: 8 }}>
                   <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>知识披露</label>
-                  <select value={disclosure} onChange={event => setDisclosure(event.target.value as typeof disclosure)} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                    <option value="pov_only">严格限知</option><option value="pov_plus_tagged">限知 + 伏笔边界</option><option value="omniscient">全知</option>
+                  <select value={disclosure} onChange={event => {
+                    setDisclosure(event.target.value as typeof disclosure);
+                    if (event.target.value === 'omniscient') setPovEntityId('');
+                  }} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
+                    <option value="pov_only">{label('严格限知', '一元視点')}</option><option value="pov_plus_tagged">{label('限知＋伏笔标记', '伏線付き')}</option><option value="omniscient">{label('全知', '全知視点')}</option>
                   </select>
                 </div>
                 <div style={{ marginBottom: 8, padding: '7px 9px', borderRadius: 8, background: '#fff', border: '1px solid #ede9e3' }}>
@@ -1589,6 +1658,14 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                     </div>
                   )}
                 </div>
+                {project.characters.some(c => c.addressRules?.some(r => r.occasion && r.occasion !== 'general')) && (
+                  <label className="mb-2 block text-xs text-stone-600">{label('称呼场合', '呼び方の場面')}
+                    <select value={occasion} className="field-input mt-1" style={{ fontSize: 12, padding: '6px 10px' }}
+                      onChange={e => setOccasion(e.target.value as SpeechOccasion)}>
+                      {Object.entries(occasions).map(([key, pair]) => <option key={key} value={key}>{label(pair[0], pair[1])}</option>)}
+                    </select>
+                  </label>
+                )}
                 {aiMode === 'rewrite' && (
                   <div style={{ marginBottom: 8, padding: '8px 10px', borderRadius: 8, background: '#fff', border: '1px solid #ede9e3' }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
@@ -1609,12 +1686,10 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                 {aiMode === 'dialogue' && (
                   <div style={{ marginBottom: 8 }}>
                     <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>说话角色</label>
-                    <select value={aiCharName || project.characters[0]?.name || ''}
-                      onChange={e => setAiCharName(e.target.value)} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                      {project.characters.length === 0
-                        ? <option>（请先添加角色）</option>
-                        : project.characters.map(c => <option key={c.id} value={c.name}>{c.name}（{c.role}）</option>)
-                      }
+                    <select aria-label="说话角色" value={speaker?.id ?? ''}
+                      onChange={e => setSpeakerId(e.target.value)} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
+                      <option value="" disabled>{project.characters.length ? '请选择发言人 / 話者' : '请先添加角色'}</option>
+                      {project.characters.map((c, index) => <option key={c.id} value={c.id}>{index + 1}. {c.name}（{c.role}）</option>)}
                     </select>
                   </div>
                 )}
@@ -1627,7 +1702,8 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
               <div style={{ flexShrink: 0, padding: '10px 16px', borderTop: '1px solid #ede9e3', background: '#fafaf9' }}>
                 <button onClick={() => void runAI()} disabled={aiLoading || deaiLoading || accepting || splittingSections} className="btn-primary" style={{ width: '100%', justifyContent: 'center', fontSize: 13 }}>
                   {aiLoading
-                    ? <><Loader2 size={13} className="animate-spin" /> 生成中…</>
+                    ? <><Loader2 size={13} className="animate-spin" /> {pending ? '等待确认' : '生成中…'}</>
+                    : contextMode !== 'auto' ? <><BookOpen size={13} />预览并确认</>
                     : aiMode === 'section'
                       ? (activeTargetScene
                         ? <><Layers size={13} /> {activeTargetScene.drafted ? `重写第 ${selectedScenes.findIndex(s => s.id === activeTargetScene.id) + 1} 节` : `写第 ${selectedScenes.findIndex(s => s.id === activeTargetScene.id) + 1}/${selectedScenes.length} 节`}{activeTargetSectionLength ? `（约 ${activeTargetSectionLength} 字）` : ''}</>

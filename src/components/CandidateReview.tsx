@@ -7,6 +7,9 @@ import { candidateService, type BatchAcceptResult } from '../services/candidate-
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { computeParagraphDiff } from '../utils/text-diff';
 import { getWritingMode, unitLabels } from '../utils/writing-mode';
+import CandidateExplanation from './CandidateExplanation';
+import { cacheLabel } from '../services/llm-usage';
+import { usePresetDisplay } from './PresetDisplay';
 
 interface Props { projectId: string; targetId?: string; afterChange?: () => void | Promise<void>; onNavigateMemory?: () => void; }
 
@@ -16,8 +19,12 @@ const STATUS_LABEL: Record<CandidateStatus, string> = {
 };
 
 const TASK_LABEL: Record<string, string> = {
+  rewrite_selection: '选区改写', dialogue: '对话生成', continue: '续写', scene: '场景展开',
+  jp_original_review: '日文原创审稿', jp_translation: '日文化', jp_proofread: '译稿审校',
   manuscript_reverse_analysis: '已有稿件反向分析',
   one_click_planning: '一键全书规划',
+  idea_title: '多风格书名',
+  idea_summary: '故事方向',
   story_outline: '故事总纲',
   volume_outline: '分卷卷纲',
   chapter_outlines: '批量章纲',
@@ -45,6 +52,7 @@ function taskDisplayName(taskType: string): string {
 }
 
 function preview(payload: unknown): string {
+  if (payload && typeof payload === 'object' && 'base' in payload && 'replacement' in payload && typeof payload.replacement === 'string') return payload.replacement;
   if (typeof payload === 'string') return payload;
   if (payload && typeof payload === 'object' && typeof (payload as { content?: unknown }).content === 'string') {
     return (payload as { content: string }).content;
@@ -160,8 +168,17 @@ function summarizeOutlineSnapshot(current: Project | null, next: Project) {
   };
 }
 
+function rewriteDetails(candidate?: AICandidate) {
+  if (candidate?.taskType !== 'rewrite_selection' || candidate.targetType !== 'chapter' || !candidate.baseContentHash) return;
+  const data = candidate.payload as { rewriteRange?: { start: number; end: number }; generatedText?: string } | null;
+  const range = data?.rewriteRange;
+  if (!range || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end <= range.start || typeof data?.generatedText !== 'string') return;
+  return { ...range, text: data.generatedText };
+}
+
 export default function CandidateReview({ projectId, targetId, afterChange, onNavigateMemory }: Props) {
   const session = useProjectSession();
+  const { label } = usePresetDisplay();
   const [items, setItems] = useState<AICandidate[]>([]);
   const [status, setStatus] = useState<CandidateStatus | 'all'>('pending');
   const [kind, setKind] = useState<'all' | 'prose' | 'planning' | 'memory'>('all');
@@ -179,7 +196,7 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
   const load = useCallback(async () => {
     const rows = await candidateService.list(projectId, status === 'all' ? undefined : [status]);
     const filtered = rows.filter(row => (!targetId || row.targetId === targetId)
-      && (kind === 'all' || (kind === 'prose' && row.targetType === 'chapter')
+      && (kind === 'all' || (kind === 'prose' && (row.targetType === 'chapter' || row.targetType === 'edition'))
         || (kind === 'planning' && (row.targetType === 'outline' || row.targetType === 'scene'))
         || (kind === 'memory' && row.targetType === 'memory')));
     setItems(filtered);
@@ -188,8 +205,15 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
 
   useEffect(() => { void load().catch(session.onError); }, [load, session]);
   const selected = items.find(item => item.id === selectedId);
+  const rewrite = rewriteDetails(selected);
+  const alternatives = selected && rewrite ? items.flatMap(row => {
+    const detail = rewriteDetails(row);
+    if (!detail || detail.start !== rewrite.start || detail.end !== rewrite.end || row.projectId !== projectId
+      || row.targetId !== selected.targetId || row.baseVersionId !== selected.baseVersionId || row.baseContentHash !== selected.baseContentHash) return [];
+    return [{ id: row.id, text: detail.text }];
+  }) : [];
 
-  const pendingItems = useMemo(() => items.filter(item => item.status === 'pending'), [items]);
+  const pendingItems = useMemo(() => items.filter(item => item.status === 'pending' && item.targetType !== 'edition' && item.taskType !== 'jp_original_review'), [items]);
   const checkedPendingIds = useMemo(
     () => pendingItems.filter(item => checkedIds.has(item.id)).map(item => item.id),
     [checkedIds, pendingItems],
@@ -218,7 +242,9 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
     if (!selected || selected.targetType !== 'chapter' || !selected.targetId) return;
     void (async () => {
       const version = selected.baseVersionId ? await db.documentVersions.get(selected.baseVersionId) : undefined;
-      const content = version?.content ?? (await db.chapters.get(selected.targetId!))?.content ?? '';
+      const chapter = await db.chapters.get(selected.targetId!);
+      const content = version?.projectId === projectId && version.chapterId === selected.targetId ? version.content
+        : chapter?.projectId === projectId ? chapter.content : '';
       if (!cancelled) {
         setBaseText(content);
         setBaseReady(true);
@@ -338,8 +364,8 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
     <aside className="w-72 shrink-0 border-r border-stone-200 bg-white flex flex-col">
       <div className="p-4 border-b border-stone-200 flex items-center gap-2">
         <select className="field-input text-sm" value={status} onChange={event => setStatus(event.target.value as CandidateStatus | 'all')}>
-          <option value="pending">待审核</option><option value="all">全部状态</option><option value="accepted">已接受</option>
-          <option value="partially_accepted">部分接受</option><option value="rejected">已拒绝</option><option value="stale">已过期</option><option value="invalid">无效</option>
+          <option value="pending">{label('待审核', '確認待ち')}</option><option value="all">{label('全部状态', 'すべて')}</option><option value="accepted">{label('已接受', '採用済み')}</option>
+          <option value="partially_accepted">{label('部分接受', '一部採用')}</option><option value="rejected">{label('已拒绝', '不採用')}</option><option value="stale">{label('已过期', '期限切れ')}</option><option value="invalid">{label('无效', '無効')}</option>
         </select>
         <button className="btn-ghost p-2" title="刷新候选" disabled={pending} onClick={() => void load()}><RefreshCw size={14} /></button>
       </div>
@@ -375,7 +401,7 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
       <div className="flex-1 overflow-auto p-2">
         {!items.length && <p className="text-sm text-stone-400 p-5 text-center">没有符合条件的候选</p>}
         {items.map(item => {
-          const isPending = item.status === 'pending';
+          const isPending = item.status === 'pending' && item.targetType !== 'edition' && item.taskType !== 'jp_original_review';
           return (
             <div key={item.id} className={`flex items-start gap-2 p-3 rounded-lg mb-1 border ${selectedId === item.id ? 'bg-rose-50 border-rose-200' : 'bg-white border-transparent hover:bg-stone-50'}`}>
               {pendingItems.length > 0 && (
@@ -405,18 +431,30 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
       {notice && <div role="status" className="max-w-3xl mx-auto mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-900 flex items-center justify-between gap-3"><span>{notice}</span>{onNavigateMemory && <button className="btn-ghost text-xs whitespace-nowrap" onClick={onNavigateMemory}>前往记忆中心 <ArrowRight size={12} /></button>}</div>}
       {selected ? <div className="max-w-3xl mx-auto">
         <div className="flex justify-between items-start gap-4 mb-4">
-          <div><h2 className="text-lg font-semibold">{taskDisplayName(selected.taskType)}</h2><p className="text-xs text-stone-400 mt-1">模型 {selected.modelInfo?.model || '未知'} · 输入 {selected.usage?.inputTokens ?? '-'} / 输出 {selected.usage?.outputTokens ?? '-'} tokens</p></div>
+          <div><h2 className="text-lg font-semibold">{taskDisplayName(selected.taskType)}</h2><p className="text-xs text-stone-500 mt-1">模型 {selected.modelInfo?.model || '未知'} · 输入 {selected.usage?.inputTokens ?? '-'} / 输出 {selected.usage?.outputTokens ?? '-'} tokens · {cacheLabel(selected.usage)}</p></div>
           {selected.status === 'pending' && <div className="flex gap-2">
             <button disabled={pending} className="btn-ghost text-sm" onClick={() => void act('reject')}>
               {pending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />} {pending ? '处理中…' : '拒绝'}
             </button>
-            <button disabled={pending} className="btn-primary text-sm" onClick={() => void act('accept')}>
+            {selected.targetType === 'edition' ? <span className="text-xs text-stone-600">请在双语对照中逐项确认</span> : <button disabled={pending} className="btn-primary text-sm" onClick={() => void act('accept')}>
               {pending ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />} {pending ? '处理中…' : '接受'}
-            </button>
+            </button>}
           </div>}
         </div>
         {error && <p role="alert" className="text-sm text-rose-700 bg-rose-50 p-3 rounded-lg mb-4">{error}</p>}
         {selected.status === 'stale' && <p className="text-sm text-amber-800 bg-amber-50 p-3 rounded-lg mb-4">生成后的正典内容已经变化。此候选不会覆盖新内容，请重新生成。</p>}
+        {alternatives.length > 1 && <section className="mb-4 border-y py-3 text-sm">
+          <strong>{label('同一选区的改写方案', '同じ範囲の改稿案')} · {alternatives.length}</strong>
+          <div className="mt-2 grid gap-4" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,220px),1fr))' }}>
+            {alternatives.map((alternative, i) => <div key={alternative.id} className="min-w-0">
+              <button type="button" className="btn-ghost text-xs" disabled={pending} aria-pressed={alternative.id === selected.id} onClick={() => setSelectedId(alternative.id)}>
+                {alternative.id === selected.id ? <Check size={13}/> : <ArrowRight size={13}/>}方案 {i + 1}</button>
+              <p className="max-h-72 overflow-auto whitespace-pre-wrap break-words leading-relaxed">{alternative.text}</p>
+            </div>)}
+          </div>
+        </section>}
+        {(selected.targetType === 'edition' || (selected.targetType === 'chapter' && session.getCurrent()?.lang === 'ja')) &&
+          <CandidateExplanation key={selected.id} projectId={projectId} text={rewrite?.text ?? preview(selected.payload)}/>}
         {(selected.targetType === 'chapter' || outlineSummary || memoryProposals) && (
           <div className="flex items-center justify-between gap-3 mb-3">
             {selected.targetType === 'chapter' ? (() => {
@@ -455,6 +493,10 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
         ) : outlineSummary && viewMode === 'diff' && outlineSnapshot ? (() => {
           const snapshotLabels = unitLabels(getWritingMode(outlineSnapshot));
           return <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-4 text-sm">
+            {outlineSnapshot.summary !== session.getCurrent()?.summary && <p className="whitespace-pre-wrap break-words text-stone-700">新作品概念：{outlineSnapshot.summary}</p>}
+            {outlineSnapshot.title !== session.getCurrent()?.title && <p className="break-words text-stone-600">
+              作品名：{session.getCurrent()?.title || '未命名'} → <strong className="text-stone-900">{outlineSnapshot.title}</strong>
+            </p>}
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
                 <p className="text-xs text-stone-400">{snapshotLabels.storyTitle}</p>

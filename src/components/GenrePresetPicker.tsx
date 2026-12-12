@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { Project } from '../types';
+import { usePresetDisplay } from './PresetDisplay';
 import {
   applyGenrePresetToProject,
   findGenrePreset,
@@ -25,6 +26,7 @@ export default function GenrePresetPicker({
   disabled = false,
 }: Props) {
   const matchedPreset = findGenrePreset(project.genre);
+  const { label } = usePresetDisplay();
   const [activeCategory, setActiveCategory] = useState<GenreCategory>(
     matchedPreset?.category ?? 'jp_core',
   );
@@ -146,13 +148,10 @@ export default function GenrePresetPicker({
                   className="w-2.5 h-2.5 rounded-full flex-shrink-0"
                   style={{ backgroundColor: preset.accentColor }}
                 />
-                <span className={`text-xs font-semibold truncate ${selected ? 'text-rose-800' : 'text-stone-800'}`}>
-                  {preset.name}
+                <span className={`text-xs font-semibold break-words ${selected ? 'text-rose-800' : 'text-stone-800'}`}>
+                  {label(preset.name, preset.nameJa)}
                 </span>
               </div>
-              {preset.value !== preset.name && (
-                <p className="text-[11px] text-stone-400 mb-1 truncate">{preset.value}</p>
-              )}
               <p className="text-[11px] text-stone-500 leading-relaxed line-clamp-2">
                 {preset.summary}
               </p>
@@ -173,7 +172,7 @@ export default function GenrePresetPicker({
                   style={{ backgroundColor: matchedPreset.accentColor }}
                 />
                 <h3 className="text-xs font-semibold text-stone-800">
-                  {matchedPreset.name} · 叙事蓝图
+                  {label(matchedPreset.name, matchedPreset.nameJa)} · 叙事蓝图
                 </h3>
                 {matchedPreset.tags.map(tag => (
                   <span key={tag} className="text-[10px] px-1.5 py-0.5 rounded bg-stone-100 text-stone-500">

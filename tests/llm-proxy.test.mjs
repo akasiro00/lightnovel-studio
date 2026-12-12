@@ -50,6 +50,17 @@ const call = (data, headers = {}, method = 'POST') => fetch(proxyUrl + '/api/llm
   body: method === 'POST' ? JSON.stringify(data) : undefined,
 });
 
+test('proxy rejects invalid cache hints before contacting the upstream', async () => {
+  const before = forwarded;
+  for (const bad of [{ cacheKey: 'book title' }, { cacheControl: { type: 'arbitrary' } }]) {
+    const response = await call({ config: { ...config(), cacheMode: 'advanced' }, operation: 'generate',
+      input: { prompt: 'Reply with OK.', maxTokens: 128, ...bad } });
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /缓存/);
+  }
+  assert.equal(forwarded, before);
+});
+
 test('same-origin proxy reaches an upstream without CORS headers for models and generation', async () => {
   const models = await call({ config: config(), operation: 'models' });
   assert.equal(models.status, 200);

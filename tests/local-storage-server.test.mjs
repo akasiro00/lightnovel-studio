@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
@@ -200,4 +201,22 @@ test('local storage writes project.json, manuscript.txt, meta.json atomically an
     headers: { 'x-ln-studio': '1', origin: baseUrl },
   });
   assert.equal(afterDel.status, 404);
+});
+
+test('v4 disk writes validate checksums, reject stale updates and protect against downgrades', async () => {
+  const id = 'edition-book';
+  const put = (backup, expectedChecksum) => fetch(`${baseUrl}/api/local-storage/projects/${id}`, {
+    method: 'PUT', headers: { 'x-ln-studio': '1', 'content-type': 'application/json', origin: baseUrl },
+    body: JSON.stringify({ backup, expectedChecksum }),
+  });
+  const backup = makeBackup(id);
+  backup.schemaVersion = 4;
+  backup.counts.editionRevisions = 0;
+  backup.project.editionRevisions = [];
+  assert.equal((await put(backup, null)).status, 400);
+  backup.checksum.value = createHash('sha256').update(JSON.stringify(backup.project)).digest('hex');
+  assert.equal((await put(backup, null)).status, 200);
+  assert.equal((await put(backup, null)).status, 409);
+  assert.equal((await put(makeBackup(id), backup.checksum.value)).status, 409);
+  assert.equal((await put(backup, backup.checksum.value)).status, 200);
 });

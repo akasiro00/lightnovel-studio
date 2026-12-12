@@ -7,9 +7,10 @@ import {
   stripChapterHeading,
   unwrapArray,
   type StreamDeltaCallback,
-  type WritingTimeOverride,
+  type WritingRequestOptions,
 } from '../generation';
 import type { Chapter, Project, Scene } from '../types';
+import type { ContextPack } from '../v2-types';
 import {
   getEffectiveChapterTargetLength,
   getRecommendedSectionCount,
@@ -44,7 +45,7 @@ export interface DraftSectionOptions {
   recentChapterSummaries?: string[];
   onDelta?: StreamDeltaCallback;
   promptDirectives?: string;
-  timeOverride?: WritingTimeOverride;
+  timeOverride?: WritingRequestOptions;
 }
 
 export function stripSectionHeading(text: string): string {
@@ -66,14 +67,19 @@ export function appendSectionContent(existingContent: string, sectionText: strin
   return `${cleanExisting}${SECTION_SEPARATOR}${cleanSection}`;
 }
 
-function matchCharacterIds(project: Project, rawNames: string): { povEntityId?: string; participantEntityIds: string[] } {
+function uniqueCharacter(project: Project, name: string) {
+  const matches = project.characters.filter(c => name && c.name.trim() === name);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function matchCharacterIds(project: Project, rawNames: string): { participantEntityIds: string[] } {
   const names = rawNames
     .split(/[、，,/＆&]+/)
     .map(s => s.trim())
     .filter(Boolean);
   const participantEntityIds: string[] = [];
   for (const name of names) {
-    const matched = project.characters.find(c => c.name === name || c.name.includes(name) || name.includes(c.name));
+    const matched = uniqueCharacter(project, name);
     if (matched && !participantEntityIds.includes(matched.id)) {
       participantEntityIds.push(matched.id);
     }
@@ -91,9 +97,7 @@ export function mergeChapterSections(
   const draftedScenes = (targetChapter.scenes || []).filter(scene => Boolean(scene.drafted));
   const newScenes: Scene[] = plannedSections.map(item => {
     const povName = item.pov.trim();
-    const povChar = povName
-      ? project.characters.find(c => c.name === povName || c.name.includes(povName))
-      : undefined;
+    const povChar = uniqueCharacter(project, povName);
     const { participantEntityIds } = matchCharacterIds(project, `${item.characters}、${item.pov}`);
     return {
       id: crypto.randomUUID(),
@@ -265,6 +269,7 @@ export function buildSectionDraftPrompt(params: {
   chapter: Chapter;
   sceneIndex: number;
   contextPreview: string;
+  pack?: ContextPack;
   options?: DraftSectionOptions;
 }): { prompt: string; maxTokens: number; targetLength: number } {
   const { project, chapter, sceneIndex, contextPreview, options } = params;
@@ -283,7 +288,12 @@ export function buildSectionDraftPrompt(params: {
   const maxTokens = computeProseMaxTokens(targetLength, isJa);
   const isLastSection = sceneIndex === scenes.length - 1;
 
-  const roadmap = scenes.map((scene, idx) => {
+  const restricted = params.pack && (params.pack.request.disclosure !== 'omniscient' || params.pack.request.isFlashback);
+  const roadmap = scenes.map((source, idx) => {
+    if (restricted && idx !== sceneIndex) return '';
+    const scene = idx === sceneIndex && params.pack ? {
+      ...source, pov: params.pack.pov.name, foreshadowing: restricted ? '' : source.foreshadowing,
+    } : source;
     if (idx < sceneIndex) {
       return isJa
         ? `${idx + 1}. 【執筆済み】「${scene.title}」：${scene.outcome || scene.events || '完了'}`
@@ -297,11 +307,15 @@ export function buildSectionDraftPrompt(params: {
     return isJa
       ? `${idx + 1}. 【後続節——以下の展開は絶対に先取りしないこと】「${scene.title}」：${scene.events || scene.objective || '後続予定'}`
       : `${idx + 1}. 【后续节——严格禁止提前写出以下情节】《${scene.title}》：${scene.events || scene.objective || '后续安排'}`;
-  }).join('\n');
+  }).filter(Boolean).join('\n');
 
   const writtenInChapter = chapter.content.trim();
   let continuityBlock: string;
-  if (writtenInChapter) {
+  if (params.pack) {
+    continuityBlock = isJa
+      ? '直前の本文があれば、最後の動作や台詞を受けて書き始める。立ち位置、傷、感情の余韻を保ち、未解決の約束を今回の目標に結びつける。視点人物の知らない真相は明かさない。'
+      : '有前文时承接最后的动作或话轮，不要复述前情。延续站位、伤势与情绪余波，把未兑现的承诺与本节目标衔接；不得揭露视角人物未知的真相。';
+  } else if (writtenInChapter) {
     continuityBlock = isJa
       ? `【本${units.chapter}の直前までの本文末尾（自然に直結させること）】\n${writtenInChapter.slice(-1500)}`
       : `【本${units.chapter}已写正文末尾（请从此处无缝衔接）】\n${writtenInChapter.slice(-1500)}`;
@@ -337,13 +351,14 @@ export function buildSectionDraftPrompt(params: {
   ].join('');
 
   if (isJa) {
-    const prompt = `あなたはプロのライトノベル作家です。第${chapter.number}${units.chapter}「${chapter.title}」のうち、指定された第 ${sceneIndex + 1}/${scenes.length} ${units.section} の本文のみを執筆してください。
+    const prompt = `あなたはプロのライトノベル作家です。指定された節の本文だけを執筆してください。
 
 【作品】${project.title}（${project.genre}）
 【世界観】${project.world.overview}
 【禁止事項】${project.world.constraints || 'なし'}
 ${contextPreview}
 
+第${chapter.number}${units.chapter}「${chapter.title}」のうち、指定された第 ${sceneIndex + 1}/${scenes.length} ${units.section} の本文のみを執筆してください。
 【本${units.chapter}の${units.section}構成表】
 ${roadmap}
 
@@ -352,20 +367,21 @@ ${continuityBlock}
 【執筆ルール（厳守）】
 1. 文字数（厳守）：目標は約 ${targetLength} 字、必ず最低 ${minLength} 字以上（${minLength}〜${maxLength} 字）書くこと。${minLength} 字未満は描写不足として不合格となる。あらすじ風の要約や早送りは禁止し、場面の空気・動作・間・複数往復の会話・心の揺れをリアルタイムのシーンとして丁寧に書き切ること。
 2. ${endingRule}
-3. 感覚：視覚以外の感覚（聴覚・触覚・嗅覚など）を2つ以上含め、会話「」と心理描写（）を自然に生かすこと。
-4. インデント：段落頭は全角スペース「　」で始めること。${extraDirectives}
+3. 視点人物が思わず気に留める細部を選び、相手の反応で次の台詞や行動が変わるように書く。台詞の含みを地の文で解説しない。
+4. 会話は「」で囲み、地の文の段落頭は全角一字下げる。${extraDirectives}
 
 見出しや節タイトルは書かず、この節の本文のみを直接出力してください：`;
     return { prompt, maxTokens, targetLength };
   }
 
-  const prompt = `你是专业轻小说作家。请专注于写作第${chapter.number}${units.chapter}《${chapter.title}》的第 ${sceneIndex + 1}/${scenes.length} ${units.section}正文，写深写透当前节的细节、感官、对话与人物互动。
+  const prompt = `你是专业轻小说作家。写深写透当前节的细节、感官、对话与人物互动。
 
 【作品】${project.title}（${project.genre}）
 【世界观】${project.world.overview}
 【禁用词汇】${project.world.constraints || '无'}
 ${contextPreview}
 
+请专注于写作第${chapter.number}${units.chapter}《${chapter.title}》的第 ${sceneIndex + 1}/${scenes.length} ${units.section}正文。
 【本${units.chapter}分节路线图】
 ${roadmap}
 
@@ -374,8 +390,8 @@ ${continuityBlock}
 【硬性要求——必须严格遵守】
 1. 字数硬性要求：本${units.section}目标约 ${targetLength} 字，必须写满至少 ${minLength} 字（${minLength}～${maxLength} 字），低于 ${minLength} 字视为篇幅严重不足不合格。严禁用概括句跳过过程，必须把环境氛围、细微动作神态、多轮对话交锋与心理停顿逐拍展开成实时演出。
 2. ${endingRule}
-3. 感官与细节：至少融入视觉以外的 2 种感官（听觉/触觉/嗅觉等）和至少 1 个新鲜比喻；对话用「」，心理活动用（）。
-4. 排版与禁用：每段首行用全角空格　缩进；禁用破折号——，用逗号或句号替代。${extraDirectives}
+3. 选取视角人物此刻会在意的细节。让对方的反应改变下一句台词或下一个动作，不在旁白里翻译潜台词。
+4. 对话用「」，正文分段与缩进沿用前文。${extraDirectives}
 
 不要输出章节标题或节标题，直接输出本节正文：`;
 
@@ -410,6 +426,7 @@ export async function draftSection(
     chapter,
     sceneIndex,
     contextPreview: context.promptPreview,
+    pack: context.pack,
     options,
   });
   return stripSectionHeading(await genWithContext(context, prompt, maxTokens, options?.onDelta));
@@ -419,6 +436,7 @@ export function buildWebEpisodePrompt(params: {
   project: Project;
   chapter: Chapter;
   contextPreview: string;
+  pack?: ContextPack;
   options?: DraftSectionOptions;
 }): { prompt: string; maxTokens: number; targetLength: number } {
   const { project, chapter, contextPreview, options } = params;
@@ -443,7 +461,7 @@ export function buildWebEpisodePrompt(params: {
         : `【上一话结尾】\n${options.prevChapterContent.trim().slice(-600)}`,
     );
   }
-  const prevContext = prevParts.length
+  const prevContext = params.pack ? '' : prevParts.length
     ? prevParts.join('\n\n')
     : (isJa ? '（第1話・連載開始）' : '（第 1 话·连载开篇）');
 
@@ -468,7 +486,7 @@ ${prevContext}
 
 【基本ルール】
 1. 文字数（厳守）：目標は約 ${targetLength} 字（最低 ${minLength} 字以上、${minLength}〜${maxLength} 字を目安に要約せずリアルタイムで描写すること）。
-2. 会話は「」、心理描写は（）、段落頭は全角スペース「　」でインデント。${extraDirectives}
+2. 会話は「」で囲む。語りの距離と改行のリズムは前話に合わせ、冒頭で前話を要約し直さない。${extraDirectives}
 
 話タイトルは書かず、第${chapter.number}話の本文のみを直接出力してください：`;
     return { prompt, maxTokens, targetLength };
@@ -484,7 +502,7 @@ ${prevContext}
 
 【基本规范】
 1. 字数目标：约 ${targetLength} 字（必须写满至少 ${minLength} 字，建议控制在 ${minLength}～${maxLength} 字，充分展开细节与对话，不要概括跳过）。
-2. 感官与格式：对话用「」，心理活动用（），每段首行全角空格　缩进；禁用破折号——。${extraDirectives}
+2. 对话用「」，保持前文的叙述距离与段落节奏，从当下的动作切入，不复述上一话。${extraDirectives}
 
 不要输出话标题或说明文字，直接输出本话正文：`;
 
@@ -514,6 +532,7 @@ export async function draftWebEpisode(
     project,
     chapter,
     contextPreview: context.promptPreview,
+    pack: context.pack,
     options,
   });
   return stripSectionHeading(await genWithContext(context, prompt, maxTokens, options?.onDelta));

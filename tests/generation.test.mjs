@@ -198,7 +198,7 @@ test('continueWriting, generateScene, generateDialogue and evaluateReaderExperie
 
   await continueWriting(project, project.chapters[0], '会話中心で', 'omniscient', undefined, undefined, undefined, '【採用文体：なろう系】');
   await generateScene(project, '酒場での情報収集', project.chapters[0], 'omniscient', undefined, undefined, undefined, '【適用執筆スキル】組版厳守');
-  await generateDialogue(project, 'レン', '相棒を庇う', project.chapters[0], 'pov_only', undefined, undefined, '【人称・視点指定】俺');
+  await generateDialogue(project, 'レン', '相棒を庇う', project.chapters[0], 'pov_only', undefined, undefined, '【人称・視点指定】俺', undefined, { povEntityId: 'c1' });
   await evaluateReaderExperience(project, 'テスト本文', '辛口編集者としてフックを評価');
 
   assert.equal(prompts.length, 4);

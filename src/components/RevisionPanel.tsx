@@ -3,8 +3,8 @@ import { Project } from '../types';
 import { evaluateReaderExperience } from '../generation';
 import { ShieldCheck, Eye, Loader2, FileSearch, ChevronDown, Sparkles, Plus, Trash2, Download, Upload, RotateCcw, Check, Wand2, AlertTriangle } from 'lucide-react';
 import { useAIActivity } from './AIActivity';
-import { useProjectSession } from '../store/ProjectStoreContext';
-import { createAnalysisCandidate, createChapterContentCandidate } from '../services/ai-candidate-helpers';
+import { useProjectSession, withSavedProject } from '../store/ProjectStoreContext';
+import { createAnalysisCandidate, capturePlanningBase, captureWritingBase, saveDraftCandidate } from '../services/ai-candidate-helpers';
 import { candidateService } from '../services/candidate-service';
 import { taskRunner } from '../services/task-runner';
 import { deaiConfigStore, type DeaiScope } from '../services/deai-config-store';
@@ -24,7 +24,7 @@ import {
 import { db } from '../database/db';
 import { computeParagraphDiff } from '../utils/text-diff';
 import { promptConfigStore } from '../services/prompt-config-store';
-import { getLocalizedPromptTitle } from '../utils/prompt-presets';
+import { usePresetDisplay } from './PresetDisplay';
 import ModuleModelPicker from './ModuleModelPicker';
 
 interface Props { project: Project; onNavigate?: (view: string) => void; }
@@ -41,6 +41,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 export default function RevisionPanel({ project, onNavigate }: Props) {
+  const { label } = usePresetDisplay();
   const activity = useAIActivity();
   const session = useProjectSession();
   const [phase, setPhase] = useState<Phase>('consistency');
@@ -158,14 +159,8 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
     let candidateId: string | undefined;
     if (selectedChapter) {
       await session.saveNow();
-      candidateId = await createChapterContentCandidate(
-        session,
-        project.id,
-        selectedChapter.id,
-        'deai_polish',
-        cleanRes.cleaned,
-        cleanRes.cleaned,
-      );
+      const base = await captureWritingBase(project.id, selectedChapter);
+      candidateId = await saveDraftCandidate(session, base, 'deai_polish', cleanRes.cleaned, cleanRes.cleaned);
     }
     setDeaiOutcome({
       baseText: text,
@@ -190,7 +185,7 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
   };
 
   const run = async (deaiModeOverride?: DeaiPolishMode) => {
-    const release = activity.begin();
+    const release = activity.begin(undefined, { chapterId: selectedChapter?.id, volumeId: selectedChapter?.volumeId });
     if (!release) return;
     setLoading(true);
     setResult('');
@@ -204,6 +199,7 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
       }
       await session.saveNow();
       if (phase === 'deai') {
+        const base = selectedChapter && await captureWritingBase(project.id, selectedChapter);
         const chosenMode: DeaiPolishMode = deaiModeOverride ?? (activeSelectedTargets.length > 0 ? 'targeted' : 'full');
         const knownEntities = await loadKnownEntities();
         const outcome = await deaiPolish({
@@ -217,31 +213,23 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
           onDelta: (_delta, accumulated) => setDeaiStreamPreview(accumulated),
         });
         let candidateId: string | undefined;
-        if (selectedChapter) {
-          candidateId = await createChapterContentCandidate(
-            session,
-            project.id,
-            selectedChapter.id,
-            'deai_polish',
-            outcome.polished,
-            outcome.polished,
-          );
-        }
+        if (base) candidateId = await saveDraftCandidate(session, base, 'deai_polish', outcome.polished, outcome.polished);
         setDeaiOutcome({ baseText: text, result: outcome, candidateId });
       } else if (phase === 'consistency') {
         const validatorPrompt = promptConfigStore.getRolePrompt(project.id, project.lang, 'validator', effectiveValidatorId);
-        const review = await taskRunner.run('continuity_review', {
+        const review = await withSavedProject(session, project.id, () => taskRunner.run('continuity_review', {
           content: text,
           hardConstraints: [project.world.constraints].filter(Boolean),
           validatorPrompt,
-        }, { projectId: project.id, lang: project.lang, signal: release.signal }, { targetType: 'memory', targetId: selectedChapterId || undefined });
+        }, { projectId: project.id, lang: project.lang, signal: release.signal }, { targetType: 'memory', targetId: selectedChapterId || undefined }));
         const issues = (review.output as { issues: Array<{ severity: string; category: string; description: string; suggestion?: string }> }).issues;
         setResult(issues.length ? issues.map((issue, index) => `${index + 1}. **${issue.category} · ${issue.severity}**\n${issue.description}${issue.suggestion ? `\n建议：${issue.suggestion}` : ''}`).join('\n\n') : '未发现连续性问题。');
       } else {
         const reviewerPrompt = promptConfigStore.getRolePrompt(project.id, project.lang, 'reviewer', effectiveReviewerId);
+        const base = await capturePlanningBase(session, project);
         const review = await evaluateReaderExperience(project, text, reviewerPrompt);
         setResult(review);
-        await createAnalysisCandidate(session, project.id, 'reader_review', { review }, selectedChapterId || undefined);
+        await withSavedProject(session, project.id, () => createAnalysisCandidate(session, project.id, 'reader_review', { review }, selectedChapterId || undefined, base));
       }
     } catch (e: any) {
       if (!release.signal.aborted) setResult('错误：' + e.message);
@@ -291,7 +279,7 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
   const phases = [
     {
       key: 'consistency' as Phase,
-      label: 'Phase B · 整合性审查',
+      label: label('整合性审查', '整合性チェック'),
       icon: ShieldCheck,
       desc: '检查角色口调一致性、时代禁用词汇、感官描写充分度、逻辑矛盾',
       color: 'text-sky-700',
@@ -301,7 +289,7 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
     },
     {
       key: 'reader' as Phase,
-      label: 'Phase C · 读者体验评估',
+      label: label('读者体验评估', '読者目線の評価'),
       icon: Eye,
       desc: '从读者视角评估主题表现、情感曲线、代入感，并给出修改建议',
       color: 'text-rose-600',
@@ -311,7 +299,7 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
     },
     {
       key: 'deai' as Phase,
-      label: '去 AI 味与规则库',
+      label: label('去 AI 味与规则库', 'AI調の推敲とルール'),
       icon: Sparkles,
       desc: '管理禁用词与自定义去 AI 味规则，执行前后对比精修并应用到章节',
       color: 'text-amber-700',
@@ -409,7 +397,7 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
                 className="w-full px-3 py-2 rounded-lg border border-stone-200 text-xs text-stone-700 bg-white focus:outline-none focus:ring-1 focus:ring-rose-300"
               >
                 {validatorPrompts.map(tpl => (
-                  <option key={tpl.id} value={tpl.id}>{getLocalizedPromptTitle(tpl, project.lang)}</option>
+                  <option key={tpl.id} value={tpl.id}>{label(tpl.title, tpl.titleJa)}</option>
                 ))}
               </select>
             ) : (
@@ -419,7 +407,7 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
                 className="w-full px-3 py-2 rounded-lg border border-stone-200 text-xs text-stone-700 bg-white focus:outline-none focus:ring-1 focus:ring-rose-300"
               >
                 {reviewerPrompts.map(tpl => (
-                  <option key={tpl.id} value={tpl.id}>{getLocalizedPromptTitle(tpl, project.lang)}</option>
+                  <option key={tpl.id} value={tpl.id}>{label(tpl.title, tpl.titleJa)}</option>
                 ))}
               </select>
             )}
@@ -569,9 +557,9 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
                       onChange={e => setCleanProfile(e.target.value as CleanProfile)}
                       className="px-2 py-1 rounded-md border border-amber-200 bg-white text-xs text-stone-700"
                     >
-                      <option value="web">Web 连载（无行首缩进）</option>
-                      <option value="bunko">商业文库（行首全角缩进）</option>
-                      <option value="keep">仅修标点与去重（保持缩进）</option>
+                      <option value="web">{label('Web 连载（无行首缩进）', 'Web連載・字下げなし')}</option>
+                      <option value="bunko">{label('商业文库（行首全角缩进）', '文庫・全角一字下げ')}</option>
+                      <option value="keep">{label('仅修标点与去重（保持缩进）', '字下げを維持')}</option>
                     </select>
                   </div>
                   <button

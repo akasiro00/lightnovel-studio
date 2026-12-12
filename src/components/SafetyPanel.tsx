@@ -55,7 +55,7 @@ export default function SafetyPanel({ projectId, onImported, onRefresh, database
     catch (e) { setError(e instanceof Error ? e.message : '操作失败'); }
     finally { setBusy(false); }
   };
-  const syncLocalDisk = () => act(async () => {
+  const syncLocalDisk = () => act(() => session.runExclusive(async () => {
     await session.saveNow();
     const summary = await localStorageSync.syncAll();
     const latest = localStorageSync.getState();
@@ -72,7 +72,7 @@ export default function SafetyPanel({ projectId, onImported, onRefresh, database
     if (summary.failed > 0 && latest.errorMessage) {
       setError(latest.errorMessage);
     }
-  });
+  }, { alreadySyncing: true }));
   const exportOne = () => act(async () => {
     const id = selected || projectId;
     if (!id) throw new Error('请先选择作品。');

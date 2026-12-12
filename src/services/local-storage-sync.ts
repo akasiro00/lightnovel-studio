@@ -1,6 +1,7 @@
 import { db, type LightNovelStudioDatabase } from '../database/db';
 import { backupService, type BackupService } from './backup-service';
 import type { LocalDiskProjectMeta } from '../../server/local-storage';
+import { sha256Sync } from '../database/hash';
 
 export type LocalSyncStatus = 'idle' | 'syncing' | 'synced' | 'unavailable' | 'error';
 
@@ -132,7 +133,7 @@ export class LocalStorageSyncService {
     return fallback;
   }
 
-  private async uploadProject(fetcher: SyncFetcher, projectId: string): Promise<LocalDiskProjectMeta | undefined> {
+  private async uploadProject(fetcher: SyncFetcher, projectId: string, expectedChecksum?: string): Promise<LocalDiskProjectMeta | undefined> {
     const existing = await this.database.projects.get(projectId);
     if (!existing) return undefined;
 
@@ -145,7 +146,7 @@ export class LocalStorageSyncService {
           'x-ln-studio': '1',
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ backup }),
+        body: JSON.stringify({ backup, expectedChecksum: expectedChecksum ?? null }),
       });
     } catch (error) {
       if (error instanceof TypeError) {
@@ -165,13 +166,16 @@ export class LocalStorageSyncService {
     }
 
     const payload = (await response.json()) as { dataDir?: string; meta?: LocalDiskProjectMeta };
+    if (payload.meta?.checksum && backup.checksum) {
+      await this.database.syncBases.put({ projectId, checksum: payload.meta.checksum, localChecksum: backup.checksum.value });
+    }
     if (payload.dataDir) {
       this.setState({ dataDir: payload.dataDir });
     }
     return payload.meta;
   }
 
-  private async downloadProject(fetcher: SyncFetcher, projectId: string): Promise<void> {
+  private async downloadProject(fetcher: SyncFetcher, projectId: string, expectedLocal?: string, conflict = false): Promise<'unchanged' | 'restored'> {
     const response = await fetcher(`${API_BASE}/projects/${encodeURIComponent(projectId)}`, {
       method: 'GET',
       headers: { 'x-ln-studio': '1' },
@@ -181,7 +185,22 @@ export class LocalStorageSyncService {
     }
     const text = await response.text();
     const parsed = await this.backup.parseBackup(text);
-    await this.backup.restoreExactBackup(parsed.backup);
+    const original = JSON.parse(text);
+    if (parsed.backup.project.project.id !== projectId || (original.checksum && sha256Sync(JSON.stringify(original.project)) !== original.checksum.value)) {
+      throw new Error('磁盘备份的作品或校验和不一致，已停止恢复。');
+    }
+    const diskChecksum = original.checksum?.value ?? sha256Sync(JSON.stringify(original.project));
+    if (expectedLocal && sha256Sync(JSON.stringify(parsed.backup.project)) === expectedLocal) {
+      await this.database.syncBases.put({ projectId, checksum: diskChecksum, localChecksum: expectedLocal });
+      return 'unchanged';
+    }
+    if (conflict) {
+      const local = await this.backup.exportProject(projectId, undefined, { includeDeleted: true });
+      if (local.checksum?.value !== expectedLocal) throw new Error('同步期间浏览器稿件发生变化，请重试。');
+      await this.backup.importBackup(local, { mode: 'copy', copyTitle: `${local.project.project.title}（同步冲突副本）` });
+    }
+    await this.backup.restoreExactBackup(parsed.backup, { expectedLocal, diskChecksum });
+    return 'restored';
   }
 
   scheduleProjectSync(projectId: string): void {
@@ -193,7 +212,8 @@ export class LocalStorageSyncService {
     this.queueChain = this.queueChain.then(async () => {
       if (!this.queuedProjectIds.delete(projectId)) return;
       try {
-        const meta = await this.uploadProject(fetcher, projectId);
+        const base = await this.database.syncBases.get(projectId);
+        const meta = await this.uploadProject(fetcher, projectId, base?.checksum);
         if (!meta) return;
         const list = await this.readDiskProjects(fetcher);
         this.setState({
@@ -269,14 +289,20 @@ export class LocalStorageSyncService {
             await this.downloadProject(fetcher, projectId);
             summary.downloaded += 1;
           } else if (local && disk) {
-            const sameDeleted = (local.deletedAt ?? undefined) === (disk.deletedAt ?? undefined);
-            if (local.aggregateHash === disk.aggregateHash && local.updatedAt === disk.updatedAt && sameDeleted) {
+            const current = await this.backup.exportProject(projectId, undefined, { includeDeleted: true });
+            const checksum = current.checksum!.value;
+            const base = await this.database.syncBases.get(projectId);
+            if (checksum === disk.checksum || (base && base.localChecksum === checksum && base.checksum === disk.checksum)) {
+              await this.database.syncBases.put({ projectId, checksum: disk.checksum!, localChecksum: checksum });
               summary.skipped += 1;
-            } else if (local.updatedAt >= disk.updatedAt) {
-              const uploaded = await this.uploadProject(fetcher, projectId);
+            } else if (base && base.checksum === disk.checksum) {
+              const uploaded = await this.uploadProject(fetcher, projectId, disk.checksum);
               if (uploaded) summary.uploaded += 1;
             } else {
-              await this.downloadProject(fetcher, projectId);
+              const conflict = !base || base.localChecksum !== checksum;
+              const result = await this.downloadProject(fetcher, projectId, checksum, conflict);
+              if (result === 'unchanged') { summary.skipped += 1; continue; }
+              if (conflict) errors.push(`《${local.title}》存在不同版本，已在书架保留浏览器冲突副本。`);
               summary.downloaded += 1;
             }
           }
@@ -296,7 +322,7 @@ export class LocalStorageSyncService {
 
       this.setState({
         available: true,
-        status: summary.failed > 0 ? 'error' : 'synced',
+        status: errors.length ? 'error' : 'synced',
         dataDir: diskPayload.dataDir ?? this.state.dataDir,
         diskProjectCount: finalCount,
         lastSyncedAt: Date.now(),

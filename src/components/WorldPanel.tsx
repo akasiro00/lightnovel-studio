@@ -3,7 +3,7 @@ import { Project } from '../types';
 import { fillWorldField } from '../generation';
 import { useAIActivity } from './AIActivity';
 import { useProjectSession } from '../store/ProjectStoreContext';
-import { createProjectSnapshotCandidate } from '../services/ai-candidate-helpers';
+import { capturePlanningBase, savePlanningCandidate } from '../services/ai-candidate-helpers';
 import CandidateBanner from './CandidateBanner';
 import { buildGenreWorldGuidance } from '../utils/genre-presets';
 
@@ -50,9 +50,10 @@ export default function WorldPanel({ project, onChange, onNavigateCandidates }: 
     setAiLoadingKey(key);
     try {
       const worldGuidance = buildGenreWorldGuidance(project.genre, project.lang);
+      const base = await capturePlanningBase(session, project);
       const result = await fillWorldField(project.summary, project.genre, label, value, worldGuidance);
       const next = { ...project, world: { ...project.world, [key]: result } };
-      const id = await createProjectSnapshotCandidate(session, next, `world_${key}`, project.id);
+      const id = await savePlanningCandidate(session, next, `world_${key}`, base);
       setCandidateId(id);
       setCandidateMessage(`「${label}」候选已保存：`);
     } catch (e: any) {

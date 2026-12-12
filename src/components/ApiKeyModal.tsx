@@ -39,6 +39,11 @@ import type {
   ReasoningEffort,
 } from '../llm';
 import { getReasoningEfforts, isOpenAICompatible, normalizeBaseUrl, supportsTemperature } from '../llm-api';
+import { usePresetDisplay } from './PresetDisplay';
+
+function cacheSettings(profile?: LLMConfig | null) {
+  return { cacheMode: profile?.cacheMode ?? 'auto', cacheRetention: profile?.cacheRetention, prices: profile?.prices ?? {} };
+}
 
 const PROVIDER_INFO: Record<Provider, { url: string; hint: string }> = {
   custom: { url: '', hint: '支持第三方中转、DeepSeek、Qwen 等 OpenAI 兼容接口，可配置多个不同用途实例。' },
@@ -53,6 +58,8 @@ type TabMode = 'profiles' | 'routes';
 export default function ApiKeyModal({ onClose }: { onClose: () => void }) {
   const [routing, setRouting] = useState<LLMRoutingConfig>(loadLLMRoutingConfig);
   const initialSelected = routing.profiles.find(p => p.id === routing.defaultProfileId) ?? routing.profiles[0];
+  const { label } = usePresetDisplay();
+  const [cache, setCache] = useState(() => cacheSettings(initialSelected));
 
   const [tab, setTab] = useState<TabMode>('profiles');
   const [editingId, setEditingId] = useState<string | null>(initialSelected?.id ?? null);
@@ -128,6 +135,7 @@ export default function ApiKeyModal({ onClose }: { onClose: () => void }) {
 
   const loadProfileIntoForm = (profile: LLMProfile | null) => {
     cancel();
+    setCache(cacheSettings(profile));
     if (!profile) {
       setEditingId(null);
       setProfileName('');
@@ -161,6 +169,7 @@ export default function ApiKeyModal({ onClose }: { onClose: () => void }) {
     if (next === provider) return;
     resetConnection();
     setProvider(next);
+    setCache(cacheSettings());
     setApiKey('');
     setBaseUrl('');
     setApiFormat('responses');
@@ -183,6 +192,9 @@ export default function ApiKeyModal({ onClose }: { onClose: () => void }) {
   };
 
   const currentConfig = (): LLMConfig => ({
+    cacheMode: cache.cacheMode,
+    cacheRetention: compatible && cache.cacheMode === 'advanced' ? cache.cacheRetention : undefined,
+    prices: cache.prices,
     provider,
     apiKey: apiKey.trim(),
     model,
@@ -259,6 +271,7 @@ export default function ApiKeyModal({ onClose }: { onClose: () => void }) {
     setReasoningEffort(profile.reasoningEffort || '');
     setTemperature(profile.temperature === undefined ? '' : String(profile.temperature));
     setModels(profile.model ? [{ id: profile.model, name: profile.model }] : []);
+    setCache(cacheSettings(profile));
     setFeedback({ type: 'success', text: '已载入配置副本，请修改名称或模型后点击「保存此接口」。' });
   };
 
@@ -632,6 +645,28 @@ export default function ApiKeyModal({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
 
+                <section className="border-t border-stone-200 pt-4 text-xs text-stone-600 space-y-2">
+                  <label className="flex items-center flex-wrap gap-3">{label('缓存策略', 'キャッシュ設定')}
+                    <select className="border rounded-md bg-white p-2" value={cache.cacheMode}
+                      onChange={e => setCache({ ...cache, cacheMode: e.target.value as typeof cache.cacheMode, cacheRetention: undefined })}>
+                      <option value="auto">{label('自动（推荐）', '自動（推奨）')}</option>
+                      <option value="standard">{label('标准兼容', '標準互換')}</option>
+                      {provider !== 'gemini' && <option value="advanced">{label('高级自定义', '詳細設定')}</option>}
+                      <option value="off">{label('关闭客户端缓存', 'クライアント側を無効化')}</option>
+                    </select>
+                  </label>
+                  <p className="leading-relaxed">{cache.cacheMode === 'off' ? '不使用扩展、分析复用或请求诊断。上游仍可能自动缓存。'
+                    : cache.cacheMode === 'advanced' ? provider === 'claude' ? '启用 cache_control 自动写入，可能产生额外费用。' : '发送匿名 prompt_cache_key。请先确认所选接口支持。'
+                    : cache.cacheMode === 'auto' && provider === 'openai' ? '按作品和任务发送匿名缓存键，保留期限由接口决定。' : '稳定提示词前缀，不向接口发送缓存扩展。'}</p>
+                  {compatible && cache.cacheMode === 'advanced' && <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={cache.cacheRetention === '24h'} onChange={e => setCache({ ...cache, cacheRetention: e.target.checked ? '24h' : undefined })}/>
+                    {label('请求保留 24 小时（可能额外计费）', '24 時間の保持をリクエスト（追加料金の可能性あり）')}</label>}
+                  <details><summary className="cursor-pointer">费用单价（可选，元 / 百万 tokens）</summary>
+                    <div className="grid grid-cols-2 gap-3 mt-3">{([['input', '普通输入'], ['output', '输出'], ['read', '缓存读取'], ['write', '缓存写入']] as const).map(([key, name]) =>
+                      <label key={key}>{name}<input className="field-input mt-1" type="number" step="any" min="0" placeholder="未设置" value={cache.prices[key] ?? ''}
+                        onChange={e => setCache({ ...cache, prices: { ...cache.prices, [key]: e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)) } })}/></label>)}</div>
+                  </details>
+                </section>
                 {feedback && (
                   <div
                     role={feedback.type === 'error' ? 'alert' : 'status'}
