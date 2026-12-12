@@ -94,6 +94,16 @@ describe('V2 complete workflow across services', () => {
     expect(pack.promptPreview).not.toContain('银色钥匙');
     expect(pack.budgetExceeded).toBe(false);
 
+    const acquiredAtStoryTime = { timelineId: 'main', order: 2, label: '黎明', absolute: '06:00' };
+    const knowledge = await memoryService.createProposal({
+      projectId: project.id, candidateId: extraction.id, proposedRecordType: 'character_knowledge',
+      proposedPayload: {
+        characterEntityId: owner.id, targetFactId: facts[0].id, knowledgeStatus: 'confirmed',
+        acquiredAtStoryTime, learnedFromEntityIds: [], confidence: 1,
+      },
+      sources: [anchor],
+    });
+    await memoryService.reviewProposal(knowledge.id, { action: 'accept' });
     const backup = await backupService.exportProject(project.id);
     const parsed = await backupService.parseBackup(JSON.stringify(backup));
     const imported = await backupService.importBackup(parsed.backup, { mode: 'copy' });
@@ -101,6 +111,10 @@ describe('V2 complete workflow across services', () => {
     expect(importedId).not.toBe(project.id);
     const copy = await backupService.exportProject(importedId);
     expect(copy.counts).toEqual(backup.counts);
+    expect(copy.project.characterKnowledge[0]).toMatchObject({
+      acquiredAtStoryTime, timelineId: 'main', storyOrder: 2, storyLabel: '黎明', storyAbsolute: '06:00',
+      targetFactId: copy.project.canonFacts[0].id,
+    });
     expect(copy.project.chapters[0].contentHash).toBe(backup.project.chapters[0].contentHash);
     expect(copy.project.chapters[0].id).not.toBe(chapter.id);
     expect(copy.project.canonFacts[0].subjectEntityId).not.toBe(owner.id);

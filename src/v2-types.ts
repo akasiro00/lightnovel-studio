@@ -250,7 +250,7 @@ export interface CharacterState extends Timestamps, FlatStoryTime {
 
 export type KnowledgeStatus = 'unknown' | 'suspected' | 'believed' | 'confirmed' | 'disproved';
 
-export interface CharacterKnowledge extends Timestamps {
+export interface CharacterKnowledge extends Timestamps, Partial<FlatStoryTime> {
   id: ID;
   projectId: ID;
   characterEntityId: ID;

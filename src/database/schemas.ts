@@ -163,6 +163,7 @@ export const characterKnowledgeSchema = z.object({
   id, projectId: id, characterEntityId: id, targetFactId: id.optional(), targetEventId: id.optional(),
   knowledgeStatus: z.enum(['unknown', 'suspected', 'believed', 'confirmed', 'disproved']),
   acquiredAtEventId: id.optional(), acquiredAtStoryTime: storyTimeSchema.optional(),
+  ...flatStoryTime, timelineId: flatStoryTime.timelineId.optional(), storyOrder: flatStoryTime.storyOrder.optional(),
   learnedFromEntityIds: z.array(id), sourceIds: z.array(id), confidence: z.number().min(0).max(1),
   status: z.enum(['proposed', 'confirmed', 'superseded']), ...timestamps,
 }).strict().refine(value => !!value.targetFactId || !!value.targetEventId, {

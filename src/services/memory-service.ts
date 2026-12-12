@@ -1502,6 +1502,8 @@ export class MemoryService {
           dirtyKnowledge.push({
             ...row,
             acquiredAtStoryTime: { ...row.acquiredAtStoryTime, timelineId, order },
+            timelineId,
+            storyOrder: order,
             updatedAt: now,
           });
         }
