@@ -12,9 +12,11 @@ import {
 import type { Chapter, Project, Scene } from '../types';
 import type { ContextPack } from '../v2-types';
 import {
+  bookProgress,
   getEffectiveChapterTargetLength,
   getRecommendedSectionCount,
   getWritingMode,
+  isWebFinaleUnlocked,
   promptUnitLabels,
 } from '../utils/writing-mode';
 
@@ -57,6 +59,18 @@ export function stripSectionHeading(text: string): string {
  */
 export function computeProseMaxTokens(targetLength: number, isJa: boolean): number {
   return Math.min(32768, Math.max(6000, Math.ceil(targetLength * (isJa ? 3.2 : 3.0)) + 2048));
+}
+
+function buildProsePaceHint(project: Project): string {
+  const isJa = project.lang === 'ja';
+  const progress = bookProgress(project);
+  const locked = getWritingMode(project) === 'web' && !isWebFinaleUnlocked(project);
+  const lockHint = locked
+    ? (isJa ? '（物語全体をここで完結させないこと）' : '（当前未解锁完结篇，不要在本话提前完结全书）')
+    : '';
+  return isJa
+    ? `\n\n【本話のペース参考】${progress.reason}。${progress.advice}${lockHint}`
+    : `\n\n【本话节奏参考】${progress.reason}。${progress.advice}${lockHint}`;
 }
 
 export function appendSectionContent(existingContent: string, sectionText: string): string {
@@ -342,6 +356,7 @@ export function buildSectionDraftPrompt(params: {
 
   const extraDirectives = [
     mode === 'web' ? buildWebPacingBlock(isJa) : '',
+    buildProsePaceHint(project),
     options?.promptDirectives?.trim()
       ? `\n\n${isJa ? '【執筆スタイル・スキル指示】' : '【写作风格与 Skill 指令】'}\n${options.promptDirectives.trim()}`
       : '',
@@ -467,6 +482,7 @@ export function buildWebEpisodePrompt(params: {
 
   const extraDirectives = [
     buildWebPacingBlock(isJa),
+    buildProsePaceHint(project),
     options?.promptDirectives?.trim()
       ? `\n\n${isJa ? '【執筆スタイル・スキル指示】' : '【写作风格与 Skill 指令】'}\n${options.promptDirectives.trim()}`
       : '',

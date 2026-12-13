@@ -12,6 +12,7 @@ import AddressEditor from './AddressEditor';
 import CharacterVoiceEditor from './CharacterVoiceEditor';
 import { usePresetDisplay } from './PresetDisplay';
 import { mergeCharacterSuggestion } from '../utils/character-presets';
+import { suggestOfflineNames, type NameGender, type NameStyle } from '../utils/name-suggestions';
 
 interface Props { project: Project; onChange: (p: Project) => void; onNavigateCandidates?: () => void; }
 
@@ -59,6 +60,11 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiResult, setAiResult] = useState('');
   const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
+  const [namePickerOpen, setNamePickerOpen] = useState(false);
+  const [nameStyle, setNameStyle] = useState<NameStyle>('modern');
+  const [nameGender, setNameGender] = useState<NameGender>('any');
+  const [nameSeed, setNameSeed] = useState(0);
+  const [pickedName, setPickedName] = useState<string>('');
 
   const selected = project.characters.find(c => c.id === selectedId);
 
@@ -81,7 +87,7 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
 
   const runAI = async () => {
     if (!aiPrompt.trim()) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, undefined, undefined, 'plan');
     if (!release) return;
     setAiLoading(true); setAiResult(''); setCandidateId(undefined);
     try {
@@ -139,10 +145,88 @@ export default function CharacterPanel({ project, onChange, onNavigateCandidates
                 style={{ fontSize: 12, border: '1px solid #e7e5e4', borderRadius: 20, padding: '2px 10px', color: '#57534e', background: '#fff', outline: 'none', cursor: 'pointer' }}>
                 {roles.map(r => <option key={r} value={r}>{label(r, roleNames[r])}</option>)}
               </select>
+              <button
+                type="button"
+                onClick={() => { setNamePickerOpen(v => !v); setPickedName(''); }}
+                className="btn-ghost text-xs px-2 py-1"
+              >
+                {project.lang === 'ja' ? 'オフライン命名' : '离线起名'}
+              </button>
             </div>
             <button onClick={() => deleteChar(selected.id)} style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#d6d3d1', display: 'flex' }}
               onMouseEnter={e => e.currentTarget.style.color = '#dc2626'} onMouseLeave={e => e.currentTarget.style.color = '#d6d3d1'}><Trash2 size={15} /></button>
           </div>
+          {namePickerOpen && (() => {
+            const existingNames = project.characters.map(c => c.name);
+            const existingAliases = project.characters.flatMap(c => [c.notes, c.affiliation]).filter(Boolean);
+            const suggestions = suggestOfflineNames({
+              lang: project.lang,
+              style: nameStyle,
+              gender: nameGender,
+              existingNames,
+              existingAliases,
+              count: 8,
+              seed: nameSeed,
+            });
+            return (
+              <div className="border-b border-paper-300 bg-paper-50 px-7 py-3 text-xs text-stone-700 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="font-medium text-stone-900">
+                    {project.lang === 'ja' ? 'オフライン候補（既存キャラ名・別名を自動除外）' : '离线起名候选（自动避开本作品已有角色名与异名）'}
+                  </strong>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select className="rounded border border-paper-300 bg-white px-2 py-1" value={nameStyle} onChange={e => setNameStyle(e.target.value as NameStyle)}>
+                      <option value="modern">{project.lang === 'ja' ? '現代' : '现代轻小说'}</option>
+                      <option value="fantasy">{project.lang === 'ja' ? '異世界' : '奇幻异世界'}</option>
+                      <option value="classic">{project.lang === 'ja' ? '和風' : '古典/仙侠'}</option>
+                    </select>
+                    <select className="rounded border border-paper-300 bg-white px-2 py-1" value={nameGender} onChange={e => setNameGender(e.target.value as NameGender)}>
+                      <option value="any">{project.lang === 'ja' ? '指定なし' : '不限倾向'}</option>
+                      <option value="female">{project.lang === 'ja' ? '女性向け' : '偏女性'}</option>
+                      <option value="male">{project.lang === 'ja' ? '男性向け' : '偏男性'}</option>
+                    </select>
+                    <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setNameSeed(s => s + 1)}>换一批</button>
+                    <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => { setNamePickerOpen(false); setPickedName(''); }}>取消</button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {suggestions.map(item => (
+                    <button
+                      key={item.name}
+                      type="button"
+                      aria-pressed={pickedName === item.name}
+                      onClick={() => setPickedName(item.name)}
+                      className={`rounded-lg border px-2.5 py-1 text-left transition-colors ${
+                        pickedName === item.name
+                          ? 'border-rose-400 bg-rose-50 text-rose-800 font-medium'
+                          : 'border-paper-300 bg-white text-stone-700 hover:bg-paper-100'
+                      }`}
+                    >
+                      <span>{item.name}</span>
+                      {item.reading && <span className="ml-1 text-[10px] text-stone-400">（{item.reading}）</span>}
+                    </button>
+                  ))}
+                  {suggestions.length === 0 && <span className="text-stone-400">当前词库候选均与已有角色重名，请切换风格或手动输入。</span>}
+                </div>
+                {pickedName && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <span>已选：<strong>{pickedName}</strong>（确认后仅更新当前角色名，不自动新建角色）</span>
+                    <button
+                      type="button"
+                      className="btn-primary px-2.5 py-1 text-xs"
+                      onClick={() => {
+                        updateChar({ name: pickedName });
+                        setPickedName('');
+                        setNamePickerOpen(false);
+                      }}
+                    >
+                      确认使用此名字
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* 所有字段平铺，可滚动 */}
           <div style={{ flex: 1, overflow: 'auto', padding: '24px 28px' }} className="scrollbar-thin">

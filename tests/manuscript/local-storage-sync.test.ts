@@ -6,7 +6,7 @@ import { LocalStorageSyncService, type SyncFetcher } from '../../src/services/lo
 import { VersionService } from '../../src/services/version-service';
 import type { ProjectBackupV1 } from '../../src/v2-types';
 import type { LocalDiskProjectMeta } from '../../server/local-storage';
-import { makeProject } from '../database/fixtures';
+import { makeCharacter, makeProject } from '../database/fixtures';
 import { sha256Sync } from '../../src/database/hash';
 
 const databases: LightNovelStudioDatabase[] = [];
@@ -80,6 +80,28 @@ function createMemoryDisk() {
 }
 
 describe('local storage bidirectional sync', () => {
+  it('syncs author-note and legacy relationships together and restores their original IDs', async () => {
+    const database = createDb();
+    const project = makeProject(1);
+    project.characters.push({ ...makeCharacter('character-2'), name: '明夏' });
+    await new ProjectRepository(database).saveAggregate(project);
+    const common = { projectId: project.id, createdAt: 1, updatedAt: 1, currentStatus: 'active' as const };
+    const rows = [
+      { ...common, id: 'r1', fromEntityId: 'character-1', toEntityId: 'character-2', relationType: '盟友',
+        provenance: { kind: 'author_note' as const, entityId: 'character-1' } },
+      { ...common, id: 'r2', fromEntityId: 'character-2', toEntityId: 'character-1', relationType: '友人' },
+    ];
+    await database.relationships.bulkAdd(rows);
+    const { fetcher } = createMemoryDisk();
+    const sync = new LocalStorageSyncService({ database, backup: new BackupService(database), fetcher });
+    expect(await sync.syncAll()).toEqual({ uploaded: 1, downloaded: 0, skipped: 0, failed: 0 });
+    const other = createDb();
+    const restore = new LocalStorageSyncService({ database: other, backup: new BackupService(other), fetcher });
+    expect(await restore.syncAll()).toEqual({ uploaded: 0, downloaded: 1, skipped: 0, failed: 0 });
+    expect(await other.relationships.toArray()).toEqual(rows);
+    expect(await restore.syncAll()).toEqual({ uploaded: 0, downloaded: 0, skipped: 1, failed: 0 });
+  });
+
   it('syncs historical memory after blank lines and rejects incorrect evidence without touching disk', async () => {
     const database = createDb();
     const repo = new ProjectRepository(database);

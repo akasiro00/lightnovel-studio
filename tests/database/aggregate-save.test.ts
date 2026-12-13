@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { LightNovelStudioDatabase } from '../../src/database/db';
 import { ProjectRepository } from '../../src/database/project-repository';
+import { projectViewToRows } from '../../src/database/view-mapper';
+import { hashProjectView, sha256Sync } from '../../src/database/hash';
 import { ProjectService } from '../../src/services/project-service';
 import type { CanonFact } from '../../src/v2-types';
 import { makeProject } from './fixtures';
@@ -14,6 +16,20 @@ function database(): LightNovelStudioDatabase {
 afterEach(async () => Promise.all(databases.splice(0).map(value => value.delete())));
 
 describe('aggregate saving', () => {
+  it('keeps chapter and project hashes identical before and within a transaction', async () => {
+    const data = database();
+    const project = makeProject(2);
+    project.chapters[0].content = '星轨。\n「雨だ」🌙'.repeat(500);
+    const rows = await projectViewToRows(project, 1);
+    expect(rows.project.aggregateHash).toBe(await hashProjectView(project));
+    expect(rows.chapters[0].contentHash).toBe(sha256Sync(project.chapters[0].content));
+    await data.transaction('rw', data.projects, async () => {
+      const nested = await projectViewToRows(project, 1);
+      expect(nested).toEqual(rows);
+      await data.projects.put(nested.project);
+    });
+  });
+
   it('bulk puts only the changed child row and preserves entity aliases', async () => {
     const data = database();
     const repository = new ProjectRepository(data);

@@ -1,8 +1,11 @@
+import { episodeAppendSchema } from '../database/episode-schema';
+import { diagnoseAppendStaleReason } from '../services/episode-append';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Check, Clock3, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import type { Project } from '../types';
 import type { AICandidate, CandidateStatus } from '../v2-types';
 import { db } from '../database/db';
+import { checkTextVoices } from '../services/book-health';
 import { candidateService, type BatchAcceptResult } from '../services/candidate-service';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { computeParagraphDiff } from '../utils/text-diff';
@@ -11,7 +14,7 @@ import CandidateExplanation from './CandidateExplanation';
 import { cacheLabel } from '../services/llm-usage';
 import { usePresetDisplay } from './PresetDisplay';
 
-interface Props { projectId: string; targetId?: string; afterChange?: () => void | Promise<void>; onNavigateMemory?: () => void; }
+interface Props { projectId: string; targetId?: string; initialCandidateId?: string; afterChange?: () => void | Promise<void>; onNavigateMemory?: () => void; }
 
 const STATUS_LABEL: Record<CandidateStatus, string> = {
   pending: '待审核', accepted: '已接受', partially_accepted: '部分接受', rejected: '已拒绝',
@@ -22,6 +25,7 @@ const TASK_LABEL: Record<string, string> = {
   rewrite_selection: '选区改写', dialogue: '对话生成', continue: '续写', scene: '场景展开',
   jp_original_review: '日文原创审稿', jp_translation: '日文化', jp_proofread: '译稿审校',
   manuscript_reverse_analysis: '已有稿件反向分析',
+  outline_import: '成熟大纲导入与拆解',
   one_click_planning: '一键全书规划',
   idea_title: '多风格书名',
   idea_summary: '故事方向',
@@ -176,13 +180,13 @@ function rewriteDetails(candidate?: AICandidate) {
   return { ...range, text: data.generatedText };
 }
 
-export default function CandidateReview({ projectId, targetId, afterChange, onNavigateMemory }: Props) {
+export default function CandidateReview({ projectId, targetId, initialCandidateId, afterChange, onNavigateMemory }: Props) {
   const session = useProjectSession();
   const { label } = usePresetDisplay();
   const [items, setItems] = useState<AICandidate[]>([]);
   const [status, setStatus] = useState<CandidateStatus | 'all'>('pending');
   const [kind, setKind] = useState<'all' | 'prose' | 'planning' | 'memory'>('all');
-  const [selectedId, setSelectedId] = useState<string>();
+  const [selectedId, setSelectedId] = useState(initialCandidateId);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -254,10 +258,37 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
   }, [selected]);
 
   const chapterText = useMemo(() => (selected?.targetType === 'chapter' ? preview(selected.payload) : ''), [selected]);
+  const voiceConflicts = useMemo(() => {
+    const current = session.getCurrent();
+    if (!current || selected?.targetType !== 'chapter' || !chapterText) return [];
+    const chapter = current.chapters.find(c => c.id === selected.targetId);
+    const storyTime = chapter
+      ? { order: chapter.scenes[0]?.storyOrder ?? chapter.number, timelineId: chapter.scenes[0]?.timelineId ?? 'main' }
+      : undefined;
+    return checkTextVoices(current, chapterText, { chapterId: selected.targetId, storyTime });
+  }, [chapterText, selected?.targetId, selected?.targetType, session]);
   const chapterDiff = useMemo(
     () => (selected?.targetType === 'chapter' && baseReady ? computeParagraphDiff(baseText, chapterText) : []),
     [baseReady, baseText, chapterText, selected?.targetType],
   );
+  const append = episodeAppendSchema.safeParse(selected?.payload).data;
+  const [appendStaleReason, setAppendStaleReason] = useState<string>('');
+  useEffect(() => {
+    let cancelled = false;
+    if (!selected || selected.status !== 'stale' || !append) {
+      setAppendStaleReason('');
+      return;
+    }
+    const currentProject = session.getCurrent();
+    if (!currentProject || currentProject.id !== selected.projectId) {
+      setAppendStaleReason('此追加候选与当前作品不匹配，请重新规划。');
+      return;
+    }
+    void db.plotThreads.where('projectId').equals(selected.projectId).toArray().then(rows => {
+      if (!cancelled) setAppendStaleReason(diagnoseAppendStaleReason(currentProject, selected, rows));
+    });
+    return () => { cancelled = true; };
+  }, [append, selected, session]);
   const outlineSnapshot = useMemo(() => (selected?.targetType === 'outline' ? snapshotProject(selected.payload) : undefined), [selected]);
   const outlineSummary = useMemo(
     () => (outlineSnapshot ? summarizeOutlineSnapshot(session.getCurrent(), outlineSnapshot) : undefined),
@@ -279,8 +310,8 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
     try {
       await session.runExclusive(async () => {
         await session.saveNow();
-        if (action === 'accept') await candidateService.accept(selected.id);
-        else await candidateService.reject(selected.id);
+        if (action === 'accept') await candidateService.accept(selected.id, selected);
+        else await candidateService.reject(selected.id, selected);
         await session.reload();
       });
       await load();
@@ -442,7 +473,29 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
           </div>}
         </div>
         {error && <p role="alert" className="text-sm text-rose-700 bg-rose-50 p-3 rounded-lg mb-4">{error}</p>}
-        {selected.status === 'stale' && <p className="text-sm text-amber-800 bg-amber-50 p-3 rounded-lg mb-4">生成后的正典内容已经变化。此候选不会覆盖新内容，请重新生成。</p>}
+        {selected.status === 'stale' && <p className="text-sm text-amber-800 bg-amber-50 p-3 rounded-lg mb-4">{appendStaleReason || '生成后的正典内容已经变化。此候选不会覆盖新内容，请重新生成。'}</p>}
+        {voiceConflicts.length > 0 && (
+          <section role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50/80 p-3 text-xs text-stone-700 space-y-1.5">
+            <strong className="font-medium text-amber-900">
+              角色口吻与称呼复核（硬冲突 {voiceConflicts.filter(v => v.severity === 'hard').length} · 强提醒 {voiceConflicts.filter(v => v.severity === 'strong').length} · 软建议 {voiceConflicts.filter(v => v.severity === 'soft').length}）
+            </strong>
+            <ul className="space-y-1">
+              {voiceConflicts.slice(0, 6).map((issue, idx) => (
+                <li key={idx} className="leading-relaxed">
+                  <span className={`inline-block rounded px-1.5 py-0.5 mr-1.5 text-[10px] font-medium ${
+                    issue.severity === 'hard' ? 'bg-rose-100 text-rose-800'
+                      : issue.severity === 'strong' ? 'bg-amber-200 text-amber-900'
+                        : 'bg-stone-200 text-stone-700'
+                  }`}>
+                    {issue.severity === 'hard' ? '锁定硬冲突' : issue.severity === 'strong' ? '强提醒' : '软建议'}
+                  </span>
+                  第 {issue.line} 行：{issue.tip}
+                  {issue.excusedContext ? `（${issue.excusedContext}）` : ''}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
         {alternatives.length > 1 && <section className="mb-4 border-y py-3 text-sm">
           <strong>{label('同一选区的改写方案', '同じ範囲の改稿案')} · {alternatives.length}</strong>
           <div className="mt-2 grid gap-4" style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,220px),1fr))' }}>
@@ -490,7 +543,11 @@ export default function CandidateReview({ projectId, targetId, afterChange, onNa
               </p>
             ))}
           </div>
-        ) : outlineSummary && viewMode === 'diff' && outlineSnapshot ? (() => {
+        ) : append && viewMode === 'diff' ? <section className="space-y-3 text-sm">
+          <h3>仅追加 {append.count} 话，原有正文不变</h3>
+          {append.episodes.map((e,i) => <article key={e.number}><strong>第 {append.tailNumber+i+1} 话 · {e.title}</strong>
+            <p className="whitespace-pre-wrap break-words">{e.summary}</p></article>)}
+        </section> : outlineSummary && viewMode === 'diff' && outlineSnapshot ? (() => {
           const snapshotLabels = unitLabels(getWritingMode(outlineSnapshot));
           return <div className="bg-white border border-stone-200 rounded-lg p-5 space-y-4 text-sm">
             {outlineSnapshot.summary !== session.getCurrent()?.summary && <p className="whitespace-pre-wrap break-words text-stone-700">新作品概念：{outlineSnapshot.summary}</p>}

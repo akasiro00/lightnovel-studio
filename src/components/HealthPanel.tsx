@@ -7,8 +7,9 @@ import { checkVoices, handoff, milestones, nextAction, phase, threadReminder } f
 import { usageReport } from '../services/usage-ledger';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { usePresetDisplay } from './PresetDisplay';
+import RollingControls, { usePendingCandidates } from './RollingControls';
 
-type Props = { project: Project; navigate: (view: View, chapterId?: string) => void };
+type Props = { project: Project; onChange: (project: Project) => void; navigate: (view: View, targetId?: string) => void };
 const tabs = [['健康检查', '点検'], ['章节衔接', '章のつながり'], ['伏笔进度', '伏線'], ['AI 费用', 'AI 利用料']];
 
 function Usage({ project }: Pick<Props, 'project'>) {
@@ -22,12 +23,14 @@ function Usage({ project }: Pick<Props, 'project'>) {
   </table><p className="my-4 text-xs text-stone-500">本机累计 · 仅含接口已返回的用量 · {total.noCacheInfo} 次未返回缓存读取量 · 未计价请求不计入金额</p></div>;
 }
 
-export default function HealthPanel({ project, navigate }: Props) {
+export default function HealthPanel({ project, navigate, onChange }: Props) {
   const { label } = usePresetDisplay();
   const session = useProjectSession();
   const [tab, select] = useState(0);
   const [memory, load] = useState<MemoryCenterSnapshot>();
-  const action = nextAction(project);
+  const candidates = usePendingCandidates(project.id);
+  const action = nextAction(project, candidates);
+  const arc = project.volumes.find(v => v.id === action.volumeId);
   const [id, setId] = useState(action.chapterId ?? project.chapters.at(-1)?.id ?? '');
   const chapter = project.chapters.find(c => c.id === id);
   const bridge = handoff(project, id);
@@ -72,19 +75,49 @@ export default function HealthPanel({ project, navigate }: Props) {
       load(prev => prev && { ...prev, threads: prev.threads.map(row => row.id === t.id ? updated : row) });
     });
   }
-  return <div className="h-full overflow-auto bg-white text-sm text-stone-700">
-    <nav className="flex flex-wrap gap-4 border-b px-6">{tabs.map(([zh, ja], i) => <button key={zh} onClick={() => select(i)} className={`border-b-2 py-3 ${i === tab ? 'border-rose-600 text-rose-700' : 'border-transparent'}`}>{label(zh, ja)}</button>)}</nav>
-    <div className="mx-auto max-w-5xl space-y-4 p-6">
+  return <div className="h-full overflow-auto bg-paper-100 text-sm text-stone-700 scrollbar-thin">
+    <nav className="flex flex-wrap gap-4 border-b border-paper-300 bg-paper-50 px-6">{tabs.map(([zh, ja], i) => <button key={zh} onClick={() => select(i)} className={`border-b-2 py-3 transition-colors ${i === tab ? 'border-rose-600 font-medium text-rose-700' : 'border-transparent text-stone-500 hover:text-stone-800'}`}>{label(zh, ja)}</button>)}</nav>
+    <div className="mx-auto max-w-5xl p-6">
+      <div className="paper-sheet p-5 sm:p-6 space-y-4">
       {tab === 0 && <>
-        <button className="btn-primary" onClick={() => navigate(action.view, action.chapterId)}>下一步 · {action.text}<ArrowRight size={15}/></button>
+        {arc ? <RollingControls project={project} volume={arc} onChange={onChange} disabled={!candidates} onSettings={() => navigate('settings')} />
+          : <button className="btn-primary" disabled={project.writingMode === 'web' && !candidates} onClick={() => navigate(action.view, action.candidateId ?? action.chapterId)}>下一步 · {action.text}<ArrowRight size={15}/></button>}
         <h3 className="font-semibold">规划与连续性 · {issues.length}</h3>
         {!issues.length && memory && <p className="flex items-center gap-2 text-moss-600"><CheckCircle2 size={16}/>未发现规划缺口或待处理冲突</p>}
         <div className="divide-y">{issues.map((issue, i) => <button key={i} className="flex w-full items-center justify-between gap-3 py-3 text-left" onClick={() => navigate(issue.view, issue.id)}>{issue.text}<ArrowRight size={14}/></button>)}</div>
         <button className="btn-ghost" onClick={() => select(2)}>待跟进伏笔 · {open.length}<ArrowRight size={14}/></button>
-        <h3 className="font-semibold">声线与称呼 · {voices.length} 处待复核</h3>
-        {voices.map((row, i) => <button key={i} className="block w-full border-b pb-3 text-left" onClick={() => navigate('write', row.chapterId)}>
-          <span className="text-xs text-rose-700">{project.chapters.find(c => c.id === row.chapterId)?.title} · 第 {row.line} 行 · {row.tip}</span>
-          <p className="mt-1 break-words font-serif">{row.quote}</p></button>)}
+        <h3 className="font-semibold">
+          声线与称呼 · {voices.length} 处待复核
+          {voices.length > 0 && (
+            <span className="ml-2 text-xs font-normal text-stone-500">
+              （锁定硬冲突 {voices.filter(v => v.severity === 'hard').length} · 强提醒 {voices.filter(v => v.severity === 'strong').length} · 软建议 {voices.filter(v => v.severity === 'soft').length}）
+            </span>
+          )}
+        </h3>
+        {voices.map((row, i) => (
+          <div key={i} className="border-b pb-3 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  row.severity === 'hard' ? 'bg-rose-100 text-rose-800'
+                    : row.severity === 'strong' ? 'bg-amber-100 text-amber-900'
+                      : 'bg-stone-200 text-stone-700'
+                }`}>
+                  {row.severity === 'hard' ? '锁定硬冲突' : row.severity === 'strong' ? '强提醒' : '软建议'}
+                </span>
+                <span className="text-rose-700">
+                  {project.chapters.find(c => c.id === row.chapterId)?.title} · 第 {row.line} 行 · {row.tip}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button type="button" className="text-aiiro-700 hover:underline" onClick={() => navigate('write', row.chapterId)}>查看原文</button>
+                <button type="button" className="text-stone-600 hover:underline" onClick={() => navigate('characters')}>修订角色规则</button>
+              </div>
+            </div>
+            {row.excusedContext && <p className="text-[11px] text-amber-800">{row.excusedContext}</p>}
+            <p className="break-words font-serif">{row.quote}</p>
+          </div>
+        ))}
       </>}
       {(tab === 1 || tab === 2) && <label className="block">{tab === 2 ? '本次推进章节' : '衔接目标'}<select className="field-input mt-2" value={id} onChange={e => setId(e.target.value)}>{project.chapters.map(c => <option key={c.id} value={c.id}>{c.number} · {c.title}</option>)}</select></label>}
       {tab === 1 && chapter && <>
@@ -106,6 +139,7 @@ export default function HealthPanel({ project, navigate }: Props) {
           </select></div>)}
       </>}
       {tab === 3 && <Usage project={project}/>}
+      </div>
     </div>
   </div>;
 }

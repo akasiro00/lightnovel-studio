@@ -1,3 +1,4 @@
+import Dexie from 'dexie';
 import type { Character, Chapter, Project, Scene, Volume } from '../types';
 import type {
   ChapterRecord,
@@ -26,7 +27,14 @@ function characterProfile(character: Character): CharacterEntityRecord['profile'
   return structuredClone(profile);
 }
 
+async function nativeDigest(value: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export async function projectViewToRows(project: Project, now = Date.now()): Promise<AggregateRows> {
+  // Awaiting Web Crypto inside an IndexedDB transaction can close it prematurely.
+  const digest = !Dexie.currentTransaction && globalThis.crypto?.subtle ? nativeDigest : sha256;
   const createdAt = timestamp(project.createdAt, now);
   const updatedAt = timestamp(project.updatedAt, now);
   const chapterOrder = new Map<string, number>();
@@ -45,7 +53,7 @@ export async function projectViewToRows(project: Project, now = Date.now()): Pro
     updatedAt,
   }));
 
-  const chapterHashes = await Promise.all(project.chapters.map(chapter => sha256(chapter.content)));
+  const chapterHashes = await Promise.all(project.chapters.map(chapter => digest(chapter.content)));
   const chapters = project.chapters.map((chapter, index): ChapterRecord => {
     const order = chapterOrder.get(chapter.volumeId) ?? 0;
     chapterOrder.set(chapter.volumeId, order + 1);
@@ -128,6 +136,7 @@ export async function projectViewToRows(project: Project, now = Date.now()): Pro
         targetLength: project.targetLength,
         targetChapterCount: project.targetChapterCount,
         ...(project.writingMode === undefined ? {} : { writingMode: project.writingMode }),
+        ...(project.collaborationMode === undefined ? {} : { collaborationMode: project.collaborationMode }),
         ...(project.chapterTargetLength === undefined ? {} : { chapterTargetLength: project.chapterTargetLength }),
         ...(project.webSerial === undefined ? {} : { webSerial: structuredClone(project.webSerial) }),
         ...(project.glossary ? { glossary: structuredClone(project.glossary) } : {}),
@@ -143,7 +152,7 @@ export async function projectViewToRows(project: Project, now = Date.now()): Pro
         wordCount,
         completedChapterCount: chapters.filter(chapter => chapter.status === 'complete').length,
       },
-      aggregateHash: await hashProjectView(project),
+      aggregateHash: await hashProjectView(project, digest),
       createdAt,
       updatedAt,
     },
@@ -242,6 +251,7 @@ export function rowsToProjectView(rows: AggregateRows): Project {
     targetLength: record.planning.targetLength,
     targetChapterCount: record.planning.targetChapterCount,
     ...(record.planning.writingMode === undefined ? {} : { writingMode: record.planning.writingMode }),
+    ...(record.planning.collaborationMode === undefined ? {} : { collaborationMode: record.planning.collaborationMode }),
     ...(record.planning.chapterTargetLength === undefined ? {} : { chapterTargetLength: record.planning.chapterTargetLength }),
     ...(record.planning.webSerial === undefined ? {} : { webSerial: structuredClone(record.planning.webSerial) }),
     ...(record.planning.glossary ? { glossary: structuredClone(record.planning.glossary) } : {}),

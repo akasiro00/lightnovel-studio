@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { db } from '../../src/database/db';
+import { ProjectRepository } from '../../src/database/project-repository';
+import { BackupService } from '../../src/services/backup-service';
 import { memoryService } from '../../src/services/memory-service';
+import { makeCharacter, makeProject } from '../database/fixtures';
 import { anchorFor, candidate, chapter, entity, project, resetDatabase, version } from './fixtures';
 
 describe('canonical memory acceptance', () => {
@@ -80,16 +83,30 @@ describe('canonical memory acceptance', () => {
   });
 
   it('imports author relationship notes without creating a second character identity', async () => {
-    await db.projects.put(project());
-    await db.entities.bulkPut([
-      { ...entity('from', '洛晴'), profile: { relations: [{ name: '明夏', type: '盟友', feeling: '信任' }] } },
-      entity('to', '明夏'),
-    ]);
+    const book = makeProject(1);
+    book.id = 'project-a';
+    book.characters = [
+      { ...makeCharacter('from'), relations: [{ name: '明夏', type: '盟友', feeling: '信任' }] },
+      { ...makeCharacter('to'), name: '明夏' },
+    ];
+    await new ProjectRepository(db).saveAggregate(book);
     const result = await memoryService.importRelationshipsFromAuthorNotes('project-a', 'from');
     expect(result.created).toHaveLength(1);
     expect(result.created[0]).toMatchObject({ fromEntityId: 'from', toEntityId: 'to', relationType: '盟友' });
     expect(result.created[0]).toHaveProperty('provenance', { kind: 'author_note', entityId: 'from' });
     expect(await db.entities.count()).toBe(2);
+
+    const backups = new BackupService(db);
+    const backup = await backups.exportProject('project-a');
+    const parsed = await backups.parseBackup(JSON.stringify(backup));
+    expect(parsed.warnings).toEqual([]);
+    const copy = await backups.importBackup(parsed.backup, { mode: 'copy' });
+    const copied = (await backups.exportProject(copy.projectId)).project;
+    const author = copied.entities.find(row => row.canonicalName === '洛晴')!;
+    expect(author.id).not.toBe('from');
+    expect(copied.relationships).toMatchObject([{
+      fromEntityId: author.id, provenance: { kind: 'author_note', entityId: author.id },
+    }]);
   });
 
   it('repairs anomalous date-encoded storyOrders across memory tables idempotently while keeping valid flashbacks', async () => {

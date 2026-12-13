@@ -19,7 +19,7 @@ export default function CandidateExplanation({ text, projectId }: { text: string
       if (!value) return setError('本地解释已失效，未请求接口。');
       setError(''); setAnswer(value); return;
     }
-    const release = activity.begin('正在生成中文意译');
+    const release = activity.begin('正在生成中文意译', undefined, undefined, 'review');
     if (!release) return;
     setError('');
     try {
@@ -33,13 +33,13 @@ export default function CandidateExplanation({ text, projectId }: { text: string
     }
   }
 
-  return <div className="border-t border-stone-200 px-6 py-2 text-xs text-stone-600 overflow-auto" style={{ maxHeight: '28%' }}>
-    {answer ? <details open><summary className="cursor-pointer">AI 中文意译 · 仅供理解</summary>
+  return <div className="border-t border-paper-200 bg-paper-50/70 px-4 py-2.5 text-xs text-stone-600 overflow-auto" style={{ maxHeight: '28%' }}>
+    {answer ? <details open><summary className="cursor-pointer font-medium text-stone-800">AI 中文意译 · 仅供理解</summary>
       <p className="whitespace-pre-wrap mt-2 leading-relaxed">{answer}</p>
-      <button className="btn-ghost" disabled={activity.busy} onClick={() => void explain(false)}><Languages size={14}/>重新解释（调用一次模型）</button></details>
-      : <button disabled={activity.busy} className="inline-flex items-center gap-1 text-rose-700" onClick={() => void explain(available)}>
+      <button className="btn-ghost mt-2 px-2.5 py-1 text-xs" disabled={activity.busy} onClick={() => void explain(false)}><Languages size={13}/>重新解释（调用一次模型）</button></details>
+      : <button disabled={activity.busy} className="inline-flex items-center gap-1.5 text-rose-700 hover:text-rose-800 font-medium" onClick={() => void explain(available)}>
         <Languages size={14} />{available ? '查看中文解释（本地复用）' : '用中文解释这段（额外调用一次模型）'}
       </button>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert" className="mt-1 text-rose-700">{error}</p>}
   </div>;
 }

@@ -14,8 +14,8 @@ import type {
   StoryEvent,
 } from '../v2-types';
 import { computeParagraphDiff, type ParagraphDiffEntry } from '../utils/text-diff';
-import { memoryService, splitParagraphs } from './memory-service';
-import { taskRunner } from './task-runner';
+import { splitParagraphs } from './memory-service';
+import { taskRunner, type MemoryExtractInput, type TaskRunResult } from './task-runner';
 import { versionService } from './version-service';
 
 export type ChapterMemorySyncStatus = 'never' | 'synced' | 'modified';
@@ -158,10 +158,16 @@ export function computeMemoryDiffMetrics(previousContent: string, currentContent
   };
 }
 
+function usableExtraction(candidate: AICandidate) {
+  return candidate.taskType === 'memory_extract' && candidate.targetType === 'memory'
+    && (!candidate.targetId || !candidate.baseVersionId || candidate.targetId === candidate.baseVersionId)
+    && !['rejected', 'invalid', 'stale'].includes(candidate.status);
+}
+
 async function loadChapterBaselines(projectId: ID): Promise<Map<string, BaselineEntry>> {
   const candidates = await db.aiCandidates.where('projectId').equals(projectId).toArray();
   const validCandidates = candidates
-    .filter(c => c.taskType === 'memory_extract' && !['rejected', 'invalid', 'stale'].includes(c.status))
+    .filter(usableExtraction)
     .sort((a, b) => b.createdAt - a.createdAt);
 
   if (!validCandidates.length) return new Map();
@@ -473,7 +479,29 @@ async function resolveOrCreateChapterSnapshot(projectId: ID, chapterId: ID): Pro
   return created;
 }
 
-export async function extractSingleChapterMemory(
+export interface MemoryBasis {
+  projectId: string;
+  volumeId?: string;
+  status?: string;
+  lang: 'zh' | 'ja';
+  input: MemoryExtractInput;
+  requireCurrentChapter: boolean;
+  signal?: AbortSignal;
+}
+
+interface PreparedExtraction extends MemoryBasis {
+  volumeId: string;
+  chapterTitle: string;
+  status: string;
+  diffSummary?: SingleChapterExtractResult['diffSummary'];
+}
+
+interface InferredExtraction {
+  prepared: PreparedExtraction;
+  run: TaskRunResult<unknown>;
+}
+
+export async function prepareMemoryExtraction(
   projectId: ID,
   chapterId: ID,
   options: {
@@ -481,7 +509,10 @@ export async function extractSingleChapterMemory(
     signal?: AbortSignal;
     ensureSnapshot?: () => Promise<DocumentVersion>;
   } = {},
-): Promise<SingleChapterExtractResult> {
+): Promise<SingleChapterExtractResult | PreparedExtraction> {
+  options.signal?.throwIfAborted();
+  const project = await db.projects.get(projectId);
+  if (!project || project.deletedAt !== undefined) throw new Error('作品已不存在。');
   const chapter = await db.chapters.get(chapterId);
   if (!chapter || chapter.projectId !== projectId) {
     throw new Error('目标章节不存在或属于其他作品');
@@ -521,6 +552,24 @@ export async function extractSingleChapterMemory(
     };
   }
 
+  const diffContext = buildDiffContext(diffInfo, requestedMode);
+  const dependencies = await memoryInputs(projectId);
+  options.signal?.throwIfAborted();
+  return {
+    projectId, volumeId: currentChapter.volumeId, chapterTitle: currentChapter.title, status: currentChapter.status, lang: project.lang,
+    signal: options.signal, requireCurrentChapter: true,
+    input: {
+      documentVersionId: version.id, chapterId, chapterNumber: currentChapter.viewNumber ?? currentChapter.order + 1,
+      content: version.content, ...dependencies, diffContext,
+    },
+    diffSummary: diffContext && diffInfo ? {
+      addedParagraphs: diffInfo.addedParagraphs, removedParagraphs: diffInfo.removedParagraphs,
+      affectedCount: diffInfo.affectedMemories.length,
+    } : undefined,
+  };
+}
+
+function buildDiffContext(diffInfo: ChapterMemoryDiffInfo | null | undefined, requestedMode: string) {
   const useIncremental = requestedMode !== 'full'
     && diffInfo?.syncStatus === 'modified'
     && Boolean(diffInfo.lastExtractedVersionId)
@@ -540,7 +589,15 @@ export async function extractSingleChapterMemory(
       }
     : undefined;
 
-  const snapshot = await memoryService.getSnapshot(projectId);
+  return diffContext;
+}
+
+async function memoryInputs(projectId: string) {
+  const [entities, facts, threads, relationships] = await Promise.all([
+    db.entities.where('projectId').equals(projectId).toArray(), db.canonFacts.where('projectId').equals(projectId).toArray(),
+    db.plotThreads.where('projectId').equals(projectId).toArray(), db.relationships.where('projectId').equals(projectId).toArray(),
+  ]);
+  const snapshot = { entities, facts, threads, relationships };
   const entityNames = new Map(snapshot.entities.map(e => [e.id, e.canonicalName]));
   const openThreads = snapshot.threads
     .filter(t => t.milestone !== 'planned' && (t.status === 'open' || t.status === 'developing'))
@@ -560,43 +617,93 @@ export async function extractSingleChapterMemory(
       relationType: r.relationType,
       currentStage: r.currentStage,
     }));
-  const chapterNumber = chapter.viewNumber ?? chapter.order + 1;
-  const run = await taskRunner.run(
-    'memory_extract',
-    {
-      documentVersionId: version.id,
-      chapterId: version.chapterId,
-      chapterNumber,
-      content: version.content,
-      entities: snapshot.entities.map(e => ({ id: e.id, type: e.type, name: e.canonicalName, aliases: e.aliases })),
-      confirmedFacts: snapshot.facts.filter(f => f.status === 'confirmed').map(f => ({
-        id: f.id, subjectEntityId: f.subjectEntityId, predicate: f.predicate, objectValue: f.objectValue,
-      })),
-      ...(openThreads.length ? { openThreads } : {}),
-      ...(activeRelationships.length ? { activeRelationships } : {}),
-      ...(diffContext ? { diffContext } : {}),
-    },
-    { projectId, signal: options.signal },
-    { targetType: 'memory', targetId: version.id, baseVersionId: version.id, requireCurrentChapter: true },
-  );
-
-  const proposals = (run.output as { proposals?: unknown[] }).proposals;
   return {
-    chapterId,
-    chapterTitle: chapter.title,
-    skipped: false,
-    modeUsed: diffContext ? 'incremental' : 'full',
-    candidateId: run.candidateId,
-    proposalCount: Array.isArray(proposals) ? proposals.length : 0,
-    warnings: run.warnings,
-    ...(diffContext && diffInfo ? {
-      diffSummary: {
-        addedParagraphs: diffInfo.addedParagraphs,
-        removedParagraphs: diffInfo.removedParagraphs,
-        affectedCount: diffInfo.affectedMemories.length,
-      },
-    } : {}),
+    entities: entities.map(e => ({ id: e.id, type: e.type, name: e.canonicalName, aliases: e.aliases })),
+    confirmedFacts: facts.filter(f => f.status === 'confirmed').map(f => ({
+      id: f.id, subjectEntityId: f.subjectEntityId, predicate: f.predicate, objectValue: f.objectValue,
+    })),
+    openThreads: openThreads.length ? openThreads : undefined,
+    activeRelationships: activeRelationships.length ? activeRelationships : undefined,
   };
+}
+
+export function memoryExtractionTables() {
+  return [db.projects, db.chapters, db.documentVersions, db.aiCandidates, db.entities, db.canonFacts, db.plotThreads,
+    db.relationships, db.memorySources, db.storyEvents, db.characterStates, db.characterKnowledge];
+}
+
+// Called inside one read transaction before sending, or the write transaction that inserts the candidate.
+export async function checkMemoryExtraction(projectId: string, input: MemoryExtractInput, requireCurrentChapter: boolean,
+  signal?: AbortSignal, expected?: Pick<MemoryBasis, 'lang' | 'volumeId' | 'status'>) {
+  signal?.throwIfAborted();
+  const { chapterId, chapterNumber, content, documentVersionId, diffContext } = input;
+  if (!documentVersionId || !chapterId || typeof content !== 'string') throw new Error('记忆提取缺少原稿版本、章节或正文。');
+  const [project, chapter, version] = await Promise.all([
+    db.projects.get(projectId), db.chapters.get(chapterId), db.documentVersions.get(documentVersionId),
+  ]);
+  if (!project || project.deletedAt !== undefined) throw new Error('作品已不存在。');
+  if (!version || version.projectId !== projectId || version.chapterId !== chapterId || version.content !== content
+    || (chapter && chapter.projectId !== projectId)) throw new Error('记忆提取的原稿版本不匹配。');
+  const number = chapter ? chapter.viewNumber ?? chapter.order + 1 : chapterNumber;
+  const current = chapter?.currentVersionId === documentVersionId && chapter.content === content;
+  if ((expected && (project.lang !== expected.lang || chapter?.volumeId !== expected.volumeId || chapter?.status !== expected.status))
+    || (requireCurrentChapter && !current) || (chapterNumber !== undefined && number !== chapterNumber)) {
+    throw new Error('作品语言、正文或完稿状态已变化，请重新提取。');
+  }
+  const dependencies = await memoryInputs(projectId);
+  for (const key of ['entities', 'confirmedFacts', 'openThreads', 'activeRelationships'] as const) {
+    if ((input[key] !== undefined || input.entities !== undefined || input.confirmedFacts !== undefined)
+      && JSON.stringify(input[key] ?? []) !== JSON.stringify(dependencies[key] ?? [])) {
+      throw new Error('相关设定已变化，请重新提取。');
+    }
+  }
+  // Older candidates may only carry baseVersionId, which has no index.
+  const prior = await db.aiCandidates.where('projectId').equals(projectId)
+    .and(c => usableExtraction(c) && (c.baseVersionId ?? c.targetId) === documentVersionId).first();
+  if (diffContext && !prior) {
+    const latest = await getChapterMemoryDiff(projectId, chapterId, content);
+    if (JSON.stringify(diffContext) !== JSON.stringify(buildDiffContext(latest, 'auto'))) {
+      throw new Error('增量提取基准已变化，请重新提取。');
+    }
+  }
+  signal?.throwIfAborted();
+  const basis: MemoryBasis = {
+    projectId, lang: project.lang, volumeId: chapter?.volumeId, status: chapter?.status, signal,
+    requireCurrentChapter: requireCurrentChapter || current,
+    input: { ...input, chapterNumber: number, ...dependencies },
+  };
+  return { basis, prior, project };
+}
+
+function bindSignal(original?: AbortSignal, extra?: AbortSignal) {
+  return original && extra && original !== extra ? AbortSignal.any([original, extra]) : original ?? extra;
+}
+
+export async function inferMemoryExtraction(prepared: PreparedExtraction, signal?: AbortSignal): Promise<InferredExtraction> {
+  const bound = bindSignal(prepared.signal, signal);
+  bound?.throwIfAborted();
+  const snapshot = { ...prepared, input: structuredClone(prepared.input), signal: bound };
+  const run = await taskRunner.run('memory_extract', snapshot.input, { projectId: snapshot.projectId, signal: bound, lang: snapshot.lang },
+    { persistCandidate: false, requireCurrentChapter: true, memoryBasis: snapshot });
+  return { prepared: snapshot, run };
+}
+
+export async function commitMemoryExtraction({ prepared, run }: InferredExtraction, signal?: AbortSignal): Promise<SingleChapterExtractResult> {
+  const bound = bindSignal(prepared.signal, signal);
+  bound?.throwIfAborted();
+  const { input, chapterTitle, diffSummary } = prepared;
+  const { candidate, duplicate } = await taskRunner.persistMemory({ ...prepared, signal: bound }, run);
+  const proposals = (candidate.payload as { proposals?: unknown[] }).proposals;
+  return { chapterId: input.chapterId, chapterTitle, skipped: false, modeUsed: input.diffContext ? 'incremental' : 'full',
+    candidateId: candidate.id, proposalCount: Array.isArray(proposals) ? proposals.length : 0, diffSummary,
+    warnings: duplicate && !run.candidateId ? [...run.warnings, '此版本已提取，保留已有候选'] : run.warnings };
+}
+
+export async function extractSingleChapterMemory(projectId: ID, chapterId: ID,
+  options: Parameters<typeof prepareMemoryExtraction>[2] = {}): Promise<SingleChapterExtractResult> {
+  const prepared = await prepareMemoryExtraction(projectId, chapterId, options);
+  if ('skipped' in prepared) return prepared;
+  return commitMemoryExtraction(await inferMemoryExtraction(prepared, options.signal), options.signal);
 }
 
 export async function extractChaptersMemoryBatch(

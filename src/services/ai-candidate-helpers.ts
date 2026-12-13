@@ -23,9 +23,18 @@ export async function checkWritingBase(base: WritingBase): Promise<void> {
 
 export async function capturePlanningBase(session: ProjectSession, project: Project) {
   await session.saveNow();
+  return readPlanningBase(session, project);
+}
+
+export async function readPlanningBase(session: ProjectSession, project: Project) {
   const row = await db.projects.get(project.id);
   if (!row || session.getCurrent()?.id !== project.id || row.title !== project.title || row.summary !== project.summary
-    || row.planning.storyOutline !== project.storyOutline || row.lang !== project.lang || !row.aggregateHash) {
+    || row.planning.storyOutline !== project.storyOutline || row.lang !== project.lang || !row.aggregateHash
+    || row.planning.targetLength !== project.targetLength || row.planning.writingMode !== project.writingMode
+    || row.planning.chapterTargetLength !== project.chapterTargetLength
+    || row.planning.webSerial?.episodeTargetLength !== project.webSerial?.episodeTargetLength
+    || row.planning.webSerial?.rollingCount !== project.webSerial?.rollingCount
+    || row.planning.webSerial?.finaleUnlocked !== project.webSerial?.finaleUnlocked) {
     throw new Error('作品内容已变化，请重新载入再规划');
   }
   return row.aggregateHash;

@@ -2,6 +2,11 @@ import type { ContextPack } from '../v2-types';
 import { estimateTokens, renderPrompt, sectionBudgets } from './context-builder';
 import { referenceId } from './reference-preferences';
 
+export interface DroppedCategorySummary {
+  category: string;
+  count: number;
+}
+
 export interface WritingReview {
   projectId: string;
   narrator: string;
@@ -10,7 +15,22 @@ export interface WritingReview {
   limit: number;
   output: number;
   items: { id: string; title: string; text: string; ruleId?: string; reason: string }[];
-  preview: (excluded: string[]) => { prompt: string; used: number };
+  droppedSummary: DroppedCategorySummary[];
+  preview: (excluded: string[]) => { prompt: string; used: number; bySection: Record<string, number> };
+}
+
+function summarizeDropped(dropped: ContextPack['dropped']): DroppedCategorySummary[] {
+  const counts = new Map<string, number>();
+  for (const entry of dropped) {
+    const r = entry.reason;
+    const category = r.includes('pov_only') ? '视角权限过滤（不展示隐藏内容）'
+      : r.includes('storyTime') || r.includes('故事时刻') ? '叙事时间过滤'
+      : r.includes('作者长期排除') || r.includes('作者本次排除') ? '作者手动排除'
+      : r.includes('预算') ? '预算裁剪'
+      : '其他过滤';
+    counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([category, count]) => ({ category, count }));
 }
 
 export type ReviewWriting = (review: WritingReview) => Promise<string[] | null>;
@@ -63,9 +83,10 @@ export function prepareWritingReview(pack: ContextPack, lang: 'zh' | 'ja', promp
   }
   const review: WritingReview = {
     projectId: pack.request.projectId, narrator: pack.pov.name, disclosure: pack.request.disclosure, limit, output, items, voiceNotes,
+    droppedSummary: summarizeDropped(pack.dropped),
     preview: excluded => {
       const result = select(excluded);
-      return { prompt: result.promptPreview, used: result.budget.used };
+      return { prompt: result.promptPreview, used: result.budget.used, bySection: result.budget.bySection };
     },
   };
   return { review, select };

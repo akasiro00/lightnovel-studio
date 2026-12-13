@@ -45,7 +45,7 @@ export default function WorldPanel({ project, onChange, onNavigateCandidates }: 
 
   const fillWithAI = async (key: string, label: string, value: string) => {
     if (!project.summary) { alert('请先在「AI 创作引导」页填写作品概念'); return; }
-    const release = activity.begin();
+    const release = activity.begin(undefined, undefined, undefined, 'plan');
     if (!release) return;
     setAiLoadingKey(key);
     try {

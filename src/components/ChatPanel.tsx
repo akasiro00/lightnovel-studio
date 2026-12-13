@@ -21,6 +21,7 @@ import {
   type ChatSessionRecord,
 } from '../database/chat-store';
 import { genChat } from '../llm';
+import { allowsCollaboration } from '../services/collaboration';
 import { useAIActivity } from './AIActivity';
 import ModuleModelPicker from './ModuleModelPicker';
 import { useProjectSession } from '../store/ProjectStoreContext';
@@ -174,7 +175,7 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
     if (!content || sending || !activeSession) return;
     const { kind, targetId } = activeSession.scope;
     const release = activity.begin(undefined, kind === 'chapter' ? { chapterId: targetId, volumeId: project.chapters.find(c => c.id === targetId)?.volumeId }
-      : kind === 'volume' ? { volumeId: targetId } : undefined);
+      : kind === 'volume' ? { volumeId: targetId } : undefined, undefined, 'review');
     if (!release) return;
 
     setErrorMsg('');
@@ -272,7 +273,7 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
 
   const handleStageApplication = async () => {
     const release = activity.begin(undefined, applyKind.startsWith('chapter_') ? { chapterId: applyChapterId, volumeId: project.chapters.find(c => c.id === applyChapterId)?.volumeId }
-      : applyKind === 'volume_outline' ? { volumeId: applyVolumeId } : undefined);
+      : applyKind === 'volume_outline' ? { volumeId: applyVolumeId } : undefined, undefined, applyKind === 'chapter_append' || applyKind === 'chapter_replace' ? 'draft' : 'plan');
     if (!release) return;
     setStaging(true);
     setStaged(null);
@@ -302,7 +303,7 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
 
   const handleDeaiBeforeApply = async () => {
     if (!staged || staged.kind !== 'chapter') return;
-    const release = activity.begin(undefined, { chapterId: staged.chapterId, volumeId: project.chapters.find(c => c.id === staged.chapterId)?.volumeId });
+    const release = activity.begin(undefined, { chapterId: staged.chapterId, volumeId: project.chapters.find(c => c.id === staged.chapterId)?.volumeId }, undefined, 'draft');
     if (!release) return;
     setDeaiState({ loading: true, streamText: '' });
     try {
@@ -485,9 +486,10 @@ export default function ChatPanel({ project, initialScope, onConsumeInitialScope
             <ModuleModelPicker moduleKey="chat" compact />
             <button
               onClick={() => openApplyModal()}
-              disabled={!activeSession?.messages.some(m => m.role === 'assistant') || sending}
+              disabled={!activeSession?.messages.some(m => m.role === 'assistant') || sending || !allowsCollaboration(project, 'plan')}
+              title={!allowsCollaboration(project, 'plan') ? '编辑陪写模式仅支持讨论与提问，不支持直接应用生成稿件' : '将讨论结论应用到作品'}
               className="btn-primary"
-              style={{ fontSize: 12, padding: '6px 12px', opacity: !activeSession?.messages.some(m => m.role === 'assistant') ? 0.5 : 1 }}
+              style={{ fontSize: 12, padding: '6px 12px', opacity: (!activeSession?.messages.some(m => m.role === 'assistant') || !allowsCollaboration(project, 'plan')) ? 0.5 : 1 }}
             >
               <Sparkles size={13} /> 应用讨论结果
             </button>

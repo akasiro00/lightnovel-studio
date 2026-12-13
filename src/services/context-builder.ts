@@ -726,16 +726,27 @@ export class ContextBuilder {
     })))
       .filter((entry): entry is ContextItem => Boolean(entry));
 
+    const queryNames = [...relevantIds].map(entityId => entityName(entities, entityId)).filter(name => !name.startsWith('未知实体'));
+    const lowerQueryNames = queryNames.map(name => name.toLowerCase()).filter(Boolean);
+    const scoreThreadPriority = (thread: PlotThread): number => {
+      const hay = `${thread.title} ${thread.description}`.toLowerCase();
+      let keywordHits = 0;
+      for (const term of queryTerms) {
+        if (hay.includes(term)) keywordHits += 1;
+      }
+      const entityHits = lowerQueryNames.filter(name => hay.includes(name)).length;
+      const recencyBonus = Math.min(4, Math.floor((thread.lastProgressChapter ?? 0) / 10));
+      return 70 + Math.min(12, keywordHits * 4) + Math.min(8, entityHits * 4) + recencyBonus;
+    };
     const threadItems = relatedThreads.map(({ thread, historicalStatus }) => applyDisclosure(item({
       id: `thread:${thread.id}`, kind: 'plot_thread', title: `${thread.type} · ${thread.title}`,
       text: project.lang === 'ja'
         ? `${thread.description}；状態：${historicalStatus}；導入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff && historicalStatus !== 'resolved' ? `；想定回収：${thread.expectedPayoff}` : ''}`
         : `${thread.description}；状态：${historicalStatus}；引入：${storyTimeLabel(thread.introducedAt, project.lang)}${thread.expectedPayoff && historicalStatus !== 'resolved' ? `；预期回收：${thread.expectedPayoff}` : ''}`,
-      priority: 70, sourceIds: thread.sourceIds, recordIds: [thread.id],
+      priority: scoreThreadPriority(thread), sourceIds: thread.sourceIds, recordIds: [thread.id],
     }))).filter((entry): entry is ContextItem => Boolean(entry));
 
     const retrievalStart = performance.now();
-    const queryNames = [...relevantIds].map(entityId => entityName(entities, entityId)).filter(name => !name.startsWith('未知实体'));
     const query = [request.userInstruction, scene?.events, ...queryNames].filter(Boolean).join(' ');
     const searchHits = query.trim() ? await retrievalService.searchExcerpts({
       projectId: request.projectId,
@@ -873,19 +884,25 @@ export class ContextBuilder {
 
     const weights = TASK_WEIGHTS[request.taskType];
     const rules = loadRules(request.projectId);
-    const takeItems = (entries: ContextItem[], section: keyof SectionWeights): ContextItem[] => {
+    let surplusBudget = 0;
+    const itemOverflow: Array<{ section: 'knowledge' | 'characters' | 'events' | 'relationships' | 'threads' | 'techniques'; entry: ContextItem }> = [];
+    const takeItems = (
+      entries: ContextItem[],
+      section: 'knowledge' | 'characters' | 'events' | 'relationships' | 'threads' | 'techniques',
+    ): ContextItem[] => {
       const cap = Math.max(0, Math.floor(request.tokenBudget * weights[section]));
       let used = 0;
       const kept: ContextItem[] = [];
-      const ordered = [...entries].sort((left, right) => right.priority - left.priority);
+      const ordered = [...entries].sort((left, right) => right.priority - left.priority || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
       for (const entry of prioritize(ordered, rules)) {
         if (rules[entry.id] === 'omit') {
           dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: '作者长期排除' });
           continue;
         }
         if (used + entry.tokens <= cap) { kept.push(entry); used += entry.tokens; }
-        else dropped.push({ itemId: entry.id, title: entry.title, tokens: entry.tokens, reason: `${section} 分区预算不足` });
+        else itemOverflow.push({ section, entry });
       }
+      surplusBudget += Math.max(0, cap - used);
       return kept;
     };
     mutable.pov.knowledge = takeItems(knowledgeItems, 'knowledge');
@@ -897,6 +914,7 @@ export class ContextBuilder {
 
     const excerptCap = Math.floor(request.tokenBudget * weights.excerpts);
     let excerptUsed = 0;
+    const excerptOverflow: Array<{ excerpt: SourceExcerpt; tokens: number }> = [];
     for (const excerpt of prioritize(excerpts, rules)) {
       const tokens = estimateTokens(excerpt.text);
       if (rules[referenceId(excerpt)] === 'omit') {
@@ -904,14 +922,76 @@ export class ContextBuilder {
         continue;
       }
       if (excerptUsed + tokens <= excerptCap) { mutable.excerpts.push(excerpt); excerptUsed += tokens; }
-      else dropped.push({ itemId: `excerpt:${excerpt.documentVersionId}:${excerpt.paragraphIndex}`, title: excerpt.chapterTitle, tokens, reason: 'excerpts 分区预算不足' });
+      else excerptOverflow.push({ excerpt, tokens });
     }
+    surplusBudget += Math.max(0, excerptCap - excerptUsed);
+
     const textCap = Math.floor(request.tokenBudget * weights.currentText);
     let textUsed = 0;
-    for (const paragraph of [...currentText].reverse()) {
+    const textOverflow: Array<{ paragraph: string; index: number; tokens: number }> = [];
+    for (let idx = currentText.length - 1; idx >= 0; idx -= 1) {
+      const paragraph = currentText[idx];
       const tokens = estimateTokens(paragraph);
       if (textUsed + tokens <= textCap) { mutable.currentText.unshift(paragraph); textUsed += tokens; }
-      else dropped.push({ itemId: `current:${currentText.indexOf(paragraph)}`, title: '当前文本较早段落', tokens, reason: 'currentText 分区预算不足' });
+      else textOverflow.push({ paragraph, index: idx, tokens });
+    }
+    surplusBudget += Math.max(0, textCap - textUsed);
+
+    // 分类预算有余量时，按优先级转借给仍有相关候选的其他分类（不突破总预算上限）
+    if (surplusBudget > 0) {
+      const sectionTarget: Record<'knowledge' | 'characters' | 'events' | 'relationships' | 'threads' | 'techniques', ContextItem[]> = {
+        knowledge: mutable.pov.knowledge,
+        characters: mutable.characters,
+        events: mutable.events,
+        relationships: mutable.relationships,
+        threads: mutable.threads,
+        techniques: mutable.techniques,
+      };
+      itemOverflow.sort((a, b) => b.entry.priority - a.entry.priority || (a.entry.id < b.entry.id ? -1 : a.entry.id > b.entry.id ? 1 : 0));
+      for (const overflow of itemOverflow) {
+        if (overflow.entry.tokens <= surplusBudget) {
+          sectionTarget[overflow.section].push(overflow.entry);
+          surplusBudget -= overflow.entry.tokens;
+        } else {
+          dropped.push({ itemId: overflow.entry.id, title: overflow.entry.title, tokens: overflow.entry.tokens, reason: `${overflow.section} 分区预算不足` });
+        }
+      }
+      for (const overflow of excerptOverflow) {
+        if (overflow.tokens <= surplusBudget) {
+          mutable.excerpts.push(overflow.excerpt);
+          surplusBudget -= overflow.tokens;
+        } else {
+          dropped.push({
+            itemId: `excerpt:${overflow.excerpt.documentVersionId}:${overflow.excerpt.paragraphIndex}`,
+            title: overflow.excerpt.chapterTitle,
+            tokens: overflow.tokens,
+            reason: 'excerpts 分区预算不足',
+          });
+        }
+      }
+      for (const overflow of textOverflow) {
+        if (overflow.tokens <= surplusBudget) {
+          mutable.currentText.unshift(overflow.paragraph);
+          surplusBudget -= overflow.tokens;
+        } else {
+          dropped.push({ itemId: `current:${overflow.index}`, title: '当前文本较早段落', tokens: overflow.tokens, reason: 'currentText 分区预算不足' });
+        }
+      }
+    } else {
+      for (const overflow of itemOverflow) {
+        dropped.push({ itemId: overflow.entry.id, title: overflow.entry.title, tokens: overflow.entry.tokens, reason: `${overflow.section} 分区预算不足` });
+      }
+      for (const overflow of excerptOverflow) {
+        dropped.push({
+          itemId: `excerpt:${overflow.excerpt.documentVersionId}:${overflow.excerpt.paragraphIndex}`,
+          title: overflow.excerpt.chapterTitle,
+          tokens: overflow.tokens,
+          reason: 'excerpts 分区预算不足',
+        });
+      }
+      for (const overflow of textOverflow) {
+        dropped.push({ itemId: `current:${overflow.index}`, title: '当前文本较早段落', tokens: overflow.tokens, reason: 'currentText 分区预算不足' });
+      }
     }
 
     const removeLowest = <T>(entries: T[], describe: (entry: T) => { id: string; title: string; tokens: number }): boolean => {

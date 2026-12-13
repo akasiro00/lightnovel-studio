@@ -14,6 +14,9 @@ import { sha256Sync } from '../../src/database/hash';
 import {
   extractChaptersMemoryBatch,
   extractSingleChapterMemory,
+  prepareMemoryExtraction,
+  inferMemoryExtraction,
+  commitMemoryExtraction,
   getChapterMemoryDiff,
   getProjectMemorySyncStatuses,
 } from '../../src/services/memory-extract-workflow';
@@ -211,6 +214,119 @@ describe('memory-extract-workflow (batch + diff incremental)', () => {
       recordId: 'fact-sword',
       quotedText: brokenQuote,
     });
+  });
+
+  async function prepareResult(signal?: AbortSignal) {
+    await db.projects.put(makeProject());
+    await db.chapters.put(makeChapterRecord('c1', 0, '雨', '雨停了。', 'v1', 'complete'));
+    await db.documentVersions.put(makeVersion('v1', 'c1', 1, '雨停了。'));
+    const prepared = await prepareMemoryExtraction('p1', 'c1', { signal });
+    if ('skipped' in prepared) throw new Error('unexpected skip');
+    vi.mocked(genWithMeta).mockResolvedValueOnce({ text: '{"proposals":[]}', model: 'mock', provider: 'custom', durationMs: 12 });
+    return prepared;
+  }
+
+  async function pendingResult() {
+    return inferMemoryExtraction(await prepareResult());
+  }
+
+  it('retains cancellation from preparation even if inference is passed a different signal', async () => {
+    const controller = new AbortController();
+    const prepared = await prepareResult(controller.signal);
+    controller.abort();
+    await expect(inferMemoryExtraction(prepared, new AbortController().signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(genWithMeta).not.toHaveBeenCalled();
+  });
+
+  it.each(['prepare', 'infer'])('keeps the %s signal when committing without a signal', async stage => {
+    const controller = new AbortController();
+    const prepared = await prepareResult(stage === 'prepare' ? controller.signal : undefined);
+    const result = await inferMemoryExtraction(prepared, stage === 'infer' ? controller.signal : undefined);
+    controller.abort();
+    await expect(commitMemoryExtraction(result)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await db.aiCandidates.count()).toBe(0);
+  });
+
+  it.each(['language', 'deletion'])('blocks requests after a project %s change between stages', async change => {
+    const prepared = await prepareResult();
+    await db.projects.update('p1', change === 'language' ? { lang: 'ja' } : { deletedAt: 1 });
+    await expect(inferMemoryExtraction(prepared)).rejects.toThrow(/变化|不存在/);
+    expect(genWithMeta).not.toHaveBeenCalled();
+  });
+
+  it('does not send a repair request if the project changed while awaiting invalid output', async () => {
+    const prepared = await prepareResult();
+    vi.mocked(genWithMeta).mockReset().mockImplementationOnce(async () => {
+      await db.projects.update('p1', { lang: 'ja' });
+      return { text: 'not JSON', model: 'mock', provider: 'custom', durationMs: 1 };
+    });
+    await expect(inferMemoryExtraction(prepared)).rejects.toThrow(/变化/);
+    expect(genWithMeta).toHaveBeenCalledOnce();
+  });
+
+  it('does not reinsert an already reused candidate rejected before commit', async () => {
+    const prepared = await prepareResult();
+    const first = await commitMemoryExtraction(await inferMemoryExtraction(prepared));
+    const reused = await inferMemoryExtraction(prepared);
+    expect(reused.run.candidateId).toBe(first.candidateId);
+    expect(genWithMeta).toHaveBeenCalledOnce();
+    await db.aiCandidates.update(first.candidateId!, { status: 'rejected' });
+    await expect(commitMemoryExtraction(reused)).rejects.toThrow(/候选/);
+    expect(await db.aiCandidates.count()).toBe(1);
+  });
+
+  it('defers persistence, allows other chapter edits, and commits concurrent results once', async () => {
+    const result = await pendingResult();
+    expect(await db.aiCandidates.count()).toBe(0);
+    await db.chapters.put(makeChapterRecord('c2', 1, '晴', '新稿'));
+    await db.projects.update('p1', { aggregateHash: 'changed' });
+    const [a, b] = await Promise.all([commitMemoryExtraction(result), commitMemoryExtraction(result)]);
+    expect(a.candidateId).toBe(b.candidateId);
+    expect(await db.aiCandidates.count()).toBe(1);
+    expect((await db.aiCandidates.get(a.candidateId!))?.modelInfo?.model).toBe('mock');
+    expect(await db.memoryProposals.count()).toBe(0);
+    expect(genWithMeta).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects cancellation, revoked completion, changed input dependencies and outdated source', async () => {
+    const result = await pendingResult();
+    await expect(commitMemoryExtraction(result, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+    await db.chapters.update('c1', { status: 'draft' });
+    await expect(commitMemoryExtraction(result)).rejects.toThrow(/变化/);
+    await db.chapters.update('c1', { status: 'complete' });
+    await db.entities.put({ id: 'e', projectId: 'p1', type: 'character', canonicalName: '夜', aliases: [], createdAt: 1, updatedAt: 1 });
+    await expect(commitMemoryExtraction(result)).rejects.toThrow(/变化/);
+    await db.entities.delete('e');
+    await db.chapters.update('c1', { content: '改稿' });
+    await expect(commitMemoryExtraction(result)).rejects.toThrow(/变化/);
+    expect(await db.aiCandidates.count()).toBe(0);
+  });
+
+  it('rejects renumbering, moving and same-text version changes at commit', async () => {
+    const result = await pendingResult();
+    await db.chapters.update('c1', { viewNumber: 2 });
+    await expect(commitMemoryExtraction(result)).rejects.toThrow(/变化/);
+    await db.chapters.update('c1', { viewNumber: 1, volumeId: 'vol2' });
+    await expect(commitMemoryExtraction(result)).rejects.toThrow(/变化/);
+    await db.documentVersions.put(makeVersion('v2', 'c1', 2, '雨停了。'));
+    await db.chapters.update('c1', { volumeId: 'vol1', currentVersionId: 'v2' });
+    await expect(commitMemoryExtraction(result)).rejects.toThrow(/变化/);
+    expect(await db.aiCandidates.count()).toBe(0);
+  });
+
+  it('does not commit an incremental result after its baseline is rejected', async () => {
+    const first = await commitMemoryExtraction(await pendingResult());
+    const version = makeVersion('v2', 'c1', 2, '又下雨了。');
+    await db.documentVersions.add(version);
+    await db.chapters.update('c1', { currentVersionId: version.id, content: version.content, contentHash: version.contentHash });
+    const prepared = await prepareMemoryExtraction('p1', 'c1');
+    if ('skipped' in prepared) throw new Error('unexpected skip');
+    expect(prepared.input.diffContext?.previousVersionId).toBe('v1');
+    vi.mocked(genWithMeta).mockResolvedValueOnce({ text: '{"proposals":[]}', model: 'mock', provider: 'custom', durationMs: 12 });
+    const result = await inferMemoryExtraction(prepared);
+    await db.aiCandidates.update(first.candidateId!, { status: 'rejected' });
+    await expect(commitMemoryExtraction(result)).rejects.toThrow(/增量提取基准/);
+    expect(await db.aiCandidates.count()).toBe(1);
   });
 
   it('runs incremental extraction with diffContext and anchors evidence onto the new immutable version', async () => {

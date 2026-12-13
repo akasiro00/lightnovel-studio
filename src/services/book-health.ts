@@ -2,8 +2,16 @@ import type { Project, View } from '../types';
 import type { PlotThread } from '../v2-types';
 import { resolveAddress } from '../utils/character-voice';
 import { orderChapters } from '../planning';
+import { workshopAction, type PendingEpisode } from '../utils/workshop-guide';
 
-export function nextAction(project: Project): { view: View; text: string; chapterId?: string } {
+export function nextAction(project: Project, pending: PendingEpisode[] = []): { view: View; text: string; chapterId?: string; volumeId?: string; candidateId?: string } {
+  if (project.writingMode === 'web') {
+    const action = workshopAction(project, pending);
+    if (action.kind === 'review') return { view: 'candidates', text: action.text, candidateId: action.candidateId };
+    if (action.kind === 'draft') return { view: 'write', text: `打开第 ${action.chapter.number} 话`, chapterId: action.chapter.id };
+    if (action.kind === 'repair' && action.step !== 'concept') return { view: action.step, text: action.text };
+    return { view: 'workshop', text: action.text, volumeId: action.kind === 'roll' ? action.volume.id : undefined };
+  }
   if (!project.summary.trim()) return { view: 'workshop', text: '填写一句话灵感' };
   if (!project.storyOutline.trim()) return { view: 'story', text: '完善故事总纲' };
   if (!project.volumes.length || project.volumes.some(v => !v.outline.trim() || v.outlineStale)) return { view: 'volumes', text: '补全或复核卷纲' };
@@ -41,34 +49,85 @@ export function threadReminder(t: PlotThread, chapter: number) {
   return t.expectedPayoff ? `待回收：${t.expectedPayoff}` : '未设置回收目标';
 }
 
-export function checkVoices(project: Project) {
-  const issues: { chapterId: string; line: number; quote: string; tip: string }[] = [];
+export type VoiceConflictSeverity = 'hard' | 'strong' | 'soft';
+
+export interface VoiceConflictIssue {
+  chapterId: string;
+  line: number;
+  quote: string;
+  tip: string;
+  severity: VoiceConflictSeverity;
+  speakerId?: string;
+  speakerName?: string;
+  ruleKind: 'pronoun' | 'address' | 'phrase' | 'disguise_or_flashback';
+  excusedContext?: string;
+}
+
+const EXCUSE_CONTEXT_RE = /回忆|回憶|回想|伪装|偽装|假扮|装作|裝作|模仿|変装|なりすまし|ふりをして/;
+
+export function checkTextVoices(
+  project: Project,
+  text: string,
+  options?: { chapterId?: string; storyTime?: { order: number; timelineId: string }; isFlashback?: boolean },
+): VoiceConflictIssue[] {
+  const issues: VoiceConflictIssue[] = [];
   const names = new Map(project.characters.map(c => [c.name.trim(), c]));
+  const time = options?.storyTime ?? { order: 1, timelineId: 'main' };
+  const chapterId = options?.chapterId ?? '';
+  const phrases = new Set<string>();
+  const lines = text.split(/\r\n?|\n/);
+  lines.forEach((line, i) => {
+    const match = /^\s*([^：「“:]{1,40}?)\s*(?:说道|说|道)?[：:]?\s*[「“]([^」”]+)[」”]/u.exec(line);
+    if (!match) return;
+    const person = names.get(match[1].trim());
+    if (!person || project.characters.filter(a => a.name.trim() === person.name.trim()).length !== 1) return;
+    const prevLine = i > 0 ? lines[i - 1] : '';
+    const excused = Boolean(options?.isFlashback) || EXCUSE_CONTEXT_RE.test(line) || EXCUSE_CONTEXT_RE.test(prevLine);
+    const flag = (
+      tip: string,
+      severity: VoiceConflictSeverity,
+      ruleKind: VoiceConflictIssue['ruleKind'],
+    ) => issues.push({
+      chapterId,
+      line: i + 1,
+      quote: line,
+      tip,
+      severity: excused && severity === 'hard' ? 'strong' : severity,
+      speakerId: person.id,
+      speakerName: person.name,
+      ruleKind: excused && severity === 'hard' ? 'disguise_or_flashback' : ruleKind,
+      ...(excused ? { excusedContext: '检测到回忆或伪装语境，已降级为强提醒，请人工核对' } : {}),
+    });
+    const voice = person.voice;
+    const quote = match[2];
+    if (voice?.enabled) {
+      const pronoun = quote.match(/^(俺|僕|私|あたし|わたし|ぼく|おれ|我|吾辈|在下|本小姐)(?=[はがもにをの、，。！？\s])/u)?.[1];
+      if (pronoun && voice.pronoun && pronoun !== voice.pronoun) {
+        flag(`自称「${pronoun}」，与锁定设定「${voice.pronoun}」冲突`, 'hard', 'pronoun');
+      }
+      if (voice.phrase && quote.includes(voice.phrase)) {
+        if (voice.frequency === 'off' || (voice.frequency === 'rare' && phrases.has(person.id))) {
+          flag(`复核口癖「${voice.phrase}」的使用频率`, 'soft', 'phrase');
+        }
+        phrases.add(person.id);
+      }
+    }
+    for (const target of new Set(person.addressRules?.map(rule => rule.targetId))) {
+      const name = project.characters.find(other => other.id === target)?.name;
+      const address = resolveAddress(person, target, time);
+      if (address && name && quote.includes(name) && !quote.includes(address)) {
+        flag(`对${name}的锁定称呼为「${address}」，请核对场合`, 'hard', 'address');
+      }
+    }
+  });
+  return issues;
+}
+
+export function checkVoices(project: Project): VoiceConflictIssue[] {
+  const issues: VoiceConflictIssue[] = [];
   for (const c of project.chapters) {
     const time = { order: c.scenes[0]?.storyOrder ?? c.number, timelineId: c.scenes[0]?.timelineId ?? 'main' };
-    const phrases = new Set<string>();
-    c.content.split(/\r\n?|\n/).forEach((line, i) => {
-      const match = /^\s*([^：「“:]{1,40}?)\s*(?:说道|说|道)?[：:]?\s*[「“]([^」”]+)[」”]/u.exec(line);
-      if (!match) return;
-      const person = names.get(match[1].trim());
-      if (!person || project.characters.filter(a => a.name.trim() === person.name.trim()).length !== 1) return;
-      const flag = (tip: string) => issues.push({ chapterId: c.id, line: i + 1, quote: line, tip });
-      const voice = person.voice;
-      const quote = match[2];
-      if (voice?.enabled) {
-        const pronoun = quote.match(/^(俺|僕|私|あたし|わたし|ぼく|おれ)(?=[はがもにをの、])/u)?.[1];
-        if (pronoun && voice.pronoun && pronoun !== voice.pronoun) flag(`自称「${pronoun}」，设定为「${voice.pronoun}」`);
-        if (voice.phrase && quote.includes(voice.phrase)) {
-          if (voice.frequency === 'off' || (voice.frequency === 'rare' && phrases.has(person.id))) flag(`复核口癖「${voice.phrase}」的使用频率`);
-          phrases.add(person.id);
-        }
-      }
-      for (const target of new Set(person.addressRules?.map(rule => rule.targetId))) {
-        const name = project.characters.find(other => other.id === target)?.name;
-        const address = resolveAddress(person, target, time);
-        if (address && name && quote.includes(name) && !quote.includes(address)) flag(`对${name}的通常称呼是「${address}」，请核对场合`);
-      }
-    });
+    issues.push(...checkTextVoices(project, c.content, { chapterId: c.id, storyTime: time }));
   }
   return issues;
 }

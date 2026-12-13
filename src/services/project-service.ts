@@ -31,6 +31,14 @@ export class ProjectService {
   async saveAggregate(view: Project, options?: SaveAggregateOptions): Promise<Project> {
     const existing = await this.repository.currentRows(view.id);
     if (existing) {
+      const currentMode = existing.project.planning.collaborationMode;
+      const modeChange = options?.collaborationModeChange;
+      if (modeChange && (modeChange.expectedMode !== currentMode || modeChange.nextMode !== view.collaborationMode)) {
+        throw new Error('协作方式已变化，请重新载入后调整。');
+      }
+      if (!options?.acceptCandidateId && !modeChange && currentMode !== view.collaborationMode) {
+        throw new Error('协作方式已变化，请重新载入后调整。');
+      }
       const retained = new Set(view.chapters.map(chapter => chapter.id));
       for (const chapter of existing.chapters) {
         if (!retained.has(chapter.id) && chapter.content) {

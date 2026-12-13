@@ -2,7 +2,9 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import {
   AlertTriangle, ArrowRight, Check, Code2, Database, ExternalLink, Layers, Loader2, Pencil, Plus, RefreshCw, Search, ShieldAlert, Sparkles, X,
 } from 'lucide-react';
-import type { DocumentVersion, EntityType, MemoryProposal, PlotThread, ProposedRecordType, SourceExcerpt, StoryEntity, StoryTime } from '../v2-types';
+import { candidateService } from '../services/candidate-service';
+import { memorySummary } from '../services/memory-summary';
+import type { AICandidate, DocumentVersion, EntityType, MemoryProposal, PlotThread, ProposedRecordType, SourceExcerpt, StoryEntity, StoryTime } from '../v2-types';
 import { memoryService, type AuditFindingInput, type KnowledgeAtTimeResult, type MemoryCenterSnapshot } from '../services/memory-service';
 import { retrievalService } from '../services/retrieval-service';
 import { useProjectSession, withSavedProject } from '../store/ProjectStoreContext';
@@ -69,6 +71,8 @@ export default function MemoryCenter({
   }[type]);
   const session = useProjectSession();
   const activity = useAIActivity();
+  const [candidates, setCandidates] = useState<AICandidate[]>([]);
+  const [versionOnly, setVersionOnly] = useState(false);
   const [snapshot, setSnapshot] = useState(emptySnapshot);
   const [tab, setTab] = useState<Tab>(initialTab);
   const [loading, setLoading] = useState(true);
@@ -131,6 +135,10 @@ export default function MemoryCenter({
     () => new Map(snapshot.conflicts.map(conflict => [conflict.id, conflict])),
     [snapshot.conflicts],
   );
+  const summary = useMemo(() => memorySummary({ projectId, versions, candidates,
+    chapters: currentProject?.id === projectId ? currentProject.chapters : [] }, snapshot),
+    [projectId, versions, candidates, currentProject, snapshot]);
+  const changes = summary.versions.get(extractVersionId);
   const filteredProposals = useMemo(() => snapshot.proposals.filter(row => {
     const statusMatch = proposalStatusFilter === 'all'
       ? true
@@ -138,11 +146,11 @@ export default function MemoryCenter({
         ? row.status === 'accepted' || row.status === 'edited'
         : row.status === proposalStatusFilter;
     const typeMatch = proposalTypeFilter === 'all' || row.proposedRecordType === proposalTypeFilter;
-    return statusMatch && typeMatch;
-  }), [proposalStatusFilter, proposalTypeFilter, snapshot.proposals]);
+    return row.projectId === projectId && statusMatch && typeMatch && (!versionOnly || changes?.proposalIds.has(row.id));
+  }), [projectId, proposalStatusFilter, proposalTypeFilter, snapshot.proposals, versionOnly, changes]);
   const selectableProposals = useMemo(
-    () => filteredProposals.filter(row => row.status === 'pending' && row.risk === 'low'),
-    [filteredProposals],
+    () => filteredProposals.filter(row => summary.lowRiskIds.has(row.id)),
+    [filteredProposals, summary],
   );
   const selectedLowRiskIds = useMemo(
     () => selectableProposals.filter(row => selected.has(row.id)).map(row => row.id),
@@ -173,23 +181,26 @@ export default function MemoryCenter({
     }
   }, [allLowRiskSelected, selectedLowRiskIds.length]);
 
+  const listCandidates = useCallback(async () => (await candidateService.list(projectId))
+    .filter(row => row.targetType === 'memory' && (row.taskType === 'memory_extract' || row.taskType === 'manual_memory_entry')), [projectId]);
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
       await session.saveNow();
-      const [nextSnapshot, nextVersions] = await Promise.all([
-        memoryService.getSnapshot(projectId), memoryService.listDocumentVersions(projectId),
+      const [nextSnapshot, nextVersions, nextCandidates] = await Promise.all([
+        memoryService.getSnapshot(projectId), memoryService.listDocumentVersions(projectId), listCandidates(),
       ]);
       setSnapshot(nextSnapshot);
+      setCandidates(nextCandidates);
       setVersions(nextVersions);
-      setExtractVersionId(current => current || nextVersions[0]?.id || '');
+      setExtractVersionId(current => nextVersions.some(v => v.id === current) ? current : nextVersions[0]?.id || '');
       if (!manual.versionId && nextVersions[0]) setManual(previous => ({ ...previous, versionId: nextVersions[0].id }));
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : '无法读取记忆数据');
       session.onError(loadError);
     } finally { setLoading(false); }
-  }, [projectId, session]);
+  }, [projectId, session, listCandidates]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { setTab(initialTab); }, [initialTab, projectId]);
@@ -198,12 +209,13 @@ export default function MemoryCenter({
     setBusy(true);
     setError('');
     try {
-      const nextSnapshot = await session.runExclusive(async () => {
+      const [nextSnapshot, nextCandidates] = await session.runExclusive(async () => {
         await session.saveNow();
         await action();
         if (reloadProject) await session.reload();
-        return memoryService.getSnapshot(projectId);
+        return Promise.all([memoryService.getSnapshot(projectId), listCandidates()]);
       });
+      setCandidates(nextCandidates);
       setSnapshot(nextSnapshot);
     } catch (mutationError) {
       setError(mutationError instanceof Error ? mutationError.message : '操作失败');
@@ -251,6 +263,11 @@ export default function MemoryCenter({
     setBulkProgress({ action: 'accept', completed: 0, total: targetIds.length });
     try {
       await runMutation(async () => {
+        const current = session.getCurrent();
+        if (current?.id !== projectId) throw new Error('作品已切换，请刷新。');
+        const latest = memorySummary({ projectId, versions, chapters: current.chapters, candidates: await listCandidates() },
+          await memoryService.getSnapshot(projectId));
+        if (targetIds.some(id => !latest.lowRiskIds.has(id))) throw new Error('提案风险或来源已变化，请刷新后重新选择。');
         const reviewed = await memoryService.bulkAcceptLowRisk(projectId, targetIds, {
           chunkSize: 50,
           onProgress: progress => setBulkProgress({ action: 'accept', ...progress }),
@@ -323,7 +340,7 @@ export default function MemoryCenter({
   const auditPendingProposals = async () => {
     const pending = snapshot.proposals.filter(row => row.status === 'pending');
     if (!pending.length) return;
-    const release = activity.begin();
+    const release = activity.begin(undefined, undefined, undefined, 'review');
     if (!release) return;
     setBusy(true); setError(''); setNotice(''); setNoticeHasCandidates(false);
     try {
@@ -362,7 +379,7 @@ export default function MemoryCenter({
   const extractMemory = async () => {
     const version = versions.find(item => item.id === extractVersionId);
     if (!version) { setError('请先选择一个不可变正文版本'); return; }
-    const release = activity.begin(undefined, { chapterId: version.chapterId, volumeId: version.volumeId });
+    const release = activity.begin(undefined, { chapterId: version.chapterId, volumeId: version.volumeId }, undefined, 'memory');
     if (!release) return;
     setBusy(true); setError(''); setNotice(''); setNoticeHasCandidates(false);
     try {
@@ -397,6 +414,7 @@ export default function MemoryCenter({
         ...(openThreads.length ? { openThreads } : {}),
         ...(activeRelationships.length ? { activeRelationships } : {}),
       }, { projectId, signal: release.signal }, { targetType: 'memory', targetId: version.id, baseVersionId: version.id }));
+      setCandidates(await listCandidates());
       const warningText = result.warnings.length ? `（${result.warnings.join('；')}）` : '';
       setNotice(`提取候选已保存（${(result.output as { proposals: unknown[] }).proposals.length} 条）${warningText}，请到候选审核中确认后进入记忆提案审核。`);
       setNoticeHasCandidates(true);
@@ -589,6 +607,18 @@ export default function MemoryCenter({
               />
             )}
             {tab === 'proposals' && <>
+              <section className="my-3 rounded-lg border border-paper-300 bg-paper-50 p-4 text-xs leading-6" aria-label="本话变化汇总">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong>本话变化 · {versions.find(v => v.id === extractVersionId)?.revision ? '上方所选版本' : '请选择正文版本'}</strong>
+                  <label><input type="checkbox" checked={versionOnly} onChange={e => setVersionOnly(e.target.checked)}/> 仅看此版本的提取提案</label>
+                </div>
+                {!changes ? <p>未整理</p> : <>
+                  {changes.discovered > 0 && <p>发现 {changes.discovered} 项变化，尚未写入设定。{onNavigateCandidates && <button type="button" className="text-rose-700 underline" onClick={onNavigateCandidates}>核对原文并审核候选</button>}</p>}
+                  {!changes.discovered && !changes.proposalIds.size && !changes.invalid && !changes.rejected && <p>未发现新变化</p>}
+                  <p>待审 {changes.pending}（低风险 {changes.low} · 需复核 {changes.review} · 冲突 {changes.conflict} · 未分类 {changes.unknown}）</p>
+                  <p>已确认 {changes.accepted} · 拒绝 {changes.rejected} · 失效 {changes.invalid}</p>
+                </>}
+              </section>
               <div className="py-3 border-b border-stone-100 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-2">
@@ -665,7 +695,8 @@ export default function MemoryCenter({
                 const conflicts = proposal.conflictIds
                   .map(conflictId => conflictsById.get(conflictId))
                   .filter((conflict): conflict is NonNullable<typeof conflict> => Boolean(conflict));
-                const selectable = proposal.status === 'pending' && proposal.risk === 'low';
+                const selectable = summary.lowRiskIds.has(proposal.id);
+                const classification = summary.classifications.get(proposal.id) ?? 'unknown';
                 const jsonExpanded = expandedJsonIds.has(proposal.id);
                 return <div key={proposal.id} className={rowClass}>
                   <div className="flex items-start gap-3">
@@ -673,7 +704,7 @@ export default function MemoryCenter({
                       const next = new Set(previous); if (event.target.checked) next.add(proposal.id); else next.delete(proposal.id); return next;
                     })} className="mt-1" />
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-medium">{recordLabel(proposal.proposedRecordType)} <span className="text-xs font-normal text-stone-400">({proposal.proposedRecordType})</span></h3><span className={`text-xs ${proposal.risk === 'high' || proposal.risk === 'critical' ? 'text-rose-700 font-medium' : 'text-stone-500'}`}>{proposal.risk} · {proposal.status}</span></div>
+                      <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-medium">{recordLabel(proposal.proposedRecordType)} <span className="text-xs font-normal text-stone-400">({proposal.proposedRecordType})</span></h3><span className={`text-xs ${proposal.risk === 'high' || proposal.risk === 'critical' ? 'text-rose-700 font-medium' : 'text-stone-500'}`}>{proposal.status === 'pending' ? ({ low: '低风险', review: '需复核', conflict: '冲突', unknown: '未分类', invalid: '来源失效' })[classification] : proposal.risk} · {proposal.status}</span></div>
                       <p className="mt-2 text-sm text-stone-800 leading-6 bg-stone-50 border border-stone-100 rounded px-3 py-2">{formatProposalSummary(proposal, names)}</p>
                       {proposal.note && <p className="mt-2 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded px-3 py-2 whitespace-pre-wrap">{proposal.note}</p>}
                       {jsonExpanded && <div className="mt-2 p-3 bg-stone-50 border border-stone-100 rounded"><JsonBlock value={proposal.proposedPayload} /></div>}

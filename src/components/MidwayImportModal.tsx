@@ -193,7 +193,7 @@ export default function MidwayImportModal({
       setError('尚未配置 AI 接口，无法运行反向分析。请先点击右上角或侧边栏「AI 接口」完成配置。');
       return;
     }
-    const release = activity.begin('已有稿件反向分析');
+    const release = activity.begin('已有稿件反向分析', undefined, undefined, 'plan');
     if (!release) {
       setError('当前已有其他 AI 任务正在执行，请等待完成或停止后再试。');
       return;
@@ -302,7 +302,7 @@ export default function MidwayImportModal({
     const targetChapters = recentOnly ? chapters.slice(-5) : chapters;
     if (!targetChapters.length) return;
 
-    const release = activity.begin('提取已写章节记忆提案');
+    const release = activity.begin('提取已写章节记忆提案', undefined, undefined, 'memory');
     if (!release) return;
     setExtractingMemory(true);
     setError('');

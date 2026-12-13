@@ -45,8 +45,8 @@ export default function CandidateBanner({
   };
 
   const palette = accepted || tone === 'success'
-    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-    : 'bg-amber-50 border-amber-200 text-amber-900';
+    ? 'bg-celadon-50 border-celadon-200 text-celadon-700'
+    : 'bg-ochre-50 border-ochre-200 text-ochre-700';
 
   return (
     <div
@@ -62,7 +62,7 @@ export default function CandidateBanner({
             type="button"
             disabled={accepting}
             onClick={() => void acceptNow()}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 text-paper-50 text-xs font-medium hover:bg-rose-700 disabled:opacity-60 cursor-pointer transition-colors"
           >
             {accepting ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
             {accepting ? '应用中…' : '立即接受并生效'}
@@ -72,7 +72,7 @@ export default function CandidateBanner({
           <button
             type="button"
             onClick={onNavigateCandidates}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-stone-200 text-stone-700 text-xs hover:bg-stone-50 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-paper-50 border border-paper-300 text-stone-700 text-xs hover:bg-paper-200 cursor-pointer transition-colors"
           >
             前往候选审核 <ArrowRight size={11} />
           </button>

@@ -56,7 +56,7 @@ export default function ThreadReconcileModal({
   const threadsById = useMemo(() => new Map(threads.map(t => [t.id, t])), [threads]);
 
   const runScan = useCallback(async () => {
-    const release = activity.begin();
+    const release = activity.begin(undefined, undefined, undefined, 'review');
     if (!release) return;
     setScanning(true);
     setError('');

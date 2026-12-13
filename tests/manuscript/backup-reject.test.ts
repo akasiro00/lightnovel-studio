@@ -2,12 +2,32 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { LightNovelStudioDatabase } from '../../src/database/db';
 import { ProjectRepository } from '../../src/database/project-repository';
 import { BackupService } from '../../src/services/backup-service';
-import { makeProject } from '../database/fixtures';
+import { makeCharacter, makeProject } from '../database/fixtures';
 
 const databases: LightNovelStudioDatabase[] = [];
 afterEach(async () => Promise.all(databases.splice(0).map(value => value.delete())));
 
 describe('backup validation', () => {
+  it('rejects malformed relationship provenance and notes attributed to the wrong character', async () => {
+    const data = new LightNovelStudioDatabase(`reject-note-${crypto.randomUUID()}`);
+    databases.push(data);
+    const service = new BackupService(data);
+    const project = makeProject(1);
+    project.characters.push({ ...makeCharacter('character-2'), name: '明夏' });
+    const backup = await service.createBackupFromView(project);
+    backup.counts.relationships = 1;
+    const parse = (provenance: unknown) => service.parseBackup(JSON.stringify({
+      ...backup, project: { ...backup.project, relationships: [{
+        id: 'r1', projectId: project.id, fromEntityId: 'character-1', toEntityId: 'character-2',
+        relationType: '盟友', currentStatus: 'active', createdAt: 1, updatedAt: 1, provenance,
+      }] },
+    }));
+    await expect(parse({ kind: 'unknown', entityId: 'character-1' })).rejects.toThrow('kind');
+    await expect(parse({ kind: 'author_note', entityId: 'character-1', extra: true })).rejects.toThrow('extra');
+    await expect(parse({ kind: 'author_note', entityId: 'foreign' })).rejects.toThrow('备注来源');
+    await expect(parse({ kind: 'author_note', entityId: 'character-2' })).rejects.toThrow('备注来源');
+  });
+
   it('rejects malformed JSON, duplicate IDs, dangling references, hashes and counts', async () => {
     const data = new LightNovelStudioDatabase(`reject-${crypto.randomUUID()}`);
     databases.push(data);

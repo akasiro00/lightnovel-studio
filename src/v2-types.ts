@@ -1,4 +1,4 @@
-import type { Character, Project as ProjectView, WebSerialConfig, WritingMode } from './types';
+import type { Character, CollaborationMode, Project as ProjectView, WebSerialConfig, WritingMode } from './types';
 
 export type ID = string;
 export type Project = ProjectView;
@@ -29,6 +29,7 @@ export interface PlanningData {
   targetLength: string;
   targetChapterCount?: number;
   writingMode?: WritingMode;
+  collaborationMode?: CollaborationMode;
   chapterTargetLength?: number;
   webSerial?: WebSerialConfig;
 }
@@ -274,6 +275,7 @@ export interface Relationship extends Timestamps {
   currentStage?: string;
   strength?: number;
   currentStatus: 'active' | 'ended' | 'unknown';
+  provenance?: { kind: 'author_note'; entityId: ID };
 }
 
 export interface RelationshipEvent extends Timestamps, FlatStoryTime {

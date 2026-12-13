@@ -25,7 +25,7 @@ export function StoryOutlinePanel({ project, onChange, onNavigateCandidates }: P
   const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
   const [bookNotice, setBookNotice] = useState('');
   const generate = async () => {
-    const release = activity.begin();
+    const release = activity.begin(undefined, undefined, undefined, 'plan');
     if (!release) return;
     setBusy(true); setError(''); setCandidateId(undefined);
     try {
@@ -109,7 +109,7 @@ export function VolumeOutlinePanel({ project, onChange, onNavigateCandidates }: 
   };
   const generate = async () => {
     if (!selected) return;
-    const release = activity.begin(undefined, { volumeId: selected.id });
+    const release = activity.begin(undefined, { volumeId: selected.id }, undefined, 'plan');
     if (!release) return;
     setBusy(true); setError(''); setCandidateId(undefined);
     try {

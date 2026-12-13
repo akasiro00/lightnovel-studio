@@ -6,6 +6,7 @@ import { tokenUsageCalibration } from './services/token-usage-calibration.ts';
 import { recordUsage, type BillingTarget } from './services/usage-ledger.ts';
 import { startTrace, type CacheScope } from './services/cache-telemetry.ts';
 import { readUsage, sumUsage, type LLMUsage } from './services/llm-usage.ts';
+import { assertSignalCollaboration } from './services/collaboration.ts';
 export type { APIFormat, LLMChatMessage, LLMConfig, LLMRoutingConfig, LLMModuleKey, LLMModuleMeta, LLMProfile, Provider, ReasoningEffort } from './llm-api.ts';
 export { LLM_MODULE_META };
 export type { StreamDeltaCallback, StreamProgressCallback, StreamProgressEvent } from './llm-stream.ts';
@@ -360,6 +361,17 @@ export function formatStreamOrBodyError(
   return new Error(detail.split(options.apiKey.trim()).join('[密钥已隐藏]').slice(0, 400));
 }
 
+export class LLMConnectionError extends Error {
+  readonly useProxy: boolean;
+
+  constructor(useProxy: boolean) {
+    super(useProxy
+      ? '无法连接本地代理，请确认开发服务器仍在运行，并重启 npm run dev 后再试'
+      : '无法连接 AI 接口，请检查网络、HTTPS 地址及服务端跨域（CORS）配置；本机运行请使用 npm run dev');
+    this.useProxy = useProxy;
+  }
+}
+
 async function request(
   config: LLMConfig,
   operation: LLMOperation,
@@ -385,9 +397,7 @@ async function request(
   } catch (error) {
     if (signal?.aborted) throw error;
     if (isTimeoutError(error, timeout)) throw new Error(GENERATE_TIMEOUT_MESSAGE);
-    throw new Error(useProxy
-      ? '无法连接本地代理，请确认开发服务器仍在运行，并重启 npm run dev 后再试'
-      : '无法连接 AI 接口，请检查网络、HTTPS 地址及服务端跨域（CORS）配置；本机运行请使用 npm run dev');
+    throw new LLMConnectionError(useProxy);
   }
   if (response.ok && response.headers.get('content-type')?.includes('text/event-stream')) {
     try { return await readLLMStream(response, onDelta, _progressListener); }
@@ -527,10 +537,30 @@ export async function testConnection(config: LLMConfig, signal?: AbortSignal): P
   }
 }
 
+export interface RequestSelectionItem {
+  title: string;
+  reason: string;
+  source: string;
+}
+export interface RequestSelectionSummary {
+  included: RequestSelectionItem[];
+  excludedCount: number;
+  excludedNote?: string;
+  budgetBySection?: Record<string, number>;
+}
 export const PREVIEW_OTHER_TASKS = 'ln:preview-other-tasks';
-export type RequestPreview = { prompt: string; maxTokens: number; model?: string; signal?: AbortSignal; prices?: LLMConfig['prices'] };
+export type RequestPreview = {
+  prompt: string;
+  maxTokens: number;
+  model?: string;
+  signal?: AbortSignal;
+  prices?: LLMConfig['prices'];
+  selectionSummary?: RequestSelectionSummary;
+};
 let requestPreview: ((input: RequestPreview) => Promise<boolean>) | undefined;
+let nextSelectionSummary: RequestSelectionSummary | undefined;
 export function setRequestPreview(handler?: typeof requestPreview) { requestPreview = handler; }
+export function setNextRequestSelectionSummary(summary?: RequestSelectionSummary) { nextSelectionSummary = summary; }
 
 export async function genWithMeta(
   prompt: string,
@@ -543,9 +573,12 @@ export async function genWithMeta(
   const activeConfig = resolveLLMProfile(moduleKey) ?? _config;
   const scope = _defaultSignal ? runningScope : currentScope;
   const inherited = signal ?? _defaultSignal;
+  assertSignalCollaboration(inherited);
+  const selectionSummary = nextSelectionSummary;
+  nextSelectionSummary = undefined;
   if (requestPreview && !alreadyReviewed && moduleKey && ['planning', 'review', 'memory', 'analysis', 'deai'].includes(moduleKey)
     && globalThis.localStorage?.getItem(PREVIEW_OTHER_TASKS) === '1') {
-    const approved = await requestPreview({ prompt, maxTokens, model: activeConfig?.model, signal: inherited, prices: activeConfig?.prices });
+    const approved = await requestPreview({ prompt, maxTokens, model: activeConfig?.model, signal: inherited, prices: activeConfig?.prices, selectionSummary });
     if (!approved) throw new DOMException('已取消发送', 'AbortError');
   }
   inherited?.throwIfAborted();
@@ -580,6 +613,7 @@ export async function genChatWithMeta(
   if (!activeConfig) throw new Error('请先配置 AI API');
   const maxTokens = options?.maxTokens ?? 4096;
   const inherited = options?.signal ?? _defaultSignal;
+  assertSignalCollaboration(inherited);
   const result = await generateWithInput(
     activeConfig,
     { messages, systemPrompt: options?.systemPrompt, maxTokens },

@@ -1,6 +1,7 @@
-export type View = 'workshop' | 'chat' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'prompts' | 'memory' | 'candidates' | 'context' | 'settings' | 'edition' | 'publish' | 'health';
+export type View = 'workshop' | 'chat' | 'world' | 'characters' | 'story' | 'volumes' | 'plot' | 'write' | 'revise' | 'prompts' | 'memory' | 'candidates' | 'context' | 'settings' | 'edition' | 'publish' | 'health' | 'reference';
 export type Lang = 'zh' | 'ja';
 export type WritingMode = 'bunko' | 'web';
+export type CollaborationMode = 'editor' | 'coauthor' | 'smart';
 
 export interface WebSerialConfig {
   episodeTargetLength?: number;
@@ -185,6 +186,7 @@ export interface Project {
   targetLength: string;
   targetChapterCount?: number;
   writingMode?: WritingMode;
+  collaborationMode?: CollaborationMode;
   chapterTargetLength?: number;
   webSerial?: WebSerialConfig;
   world: WorldBuilding;

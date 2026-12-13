@@ -61,7 +61,15 @@ export default function WritingReviewDialog({ review, finish, professional }: Pe
     node.showModal();
     return () => node.close();
   }, []);
-  const { used, prompt } = review.preview(excluded);
+  const { used, prompt, bySection } = review.preview(excluded);
+  const sectionLabels: Record<string, string> = {
+    hardConstraints: '硬约束', knowledge: 'POV认知', characters: '人物', events: '事件',
+    relationships: '关系', threads: '伏笔', excerpts: '原文', currentText: '正文', techniques: '技法',
+  };
+  const budgetSummary = Object.entries(bySection)
+    .filter(([key, val]) => val > 0 && key in sectionLabels)
+    .map(([key, val]) => `${sectionLabels[key]} ${val}`)
+    .join(' · ');
   const model = resolveLLMConfig('writing')?.model;
   const disclosure = {
     pov_only: label('严格限知', '一元視点'), pov_plus_tagged: label('限知＋伏笔标记', '伏線付き'),
@@ -78,6 +86,12 @@ export default function WritingReviewDialog({ review, finish, professional }: Pe
         <p className="mt-2 break-words">{review.disclosure !== 'omniscient' && `${review.narrator} · `}{disclosure}</p>
         <p className="mt-1 break-words text-xs text-stone-600">{model ? `${model} · 1 次请求` : '未配置写作模型，仅可预览'}</p>
         <p aria-live="polite" className="mt-1 text-xs text-stone-600">预计输入 {used} / {review.limit} tokens · 输出上限 {review.output} tokens</p>
+        {budgetSummary && <p className="mt-0.5 text-[11px] text-stone-500 tabular-nums">分类估算：{budgetSummary}</p>}
+        {review.droppedSummary.length > 0 && (
+          <p className="mt-0.5 text-[11px] text-stone-500">
+            自动排除：{review.droppedSummary.map(d => `${d.category} ${d.count} 项`).join(' · ')}
+          </p>
+        )}
         {used > review.limit && <p role="alert" className="mt-1 text-xs text-red-700">输入超出预算，请减少材料或返回调整预算。</p>}
         {professional && <CostEstimate input={used} output={review.output} prices={resolveLLMConfig('writing')?.prices}/>}
         {error && <p role="alert" className="text-red-700">{error}</p>}

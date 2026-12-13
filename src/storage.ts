@@ -65,6 +65,7 @@ export function newProject(): Project {
   return {
     id: crypto.randomUUID(),
     title: '新建作品',
+    collaborationMode: 'coauthor',
     genre: '轻小说',
     lang: 'zh' as import('./types').Lang,
     theme: '',

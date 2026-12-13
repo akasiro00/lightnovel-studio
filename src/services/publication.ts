@@ -1,3 +1,4 @@
+import { parsePublicationMarkup } from '../utils/publication-markup';
 import { strToU8, zipSync } from 'fflate';
 import { orderChapters } from '../planning';
 import { sha256Sync } from '../database/hash';
@@ -5,6 +6,7 @@ import type { Project } from '../types';
 import type { EditionRevision } from '../v2-types';
 
 export interface PublicationOptions {
+  markup?: 'raw' | 'plain' | 'typeset';
   language: 'original' | 'ja' | 'both'; ids?: string[]; title?: string;
   author: string; description: string; tags: string; toc: boolean; indent: boolean;
 }
@@ -33,9 +35,19 @@ export function prepareBook(project: Project, options: PublicationOptions, editi
       if (row.partial || row.source.quote !== c.content) warnings.push(`${heading}：${row.partial ? '仅局部对齐，请核对全文' : '原文已变更，请复核译稿'}`);
       text = row.content;
     }
+    const convert = (source: string, japanese: boolean) => {
+      if (!options.markup || options.markup === 'raw') return source;
+      const parsed = parsePublicationMarkup(source);
+      for (const { line, column } of parsed.errors) {
+        warnings.push(`${heading} · ${japanese ? '日本語' : '中文'} 第 ${line} 行第 ${column} 列：标记不完整，已保留原文`);
+      }
+      return options.markup === 'plain' ? parsed.plain : source;
+    };
+    text = convert(text, translated || lang === 'ja');
     if (options.indent && (translated || lang === 'ja')) text = text.replace(/^(?=[^\s「『])/gmu, '　');
-    if (translated && options.language === 'both') text = `【中文】\n${c.content}\n\n【日本語】\n${text}`;
-    return [{ heading, text, volumeId: c.volumeId, volume: volume?.title.trim() || (volume ? `第${volume.number}卷` : '') }];
+    if (translated && options.language === 'both') text = `【中文】\n${convert(c.content, false)}\n\n【日本語】\n${text}`;
+    const parsed = options.markup === 'typeset' ? parsePublicationMarkup(text) : undefined;
+    return [{ heading, text, parsed, volumeId: c.volumeId, volume: volume?.title.trim() || (volume ? `第${volume.number}卷` : '') }];
   });
   if (!chapters.length) errors.push('所选范围没有可导出的正文');
   const title = options.title?.trim() || project.title.trim() || '未命名作品';
@@ -59,6 +71,16 @@ export function renderBook(b: Book, format: 'txt' | 'md') {
   return lines.join('\n\n');
 }
 
+function epubBody(chapter: Book['chapters'][number]) {
+  const body = chapter.parsed ? chapter.parsed.tokens.map(token => {
+    const escaped = xml(token.text);
+    if (token.kind === 'ruby') return `<ruby>${escaped}<rt>${xml(token.reading)}</rt></ruby>`;
+    if (token.kind === 'emphasis') return `<span style="text-emphasis: filled dot">${escaped}</span>`;
+    return escaped;
+  }).join('') : xml(chapter.text);
+  return body.split(/\r\n?|\n/).map(s => `<p style="white-space: pre-wrap; margin: 0">${s || '<br/>'}</p>`).join('');
+}
+
 export function epub(b: Book) {
   if (b.errors.length) throw new Error(b.errors.join('；'));
   const page = (title: string, body: string) => strToU8(`<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${b.lang}"><head><title>${xml(title)}</title></head><body>${body}</body></html>`);
@@ -68,7 +90,7 @@ export function epub(b: Book) {
   const entries = b.chapters.map((c, i) => {
     const id = `c${i + 1}`;
     const title = heading(b, i);
-    files[`EPUB/${id}.xhtml`] = page(title, `<h1>${xml(title)}</h1>` + c.text.split(/\r\n?|\n/).map(s => `<p style="white-space: pre-wrap; margin: 0">${xml(s) || '<br/>'}</p>`).join(''));
+    files[`EPUB/${id}.xhtml`] = page(title, `<h1>${xml(title)}</h1>` + epubBody(c));
     return id;
   });
   files['EPUB/nav.xhtml'] = page(b.title, `<h1>${xml(b.title)}</h1>` + [b.author, b.description, b.tags].filter(Boolean).map(s => `<p>${xml(s)}</p>`).join('')

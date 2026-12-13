@@ -1,14 +1,18 @@
+import { isAppend, episodeAppendSchema } from '../database/episode-schema';
+import { appendToCurrent } from './episode-append';
 import { db } from '../database/db';
 import { sumUsage } from './llm-usage';
 import type { AICandidate, CandidateStatus, Project, ProposedRecordType, SourceAnchor } from '../v2-types';
 import type { LLMResult } from '../llm';
 import { manuscriptService } from './manuscript-service';
+import { checkTextVoices } from './book-health';
 import { projectService, StaleAggregateError } from './project-service';
 import { memoryService } from './memory-service';
 import { resolveMemoryCandidateProposals, type DeclaredNewEntity } from './memory-entity-resolver';
 import { z } from 'zod';
 import { projectViewToRows } from '../database/view-mapper';
 import { chapterRecordSchema, projectRecordSchema, sceneRecordSchema, storyEntitySchema, volumeRecordSchema } from '../database/schemas';
+import { assertCollaboration, candidateCollaborationIntent } from './collaboration';
 
 export interface CreateCandidateInput {
   projectId: string;
@@ -118,10 +122,43 @@ function candidateContent(candidate: AICandidate): string | undefined {
 }
 
 export class CandidateService {
+  private async createAppend(input: CreateCandidateInput) {
+    const payload = episodeAppendSchema.parse(input.payload);
+    return db.transaction('rw', db.tables, async () => {
+      const view = await projectService.loadView(input.projectId);
+      const project = await db.projects.get(input.projectId);
+      if (!view || !project || project.deletedAt !== undefined) throw new Error('作品已删除');
+      assertCollaboration(project, candidateCollaborationIntent(input));
+      const timestamp = now();
+      const row: AICandidate = {...input, payload, id:id(),status:'pending',createdAt:timestamp,updatedAt:timestamp};
+      appendToCurrent(view,row,await db.plotThreads.where('projectId').equals(view.id).toArray());
+      const existing = await db.aiCandidates.where('projectId').equals(view.id).and(c => c.taskType === row.taskType
+        && c.targetId === row.targetId && c.status === 'pending').first();
+      if (existing) throw new Error('本篇已有待审话纲，请先审核。');
+      await db.aiCandidates.add(row);
+      return row;
+    });
+  }
+
+  async editAppend(row: AICandidate, changes: {title:string; summary:string}[]) {
+    return db.transaction('rw', db.tables, async () => {
+      const latest = await this.requirePending(row.id,row);
+      const view = await projectService.loadView(latest.projectId);
+      const data = episodeAppendSchema.parse(latest.payload);
+      if (!view || data.count !== changes.length) throw new Error('续排数量已变化');
+      appendToCurrent(view,latest,await db.plotThreads.where('projectId').equals(view.id).toArray());
+      const payload = episodeAppendSchema.parse({...data, episodes:data.episodes.map((episode,i) => ({ ...episode,
+        title:changes[i].title,summary:changes[i].summary }))});
+      await db.aiCandidates.update(row.id,{payload,updatedAt:now()});
+    });
+  }
+
   async create(input: CreateCandidateInput): Promise<AICandidate> {
+    if (isAppend(input.payload)) return this.createAppend(input);
     if (input.targetType === 'edition') throw new Error('日文稿候选须通过双语对照创建');
     const project = await db.projects.get(input.projectId);
     if (!project || project.deletedAt !== undefined) throw new Error('候选所属作品不存在');
+    assertCollaboration(project, candidateCollaborationIntent(input));
     let payload: unknown;
     let baseVersionId = input.baseVersionId;
     let baseContentHash = input.baseContentHash;
@@ -176,7 +213,12 @@ export class CandidateService {
       createdAt: timestamp,
       updatedAt: timestamp,
     };
-    await db.aiCandidates.add(candidate);
+    await db.transaction('rw', db.projects, db.aiCandidates, async () => {
+      const latest = await db.projects.get(input.projectId);
+      if (!latest || latest.deletedAt !== undefined) throw new Error('候选所属作品不存在');
+      assertCollaboration(latest, candidateCollaborationIntent({ ...input, payload }));
+      await db.aiCandidates.add(candidate);
+    });
     return candidate;
   }
 
@@ -184,18 +226,23 @@ export class CandidateService {
     return db.aiCandidates.get(candidateId);
   }
 
-  async updateProjectSnapshot(candidateId: string, project: Project, telemetry: CandidateTelemetry = {}): Promise<AICandidate> {
-    const candidate = await this.requirePending(candidateId);
-    if (candidate.targetType !== 'outline' || candidate.projectId !== project.id) throw new Error('只能更新同一作品的规划候选');
+  async updateProjectSnapshot(candidateId: string, project: Project, telemetry: CandidateTelemetry = {}, reviewed?: AICandidate): Promise<AICandidate> {
+    const candidate = reviewed ?? await this.requirePending(candidateId);
+    if (isAppend(candidate.payload) || candidate.targetType !== 'outline' || candidate.projectId !== project.id) throw new Error('只能更新同一作品的规划候选');
     const payload = { kind: 'project_snapshot', project: await validateProjectSnapshot(project) } satisfies ProjectSnapshotPayload;
-    const current = await db.projects.get(project.id);
-    if (!current || current.aggregateHash !== candidate.baseProjectHash) {
-      await db.aiCandidates.update(candidate.id, { status: 'stale', updatedAt: now() });
-      throw new Error('作品已发生变化，规划候选已过期');
-    }
-    const updated = { ...candidate, payload, modelInfo: telemetry.modelInfo ?? candidate.modelInfo,
-      usage: telemetry.usage || telemetry.modelInfo ? sumUsage([candidate.usage, telemetry.usage]) : candidate.usage, updatedAt: now() };
-    await db.aiCandidates.put(updated);
+    const updated = await db.transaction('rw', db.projects, db.aiCandidates, async () => {
+      const latest = await this.requirePending(candidateId, candidate);
+      const current = await db.projects.get(project.id);
+      if (!current || current.aggregateHash !== latest.baseProjectHash) {
+        await db.aiCandidates.update(candidateId, { status: 'stale', updatedAt: now() });
+        return;
+      }
+      const next = { ...latest, payload, modelInfo: telemetry.modelInfo ?? latest.modelInfo,
+        usage: telemetry.usage || telemetry.modelInfo ? sumUsage([latest.usage, telemetry.usage]) : latest.usage, updatedAt: now() };
+      await db.aiCandidates.put(next);
+      return next;
+    });
+    if (!updated) throw new Error('作品已发生变化，规划候选已过期');
     return updated;
   }
 
@@ -207,17 +254,31 @@ export class CandidateService {
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  async reject(candidateId: string): Promise<void> {
-    const candidate = await this.requirePending(candidateId);
-    await db.aiCandidates.update(candidate.id, { status: 'rejected', updatedAt: now() });
+  async reject(candidateId: string, reviewed?: AICandidate): Promise<void> {
+    await db.transaction('rw', db.aiCandidates, async () => {
+      const candidate = await this.requirePending(candidateId, reviewed);
+      await db.aiCandidates.update(candidate.id, { status: 'rejected', updatedAt: now() });
+    });
   }
 
   async markInvalid(candidateId: string): Promise<void> {
     await db.aiCandidates.update(candidateId, { status: 'invalid', updatedAt: now() });
   }
 
-  async accept(candidateId: string): Promise<AICandidate> {
-    const candidate = await this.requirePending(candidateId);
+  async accept(candidateId: string, reviewed?: AICandidate): Promise<AICandidate> {
+    const candidate = await this.requirePending(candidateId, reviewed);
+    const project = await db.projects.get(candidate.projectId);
+    if (!project || project.deletedAt !== undefined) throw new Error('候选所属作品不存在');
+    assertCollaboration(project, candidateCollaborationIntent(candidate));
+    if (isAppend(candidate.payload)) {
+      const expectedAggregateHash = await projectService.getAggregateHash(candidate.projectId);
+      const latest = await projectService.loadView(candidate.projectId);
+      if (!latest || !expectedAggregateHash) throw new Error('目标作品不存在');
+      const threads = await db.plotThreads.where('projectId').equals(latest.id).toArray();
+      const next = appendToCurrent(latest,candidate,threads);
+      await projectService.saveAggregate(next,{expectedAggregateHash, acceptCandidateId:candidate.id, reviewedCandidate:candidate});
+      return (await this.get(candidate.id))!;
+    }
     if (candidate.targetType === 'edition') throw new Error('请在双语对照中逐项审核译稿');
     if (candidate.targetType === 'chapter') {
       if (!candidate.targetId) throw new Error('候选缺少目标章节');
@@ -278,6 +339,7 @@ export class CandidateService {
         await projectService.saveAggregate(candidate.payload.project, {
           expectedAggregateHash: candidate.baseProjectHash,
           acceptCandidateId: candidate.id,
+          reviewedCandidate: candidate,
         });
       } catch (error) {
         if (error instanceof StaleAggregateError) {
@@ -297,6 +359,9 @@ export class CandidateService {
         return (await this.get(candidate.id))!;
       }
       await db.transaction('rw', db.tables, async () => {
+        const currentProject = await db.projects.get(candidate.projectId);
+        if (!currentProject || currentProject.deletedAt !== undefined) throw new Error('候选所属作品不存在');
+        assertCollaboration(currentProject, candidateCollaborationIntent(candidate));
         const { proposals: resolvedProposals } = await resolveMemoryCandidateProposals(
           candidate.projectId,
           payload.proposals!.map(item => ({
@@ -338,6 +403,9 @@ export class CandidateService {
     const uniqueIds = [...new Set(candidateIds)];
     if (uniqueIds.length === 0) return { accepted: [], stale: [], failed: [] };
 
+    const project = await db.projects.get(projectId);
+    if (!project || project.deletedAt !== undefined) throw new Error('候选所属作品不存在');
+    assertCollaboration(project, 'batch');
     const records = await db.aiCandidates.bulkGet(uniqueIds);
     const validRecords: AICandidate[] = [];
     const invalidEntries: Array<{ candidateId: string; taskType?: string; reason: string }> = [];
@@ -363,7 +431,31 @@ export class CandidateService {
     const total = validRecords.length + invalidEntries.length;
     let completed = 0;
 
+    const projectView = await projectService.loadView(projectId);
     for (const record of validRecords) {
+      if (record.targetType === 'chapter' && projectView) {
+        const payload = record.payload as { content?: unknown } | undefined;
+        const candidateText = typeof payload?.content === 'string' ? payload.content : '';
+        const chapter = projectView.chapters.find(c => c.id === record.targetId);
+        const storyTime = chapter
+          ? { order: chapter.scenes[0]?.storyOrder ?? chapter.number, timelineId: chapter.scenes[0]?.timelineId ?? 'main' }
+          : undefined;
+        const hardConflicts = candidateText
+          ? checkTextVoices(projectView, candidateText, { chapterId: record.targetId, storyTime }).filter(item => item.severity === 'hard')
+          : [];
+        if (hardConflicts.length > 0) {
+          const first = hardConflicts[0];
+          failed.push({
+            candidateId: record.id,
+            taskType: record.taskType,
+            status: 'failed',
+            reason: `存在 ${hardConflicts.length} 处作者锁定的角色冲突（第 ${first.line} 行：${first.tip}），已阻止批量采纳，请逐条复核`,
+          });
+          completed += 1;
+          options?.onProgress?.({ completed, total, candidateId: record.id });
+          continue;
+        }
+      }
       try {
         accepted.push(await this.accept(record.id));
       } catch (error) {
@@ -394,10 +486,11 @@ export class CandidateService {
     return { accepted, stale, failed };
   }
 
-  private async requirePending(candidateId: string): Promise<AICandidate> {
+  private async requirePending(candidateId: string, reviewed?: AICandidate): Promise<AICandidate> {
     const candidate = await this.get(candidateId);
     if (!candidate) throw new Error('候选不存在');
     if (candidate.status !== 'pending') throw new Error(`候选当前状态为 ${candidate.status}，不能重复处理`);
+    if (reviewed && JSON.stringify(candidate) !== JSON.stringify(reviewed)) throw new Error('候选已变化，请重新审核');
     return candidate;
   }
 

@@ -1,3 +1,4 @@
+import { episodeAppendSchema, isAppend } from '../database/episode-schema';
 import type { Project } from '../types';
 import type {
   BackupPreview,
@@ -253,6 +254,10 @@ async function assertReferences(data: ProjectData): Promise<void> {
   });
   data.relationships.forEach(row => {
     requireReference(entities.has(row.fromEntityId) && entities.has(row.toEntityId), `关系 ${row.id} 的实体不存在。`);
+    if (row.provenance) {
+      requireReference(row.provenance.entityId === row.fromEntityId && people.has(row.fromEntityId),
+        `关系 ${row.id} 的备注来源必须是本作品中发起该关系的角色。`);
+    }
   });
   data.relationshipEvents.forEach(row => {
     requireReference(relationships.has(row.relationshipId), `关系事件 ${row.id} 的关系不存在。`);
@@ -294,6 +299,12 @@ async function assertReferences(data: ProjectData): Promise<void> {
     row.conflictingRecordIds.forEach(value => requireReference(knownRecordIds.has(value), `冲突 ${row.id} 的冲突记录不存在。`));
   });
   data.aiCandidates.forEach(row => {
+    if (isAppend(row.payload)) {
+      const payload = episodeAppendSchema.parse(row.payload);
+      requireReference(row.targetType === 'outline' && row.taskType === 'web_episode_outlines' && !!row.baseProjectHash
+        && !!row.targetId && (row.status !== 'pending' || (volumes.has(row.targetId)
+          && (!payload.tailChapterId || chapters.has(payload.tailChapterId)))), '续排候选目标或末话无效。');
+    }
     if (row.targetType === 'edition') {
       const { base, replacement, mode } = editionPayloadSchema.parse(row.payload);
       const { source, range } = base;
@@ -599,6 +610,7 @@ export class BackupService {
       entities: characterEntities,
     }));
     for (const c of data.aiCandidates) {
+      if (isAppend(c.payload) && c.status === 'pending') c.status = 'stale';
       if (c.targetType !== 'edition' || c.status !== 'pending') continue;
       if (c.baseProjectHash !== backup.project.project.aggregateHash) { c.status = 'stale'; continue; }
       const payload = editionPayloadSchema.parse(c.payload);

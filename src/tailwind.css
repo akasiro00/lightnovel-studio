@@ -1,3 +1,212 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body, #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  body {
+    background: #f6f3ee;
+    color: #1f1c19;
+    font-family: 'Noto Sans SC', 'Hiragino Sans', 'PingFang SC', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+@layer components {
+  /* 写作区专用衬线排版 */
+  .writing-area {
+    font-family: 'Noto Serif SC', 'Hiragino Mincho ProN', 'Yu Mincho', 'Songti SC', Georgia, serif;
+    font-size: 16px;
+    line-height: 2.25;
+    letter-spacing: 0.05em;
+    color: #1f1c19;
+    max-width: 68ch;
+  }
+  .writing-area::placeholder {
+    color: #a89d8e;
+    font-style: italic;
+  }
+  .writing-area p {
+    text-indent: 2em;
+    margin-bottom: 1.2em;
+  }
+
+  /* 悬浮和纸纸张卡片 */
+  .paper-sheet {
+    background: #fcfbf9;
+    border: 1px solid #e8e2d9;
+    border-radius: 14px;
+    box-shadow: 0 1px 2px rgba(23, 21, 19, 0.03), 0 10px 28px rgba(23, 21, 19, 0.05);
+  }
+
+  /* 文库本竖排标题 */
+  .bunko-vertical {
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+  }
+
+  /* 极细滚动条 */
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: #d7cfc4;
+    border-radius: 999px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb:hover {
+    background: #b9ae9e;
+  }
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  /* 淡入动画 */
+  @keyframes fadeUp {
+    from {
+      opacity: 0;
+      transform: translateY(5px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  .animate-fade-in {
+    animation: fadeUp 0.18s ease forwards;
+  }
+
+  /* 侧边栏导航激活态 */
+  .nav-item-active {
+    background: rgba(194, 59, 75, 0.10);
+    box-shadow: inset 3px 0 0 #c23b4b;
+  }
+
+  /* 表单基础 */
+  .field-label {
+    display: block;
+    font-size: 13px;
+    font-weight: 500;
+    color: #423d37;
+    margin-bottom: 6px;
+  }
+
+  .field-input {
+    width: 100%;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid #e8e2d9;
+    background: #fcfbf9;
+    font-size: 13px;
+    color: #1f1c19;
+    font-family: 'Noto Sans SC', 'Hiragino Sans', system-ui, sans-serif;
+    transition: border-color 0.15s, box-shadow 0.15s, background-color 0.15s;
+    outline: none;
+  }
+  .field-input:focus {
+    background: #ffffff;
+    border-color: #c23b4b;
+    box-shadow: 0 0 0 2px rgba(194, 59, 75, 0.12);
+  }
+  .field-input::placeholder {
+    color: #b5aba0;
+  }
+
+  /* 按钮基础 */
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 18px;
+    border-radius: 8px;
+    background: #c23b4b;
+    color: #fcfbf9;
+    font-size: 13px;
+    font-weight: 500;
+    border: none;
+    cursor: pointer;
+    box-shadow: 0 1px 2px rgba(165, 46, 61, 0.18);
+    transition: background-color 0.15s, transform 0.1s, box-shadow 0.15s;
+  }
+  .btn-primary:hover {
+    background: #a52e3d;
+  }
+  .btn-primary:active {
+    transform: scale(0.985);
+  }
+  .btn-primary:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none;
+    box-shadow: none;
+  }
+
+  .btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 7px 14px;
+    border-radius: 8px;
+    background: #fcfbf9;
+    color: #58524b;
+    font-size: 13px;
+    border: 1px solid #e8e2d9;
+    cursor: pointer;
+    transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+  }
+  .btn-ghost:hover {
+    border-color: #cfc6b9;
+    background: #f6f3ee;
+    color: #1f1c19;
+  }
+  .btn-ghost:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  /* 标签页 */
+  .tab-item {
+    padding: 6px 14px;
+    font-size: 13px;
+    color: #a39b90;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  .tab-item:hover {
+    color: #58524b;
+  }
+  .tab-item.active {
+    color: #c23b4b;
+    border-bottom-color: #c23b4b;
+    font-weight: 500;
+  }
+
+  /* 章节卡片 */
+  .chapter-card {
+    padding: 8px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background-color 0.12s, box-shadow 0.12s, border-color 0.12s;
+  }
+  .chapter-card:hover {
+    background: rgba(252, 251, 249, 0.72);
+  }
+  .chapter-card.selected {
+    background: #fcfbf9;
+    box-shadow: 0 1px 3px rgba(23, 21, 19, 0.06);
+  }
+}

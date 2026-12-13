@@ -6,12 +6,15 @@ import ts from 'typescript';
 // Run the real prompt/validation code while replacing the external AI call.
 async function loadGeneration(gen) {
   const source = await readFile(new URL('../src/generation.ts', import.meta.url), 'utf8');
+  const mode = await readFile(new URL('../src/utils/writing-mode.ts', import.meta.url), 'utf8');
+  const modeJs = ts.transpileModule(mode, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 } }).outputText;
   const js = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const key = 'hierarchy-generation-test-' + crypto.randomUUID();
   globalThis[key] = gen;
   const code = js.replace(/import \{ gen \} from ['"]\.\/llm['"];?/, `const gen = globalThis[${JSON.stringify(key)}];`)
+    .replace('./utils/writing-mode', 'data:text/javascript;base64,' + Buffer.from(modeJs).toString('base64'))
     .replace(/import .* from ['"]\.\/storage['"];?/, '');
   const module = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
   delete globalThis[key];

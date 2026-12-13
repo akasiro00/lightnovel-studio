@@ -1,4 +1,5 @@
 import { gen } from './llm';
+import { lengthDirective } from './utils/writing-mode';
 import { Project, Character, Chapter, WorldBuilding, Volume } from './types';
 import { newCharacter, newChapter } from './storage';
 import type { ContextPack, StoryTime } from './v2-types';
@@ -173,6 +174,8 @@ function tryParseWithRepair(candidate: string): { ok: true; value: unknown } | {
   }
 }
 
+class InvalidModelJSONError extends Error {}
+
 export function extractJSON(raw: string): unknown {
   const stripped = stripThinkingTags(raw);
   const cleaned = stripped.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -211,7 +214,7 @@ export function extractJSON(raw: string): unknown {
     }
   }
   const snippet = stripped.replace(/\s+/g, ' ').slice(0, 120);
-  throw new Error(`模型输出中没有有效 JSON${snippet ? `（原始片段：${snippet}）` : ''}`);
+  throw new InvalidModelJSONError(`模型输出中没有有效 JSON${snippet ? `（原始片段：${snippet}）` : ''}`);
 }
 
 async function genJSON(prompt: string, maxTokens = 8192): Promise<unknown> {
@@ -358,6 +361,7 @@ function volumePlanningContext(project: Project, current: Volume): {
 
 export async function generateStoryOutline(project: Project, plannerPrompt?: string): Promise<string> {
   if (project.writingMode === 'web') return generateWebStoryOutline(project, plannerPrompt);
+  plannerPrompt = [lengthDirective(project), plannerPrompt].filter(Boolean).join('\n');
   const isJa = project.lang === 'ja';
   const characters = project.characters.map(character =>
     `${character.name}（${character.role}）：${character.motivation}／${character.goal}／${character.arc}`
@@ -399,6 +403,7 @@ export async function generateVolumeOutline(
   project: Project, volume: Volume, plannerPrompt?: string,
 ): Promise<{ title: string; outline: string }> {
   if (project.writingMode === 'web') return generateWebVolumeOutline(project, volume, plannerPrompt);
+  plannerPrompt = [lengthDirective(project), plannerPrompt].filter(Boolean).join('\n');
   const storyOutline = requireStoryOutline(project);
   requireVolumeChapterCount(project, volume);
   const isJa = project.lang === 'ja';
@@ -488,6 +493,7 @@ export async function generateVolumeChapterOutlines(
       : (isJa ? '本巻は最終巻ではありません。最終章を含め、本巻では物語全体を完結させず、巻の段階的決着と次巻へのフックを作ってください。' : '本卷不是最终卷，即使生成本卷末章也不得完结整个故事，只能完成本卷阶段收束并留下下一卷钩子。');
     const numbers = requested.join(', ');
     const writtenProgress = buildWrittenProgressContext(project, isJa, volume.id);
+    const paceDirective = lengthDirective(project);
     const prompt = isJa
       ? `あなたはライトノベルのシリーズ構成編集者です。以下の階層計画に従い、第${volume.number}巻の章綱のうち、巻内章番号 ${numbers} の${requested.length}章だけを作成してください。
 
@@ -495,6 +501,7 @@ export async function generateVolumeChapterOutlines(
 【現在の巻】第${volume.number}巻「${volume.title || '未定'}」全${targetCount}章
 【現在の巻綱・全文】\n${volumeOutline}
 【他巻の計画・全文】\n${context.others}${writtenProgress}
+【分量・ペース方針】\n${paceDirective}
 【主要人物】\n${charList || '（未設定）'}
 【すでに確定した章綱（後の章を含む場合あり）】\n${established || '（なし）'}${writtenProgress}
 
@@ -507,6 +514,7 @@ JSON配列のみ出力（${requested.length}件）：[{"number":${requested[0]},
 【当前卷】第${volume.number}卷《${volume.title || '未定'}》，共${targetCount}章
 【当前卷卷纲全文】\n${volumeOutline}
 【其他卷计划全文】\n${context.others}${writtenProgress}
+【篇幅与节奏指引】\n${paceDirective}
 【主要角色】\n${charList || '（未设置）'}
 【已确定章节大纲（可能含后续手写章节）】\n${established || '（无）'}${writtenProgress}
 
@@ -567,6 +575,7 @@ export async function generateSingleChapterOutline(
   ).join('\n');
   const canEndStory = context.isFinal && localNumber === targetCount;
   const writtenProgress = buildWrittenProgressContext(project, isJa, volume.id);
+  const paceDirective = lengthDirective(project);
   const endingRule = canEndStory
     ? (isJa ? 'これは最終巻の最終章です。この章でのみ物語全体を完結させてください。' : '这是最终卷的最终章，只有本章可以完结整个故事。')
     : context.isFinal
@@ -579,6 +588,7 @@ export async function generateSingleChapterOutline(
 【現在の巻】第${volume.number}巻「${volume.title || '未定'}」全${targetCount}章
 【現在の巻綱・全文】\n${volumeOutline}
 【他巻の計画・全文】\n${context.others}${writtenProgress}
+【分量・ペース方針】\n${paceDirective}
 【対象】巻内第${localNumber}章（この一章のみ）
 【直近の確定済み前後章】\n${neighborContext || '（なし）'}
 
@@ -591,6 +601,7 @@ JSONオブジェクトのみ出力：{"title":"章タイトル","summary":"100�
 【当前卷】第${volume.number}卷《${volume.title || '未定'}》，共${targetCount}章
 【当前卷卷纲全文】\n${volumeOutline}
 【其他卷计划全文】\n${context.others}${writtenProgress}
+【篇幅与节奏指引】\n${paceDirective}
 【目标】卷内第${localNumber}章（仅此一章）
 【最近的已确定前后章节】\n${neighborContext || '（无）'}
 
@@ -1157,6 +1168,7 @@ export interface OpenPlotThreadHint {
 }
 
 export function buildWebStoryOutlinePrompt(project: Project, plannerPrompt?: string): string {
+  plannerPrompt = [lengthDirective(project), plannerPrompt].filter(Boolean).join('\n');
   const isJa = project.lang === 'ja';
   const finaleUnlocked = Boolean(project.webSerial?.finaleUnlocked);
   const characters = project.characters.map(character =>
@@ -1169,14 +1181,14 @@ export function buildWebStoryOutlinePrompt(project: Project, plannerPrompt?: str
   ).join('\n');
   const finaleRule = finaleUnlocked
     ? (isJa
-      ? '作者が「完結編」を解放済みです。最終編でのみ全体の回収と決着を設計してください。'
+      ? '作者が「完結編」を解放済みです。全体の回収と決着を設計できるのは最終編のみです。'
       : '作者已开启“完结篇”，允许在最终篇中规划全书核心伏笔回收与最终收尾。')
     : (isJa
-      ? 'これは継続連載中の Web 小説です。総話数を固定せず、物語全体を急いで完結させないでください。長期的な牽引力と次編へ広がる余白を残してください。'
-      : '这是持续连载的 Web 小说：不要预设总话数，不得急于安排全书大结局，应保持长期连载推进力与后续延展空间。');
+      ? 'これは継続連載中の Web 小説です。総話数を固定せず、物語全体を急いで完結させないでください。次話へつながる余白を残してください。'
+      : '这是持续连载的 Web 小说：不要预设总话数，不得急于安排全书大结局，给后续情节留出空间。');
 
   return isJa
-    ? `あなたは Web 小説（なろう系・カクヨム系）の連載構成編集者です。連載全体の長期方針となる「連載メインプロット」を日本語で作成してください。
+    ? `あなたは Web 小説（なろう系・カクヨム系）の連載構成編集者です。連載全体の方針となる「連載メインプロット」を日本語で作成してください。
 
 【作品】${project.title}（${project.genre}）
 【コンセプト】${project.summary}
@@ -1187,7 +1199,7 @@ export function buildWebStoryOutlinePrompt(project: Project, plannerPrompt?: str
 【編（アーク）構想】\n${volumeIntents || '（未設定。序盤〜中盤の段階的な編構成も提案すること）'}${writtenProgress}
 
 ${finaleRule}
-冒頭の強い掴み、主人公の長期目標と成長軸、読者が読み続けたくなる爽快ポイント・魅力、段階的な長編アークの展望、長期的な謎・伏線を明確に記述してください。JSONや前置きではなく、そのまま編集できる本文のみを出力してください。${formatExtraDirective(plannerPrompt, isJa, '【策划附加要求】', '【企画・構成追加指示】')}`
+冒頭の掴み、主人公の目標と成長、読者を惹きつける見せ場を明確にし、分量に合わせて対立の展開と伏線の回収時期を設計してください。JSONや前置きではなく、そのまま編集できる本文のみを出力してください。${formatExtraDirective(plannerPrompt, isJa, '【策划附加要求】', '【企画・構成追加指示】')}`
     : `你是专业 Web 连载轻小说策划编辑。请用中文撰写一份用于指导持续连载的「Web 连载主线大纲」。
 
 【作品】${project.title}（${project.genre}）
@@ -1199,7 +1211,7 @@ ${finaleRule}
 【分篇（Arc）构想】\n${volumeIntents || '（未设置，请同时规划前几篇的阶段任务与推进路线）'}${writtenProgress}
 
 ${finaleRule}
-请明确写出：开局抓人钩子、主角的长期核心驱动力与升级成长线、持续吸引读者的核心看点/爽点循环、各阶段大篇（Arc）的矛盾升级与交接，以及长线悬念与伏笔。不要输出 JSON 或前言，只输出可直接编辑的连载主线正文。${formatExtraDirective(plannerPrompt, isJa, '【策划附加要求】', '【企画・構成追加指示】')}`;
+请明确写出开局钩子、主角的核心驱动力与成长、吸引读者追更的看点，按篇幅安排冲突升级、转折和伏笔兑现的时机。不要输出 JSON 或前言，只输出可直接编辑的连载主线正文。${formatExtraDirective(plannerPrompt, isJa, '【策划附加要求】', '【企画・構成追加指示】')}`;
 }
 
 async function generateWebStoryOutline(project: Project, plannerPrompt?: string): Promise<string> {
@@ -1210,6 +1222,7 @@ async function generateWebStoryOutline(project: Project, plannerPrompt?: string)
 }
 
 export function buildWebVolumeOutlinePrompt(project: Project, volume: Volume, plannerPrompt?: string): string {
+  plannerPrompt = [lengthDirective(project), plannerPrompt].filter(Boolean).join('\n');
   const storyOutline = requireStoryOutline(project);
   requireVolumeChapterCount(project, volume);
   const isJa = project.lang === 'ja';
@@ -1219,7 +1232,7 @@ export function buildWebVolumeOutlinePrompt(project: Project, volume: Volume, pl
   const next = context.next ? `第${context.next.number}${isJa ? '編' : '篇'}《${context.next.title || '未定名'}》：${context.next.outline || '尚未规划'}` : (finaleUnlocked ? '（无，本篇为最终篇）' : '（后续连载待展开）');
   const canEndHere = finaleUnlocked && context.isFinal;
   const endingRule = canEndHere
-    ? (isJa ? '本編は完結編です。物語全体の最終対立と人物弧をここで完結させてください。' : '本篇已开启“完结篇”且为最后一篇，请在本篇收束全书最终冲突与角色弧。')
+    ? (isJa ? '作者が完結編を解放済みです。ここで決着を構想できますが、必須ではありません。' : '本篇已开启“完结篇”且为最后一篇，可在本篇规划全书收束，但不强制完结。')
     : (isJa ? '本編は継続連載中のアークです。物語全体を完結させず、この編の段階的な課題・見せ場を描いた上で、次の編へ自然に繋がる引き・新展開を残してください。' : '本篇是持续连载中的阶段篇：严禁完结整个故事，只需写清本篇阶段矛盾与爽点推进，并在篇末引出下一篇的新悬念。');
   const writtenProgress = buildWrittenProgressContext(project, isJa, volume.id);
 
@@ -1270,7 +1283,7 @@ export function buildNextEpisodeOutlinesPrompt(
   project: Project,
   arc: Volume,
   count: number,
-  openPlotThreads: OpenPlotThreadHint[] = [],
+  openPlotThreads: readonly OpenPlotThreadHint[] = [],
 ): { prompt: string; requested: number[]; existingCount: number } {
   const storyOutline = requireStoryOutline(project);
   const arcOutline = requireCurrentVolumeOutline(arc);
@@ -1284,12 +1297,9 @@ export function buildNextEpisodeOutlinesPrompt(
   const canEndStory = finaleUnlocked && context.isFinal;
 
   const recentEstablished = existingArcChapters
-    .filter(c => c.title.trim() && c.summary.trim())
+    .map((c, i) => c.title.trim() && c.summary.trim() ? `${i + 1}. ${c.title}：${c.summary}` : '')
+    .filter(Boolean)
     .slice(-5)
-    .map((c, idx, arr) => {
-      const localNum = existingArcChapters.length - arr.length + idx + 1;
-      return `${localNum}. ${c.title}：${c.summary}`;
-    })
     .join('\n');
 
   const charList = project.characters.map(character =>
@@ -1297,7 +1307,6 @@ export function buildNextEpisodeOutlinesPrompt(
   ).join('\n');
 
   const threadList = openPlotThreads.slice(0, 12).map(t => `- ${t.title}：${t.description}`).join('\n');
-  const writtenProgress = buildWrittenProgressContext(project, isJa, arc.id);
 
   const endingRule = canEndStory
     ? (isJa
@@ -1312,11 +1321,13 @@ export function buildNextEpisodeOutlinesPrompt(
     ? `あなたは Web 小説（なろう・カクヨム系）の連載構成担当です。総話数を事前に縛らず、次に執筆する第${arc.number}編の連続する ${actualCount} 話（編内話番号 ${numbers}）の話綱だけを作成してください。
 
 【連載メインプロット】\n${storyOutline}
+【世界観】${project.world.overview}
+【世界の制約】${project.world.constraints}
 【現在の編】第${arc.number}編「${arc.title || '未定'}」
 【現在の編綱】\n${arcOutline}
 【主要人物】\n${charList || '（未設定）'}
 【直近の確定済み話綱】\n${recentEstablished || '（なし・本編の書き出し）'}
-【未回収の伏線・懸案】\n${threadList || '（特になし）'}${writtenProgress}
+【未回収の伏線・懸案】\n${threadList || '（特になし）'}
 
 ${endingRule}
 各話はスマートフォンで読まれる Web 連載を前提に、1話ごとに明確な「導入のフック」「出来事の推進またはカタルシス（小見せ場）」「話末の引き」を含めてください。
@@ -1324,38 +1335,47 @@ JSON配列のみ出力（${actualCount}件）：[{"number":${requested[0]},"titl
     : `你是专业 Web 连载小说策划编辑。不要按传统文库“序章+起承转合+终章”强行收尾，请滚动规划第${arc.number}篇接下来的 ${actualCount} 话（篇内话号 ${numbers}）。
 
 【连载主线全文】\n${storyOutline}
+【世界观】${project.world.overview}
+【世界规则与限制】${project.world.constraints}
 【当前篇】第${arc.number}篇《${arc.title || '未定'}》
 【当前篇纲】\n${arcOutline}
 【主要角色】\n${charList || '（未设置）'}
 【本篇最近已规划话纲】\n${recentEstablished || '（无，为本篇开篇）'}
-【待回收伏笔/悬念清单】\n${threadList || '（暂无额外记录）'}${writtenProgress}
+【待回收伏笔/悬念清单】\n${threadList || '（暂无额外记录）'}
 
 ${endingRule}
 每话概要必须按 Web 连载节奏包含三要素：开头迅速切入事件、本话核心推进或爽点/看点、话末悬念（引き）。
 只输出JSON数组（共${actualCount}项）：[{"number":${requested[0]},"title":"本话标题","summary":"90-140字具体话纲"}]`;
 
-  return { prompt, requested, existingCount };
+  return { prompt: `${lengthDirective(project)}\n${prompt}`, requested, existingCount };
 }
 
 export async function generateNextEpisodeOutlines(
   project: Project,
   arc: Volume,
   count?: number,
-  openPlotThreads: OpenPlotThreadHint[] = [],
+  openPlotThreads: readonly OpenPlotThreadHint[] = [],
 ): Promise<ChapterOutline[]> {
   const actualCount = Math.max(1, Math.min(20, Math.trunc(count ?? project.webSerial?.rollingCount ?? 5)));
   const { prompt, requested } = buildNextEpisodeOutlinesPrompt(project, arc, actualCount, openPlotThreads);
+  const ja = project.lang === 'ja';
   let parsed: unknown;
   try {
     parsed = await genJSON(prompt, 8192);
-  } catch {
-    throw new Error(`第${arc.number}篇第${requested[0]}～${requested[requested.length - 1]}话大纲格式不正确，请重试`);
+  } catch (error) {
+    if (!(error instanceof InvalidModelJSONError)) throw error;
+    const range = requested.length === 1 ? requested[0] : `${requested[0]}～${requested.at(-1)}`;
+    throw new Error(ja ? `第${arc.number}編第${range}話の話綱の形式が正しくありません。再試行してください。`
+      : `第${arc.number}篇第${range}话大纲格式不正确，请重试`);
   }
   const list = unwrapArray(parsed, ['episodes', 'chapters', 'outlines', 'items', 'data']);
   if (!list || list.length !== requested.length || list.some(item => !item
     || typeof (item as Record<string, unknown>).title !== 'string' || !(item as { title: string }).title.trim()
     || typeof (item as Record<string, unknown>).summary !== 'string' || !(item as { summary: string }).summary.trim())) {
-    throw new Error(`第${arc.number}篇滚动话纲数量或内容不完整，请重试`);
+    throw new Error(ja ? `第${arc.number}編の話数または話綱の内容が不完全です。再試行してください。` : `第${arc.number}篇滚动话纲数量或内容不完整，请重试`);
+  }
+  if (list.some((item, i) => (item as { number?: unknown }).number !== requested[i])) {
+    throw new Error(ja ? '話番号が正しくありません。再試行してください。' : '话纲编号不正确，请重试');
   }
   return list.map((item, idx) => {
     const row = item as { title: string; summary: string };

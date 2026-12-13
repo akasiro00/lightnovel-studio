@@ -1,3 +1,4 @@
+import PublicationPreview from './PublicationPreview';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import { liveQuery } from 'dexie';
@@ -13,6 +14,7 @@ export default function PublicationPanel({ project }: { project: Project }) {
   const [scope, setScope] = useState('all');
   const [ids, select] = useState<string[]>([]);
   const [format, setFormat] = useState<'txt' | 'md' | 'epub'>('txt');
+  const [vertical, setVertical] = useState(false);
   const [editions, load] = useState<EditionRevision[]>();
   const [error, report] = useState('');
   const translated = options.language !== 'original';
@@ -48,8 +50,8 @@ export default function PublicationPanel({ project }: { project: Project }) {
       report('');
     } catch (e) { report(e instanceof Error ? e.message : '导出失败'); }
   }
-  return <div className="h-full overflow-auto bg-white text-sm text-stone-700 lg:flex">
-    <aside className="space-y-3 border-r border-stone-200 p-5 lg:w-80 lg:shrink-0 lg:overflow-auto">
+  return <div className="h-full overflow-auto bg-paper-100 text-sm text-stone-700 lg:flex">
+    <aside className="space-y-3 border-r border-paper-300 bg-paper-200/70 p-5 lg:w-80 lg:shrink-0 lg:overflow-auto scrollbar-thin">
       <label className="block">稿件<select className="field-input" value={options.language} onChange={e => set({ ...options, language: e.target.value as PublicationOptions['language'] })}>
         <option value="original">{project.lang === 'zh' ? label('中文原稿', '中国語原稿') : label('日文原稿', '日本語原稿')}</option>
         {project.lang === 'zh' && <><option value="ja">{label('日文修订', '日本語改訂稿')}</option><option value="both">{label('中日对照', '日中対訳')}</option></>}
@@ -65,18 +67,40 @@ export default function PublicationPanel({ project }: { project: Project }) {
       <label className="block">标签<input className="field-input" placeholder="用逗号分隔" value={options.tags} onChange={e => set({ ...options, tags: e.target.value })}/></label>
       <label className="block"><input type="checkbox" checked={options.toc} onChange={e => set({ ...options, toc: e.target.checked })}/> {label('卷首目录', '巻頭目次')}</label>
       {(translated || project.lang === 'ja') && <label className="block"><input type="checkbox" checked={options.indent} onChange={e => set({ ...options, indent: e.target.checked })}/> {label('日文段首缩进', '地の文の字下げ')}</label>}
+      <label className="block">{label('正文标记', '本文の記法')}<select className="field-input" value={options.markup ?? 'raw'} onChange={e => {
+        const markup = e.target.value as PublicationOptions['markup'];
+        if (markup === 'typeset') setFormat('epub');
+        set({ ...options, markup });
+      }}>
+        <option value="raw">{label('原标记（默认）', '原文のまま')}</option>
+        <option value="plain">{label('纯文字（去掉读音和旁点）', 'ルビ・傍点なし')}</option>
+        <option value="typeset">{label('排版预览与导出（EPUB）', '組版プレビュー・出力（EPUB）')}</option>
+      </select></label>
+      <p className="text-xs leading-5 text-stone-500">{label('仅识别单行标记', '一行内の記法のみ')}　｜星空《ほしぞら》 · 《《重点》》</p>
+      {options.markup === 'typeset' && <label className="block"><input type="checkbox" checked={vertical} onChange={e => setVertical(e.target.checked)}/> {label('纵排预览（不改变文件方向）', '縦書きで確認（表示のみ）')}</label>}
     </aside>
-    <main className="min-w-0 flex-1 lg:overflow-auto">
-      <div className="sticky top-0 flex flex-wrap items-center gap-3 border-b bg-white px-5 py-3">
-        <strong>稿件预览</strong><span className="text-xs text-stone-500">{book.chapters.length} 章 · {preview.replace(/\s/g, '').length.toLocaleString()} 字</span>
-        <select aria-label="文件格式" className="ml-auto rounded border p-2" value={format} onChange={e => setFormat(e.target.value as typeof format)}><option value="txt">TXT</option><option value="md">Markdown</option><option value="epub">EPUB 3</option></select>
+    <main className="min-w-0 flex-1 bg-paper-100 lg:overflow-auto scrollbar-thin">
+      <div className="sticky top-0 flex flex-wrap items-center gap-3 border-b border-paper-300 bg-paper-50 px-5 py-3">
+        <strong className="text-stone-900">稿件预览</strong><span className="text-xs text-stone-500 tabular-nums">{book.chapters.length} 章 · {preview.replace(/\s/g, '').length.toLocaleString()} 字</span>
+        <select aria-label="文件格式" className="field-input ml-auto py-1.5 px-2.5 text-xs" style={{ width: 'auto' }} value={format} onChange={e => {
+          if (e.target.value !== 'epub' && options.markup === 'typeset') set({ ...options, markup: 'raw' });
+          setFormat(e.target.value as typeof format);
+        }}><option value="txt">TXT</option><option value="md">Markdown</option><option value="epub">EPUB 3</option></select>
         <button className="btn-primary" disabled={waiting || !!book.errors.length} onClick={download}><Download size={15}/>导出作品</button>
       </div>
       {error && <p role="alert" className="p-4 text-rose-700">{error}</p>}
-      {waiting ? <p className="p-4">正在核对修订…</p> : <>
-        {!!(book.errors.length + book.warnings.length) && <div className="max-h-36 overflow-auto bg-amber-50 p-4 text-xs leading-6 text-amber-900">{[...book.errors, ...book.warnings].map((t, i) => <p key={i}>{t}</p>)}</div>}
-        <article className="mx-auto max-w-2xl whitespace-pre-wrap break-words p-8 font-serif text-base leading-loose">{preview}</article>
-      </>}
+      {waiting ? <p className="p-4">正在核对修订…</p> : <div className="p-4 sm:p-6">
+        {!!(book.errors.length + book.warnings.length) && <div className="mx-auto mb-4 max-w-2xl max-h-36 overflow-auto rounded-xl border border-ochre-200 bg-ochre-50 p-4 text-xs leading-6 text-ochre-700">{[...book.errors, ...book.warnings].map((t, i) => <p key={i}>{t}</p>)}</div>}
+        <p className="mx-auto mb-3 max-w-2xl text-xs text-stone-600">{format.toUpperCase()} · {scope === 'all' ? label('全书', '全巻') : scope === 'custom' ? label('指定章节', '選択した章') : project.volumes.find(v => v.id === scope)?.title} · {book.chapters.length} 章 · {options.markup === 'typeset' ? label('排版', '組版') : options.markup === 'plain' ? label('纯文字', 'テキスト') : label('原标记', '原文のまま')}</p>
+        {options.markup === 'typeset' ? <article className="paper-sheet mx-auto max-w-2xl space-y-5 p-6">
+          <h2 className="text-lg font-semibold">{book.title}</h2>
+          {[book.author, book.description, book.tags].filter(Boolean).map((value, i) => <p key={i} className="whitespace-pre-wrap break-words">{value}</p>)}
+          {book.chapters.map((chapter, i) => <section key={i}>
+            <h3 className="mb-3 font-medium">{[chapter.volume, chapter.heading].filter(Boolean).join(' · ')}</h3>
+            {chapter.parsed && <PublicationPreview parsed={chapter.parsed} vertical={vertical}/>}
+          </section>)}
+        </article> : <article className="paper-sheet mx-auto max-w-2xl whitespace-pre-wrap break-words p-8 font-serif text-base leading-loose text-stone-900">{preview}</article>}
+      </div>}
     </main>
   </div>;
 }

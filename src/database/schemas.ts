@@ -37,6 +37,7 @@ const planningSchema = z.object({
   foreshadowing: z.string(), targetLength: z.string(),
   targetChapterCount: z.number().int().nonnegative().optional(),
   writingMode: z.enum(['bunko', 'web']).optional(),
+  collaborationMode: z.enum(['editor', 'coauthor', 'smart']).optional(),
   chapterTargetLength: z.number().int().min(300).max(100000).optional(),
   webSerial: webSerialSchema.optional(),
 }).strict();
@@ -174,6 +175,7 @@ export const relationshipSchema = z.object({
   id, projectId: id, fromEntityId: id, toEntityId: id, relationType: z.string(),
   currentStage: z.string().optional(), strength: z.number().min(0).max(100).optional(),
   currentStatus: z.enum(['active', 'ended', 'unknown']), ...timestamps,
+  provenance: z.object({ kind: z.literal('author_note'), entityId: id }).strict().optional(),
 }).strict();
 
 export const relationshipEventSchema = z.object({

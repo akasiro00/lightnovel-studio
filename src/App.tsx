@@ -1,12 +1,36 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense } from 'react';
-import { Activity, BookDown } from 'lucide-react';
+import {
+  Activity,
+  ArrowLeft,
+  ArrowRight,
+  BookDown,
+  BookOpen,
+  BrainCircuit,
+  ChevronLeft,
+  ChevronRight,
+  Compass,
+  HardDrive,
+  KeyRound,
+  Languages,
+  NotebookPen,
+  PenLine,
+  Plus,
+  RefreshCw,
+  Save,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { ChatScope } from './database/chat-store';
 import { Project, SaveState, View } from './types';
+import type { CollaborationMode } from './types';
 import { attachProjectLifecycle, createProjectStore } from './store/project-store';
 import { hasConfiguredLLM, initLLM, loadLLMConfig, loadLLMRoutingConfig, subscribeLLMConfig, setGenerationScope } from './llm';
 import { AIActivityProvider, useAIActivity } from './components/AIActivity';
 import { PresetDisplayProvider } from './components/PresetDisplay';
-import { ProjectSessionProvider } from './store/ProjectStoreContext';
+import { flushSync } from 'react-dom';
+import { ProjectSessionProvider, type ProjectSession } from './store/ProjectStoreContext';
+import { OperationGate, type OperationState } from './store/operation-gate';
 import { projectService } from './services/project-service';
 import { versionService } from './services/version-service';
 import { backupService } from './services/backup-service';
@@ -15,15 +39,29 @@ import { inspectStorage, formatBytes, backupReminderDue, dismissBackupReminder, 
 import type { ProjectSummary } from './v2-types';
 import RecycleBin from './components/RecycleBin';
 import LegacyShelf from './components/LegacyShelf';
+import BunkoBookCover from './components/BunkoBookCover';
+import { CollaborationPicker } from './components/CollaborationPicker';
 import { candidateService } from './services/candidate-service';
+import { memoryService } from './services/memory-service';
 import { localStorageSync, type LocalSyncState } from './services/local-storage-sync';
-import { getGenreAccentColor, getGenreDisplayLabel } from './utils/genre-presets';
+
+async function syncDiskWithRepair() {
+  try {
+    await memoryService.repairMergedProposalReferences();
+  } catch (err) {
+    console.warn('repairMergedProposalReferences skipped', err);
+  }
+  return localStorageSync.syncAll();
+}
+import { getGenreDisplayLabel } from './utils/genre-presets';
 import { getWritingMode, unitLabels } from './utils/writing-mode';
+import { isBackgroundView } from './utils/workshop-guide';
 import type { ReverseAnalysisMergeMode } from './services/manuscript-analysis-service';
 
 const ChatPanel = React.lazy(() => import('./components/ChatPanel'));
 const PromptStudioPanel = React.lazy(() => import('./components/PromptStudioPanel'));
 const CreativeWorkshop = React.lazy(() => import('./components/CreativeWorkshop'));
+const ReferencePanel = React.lazy(() => import('./components/ReferencePanel'));
 const WorldPanel = React.lazy(() => import('./components/WorldPanel'));
 const CharacterPanel = React.lazy(() => import('./components/CharacterPanel'));
 const StoryOutlinePanel = React.lazy(() => import('./components/OutlinePanels').then(m => ({ default: m.StoryOutlinePanel })));
@@ -39,106 +77,326 @@ const CandidateReview = React.lazy(() => import('./components/CandidateReview'))
 const ContextDebugger = React.lazy(() => import('./components/ContextDebugger'));
 const SafetyPanel = React.lazy(() => import('./components/SafetyPanel'));
 const MidwayImportModal = React.lazy(() => import('./components/MidwayImportModal'));
+const OutlineImportModal = React.lazy(() => import('./components/OutlineImportModal'));
 const ApiKeyModal = React.lazy(() => import('./components/ApiKeyModal'));
 
-// ─── Icons (inline SVG to avoid library issues) ───────────────
+type NavGroupKey = 'planning' | 'writing' | 'edition' | 'memory' | 'studio';
 
-const Icon = {
-  zap: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>,
-  globe: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>,
-  users: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>,
-  book: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>,
-  pen: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>,
-  shield: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>,
-  key: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>,
-  save: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>,
-  back: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>,
-  plus: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>,
-  trash: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>,
-  book2: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>,
-  chat: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>,
-  sliders: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>,
-};
+interface NavGroupDef {
+  key: NavGroupKey;
+  label: string;
+  icon: React.ReactNode;
+  views: View[];
+}
 
-const NAV: { key: View; label: string; icon: React.ReactNode; sub?: string }[] = [
-  { key: 'workshop',   label: '创作引导', icon: Icon.zap,    sub: '从总纲到正文' },
-  { key: 'chat',       label: '创作讨论', icon: Icon.chat,   sub: '多轮讨论并应用' },
-  { key: 'world',      label: '世界观',      icon: Icon.globe  },
-  { key: 'characters', label: '角色',        icon: Icon.users  },
-  { key: 'story',      label: '故事总纲',    icon: Icon.book   },
-  { key: 'volumes',    label: '分卷与卷纲',  icon: Icon.book2  },
-  { key: 'plot',       label: '章节与章纲',  icon: Icon.book   },
-  { key: 'write',      label: '写作台',      icon: Icon.pen    },
-  { key: 'edition',    label: '双语对照',    icon: Icon.book, sub: '日文化与日文审稿' },
-  { key: 'revise',     label: '推敲',        icon: Icon.shield },
-  { key: 'health', label: '作品健康', icon: <Activity size={16}/>, sub: '衔接 · 伏笔 · AI 费用' },
-  { key: 'publish',    label: '作品导出',    icon: <BookDown size={16}/>, sub: 'TXT · Markdown · EPUB' },
-  { key: 'prompts',    label: '提示词与文风', icon: Icon.sliders, sub: '作家/审核/校验/Skill' },
-  { key: 'memory',     label: '记忆中心',    icon: Icon.users },
-  { key: 'candidates', label: '候选审核',    icon: Icon.shield },
-  { key: 'context',    label: '上下文调试',  icon: Icon.globe },
-  { key: 'settings',   label: '安全与设置',  icon: Icon.save },
+const NAV_GROUPS: NavGroupDef[] = [
+  { key: 'planning', label: '构思与规划', icon: <Compass size={18} strokeWidth={1.7} />, views: ['workshop', 'story', 'world', 'characters', 'volumes', 'plot', 'reference', 'chat'] },
+  { key: 'writing',  label: '写作与推敲', icon: <PenLine size={18} strokeWidth={1.7} />, views: ['write', 'revise'] },
+  { key: 'edition',  label: '双语对照',   icon: <Languages size={18} strokeWidth={1.7} />, views: ['edition'] },
+  { key: 'memory',   label: '记忆与健康', icon: <BrainCircuit size={18} strokeWidth={1.7} />, views: ['memory', 'candidates', 'health', 'context'] },
+  { key: 'studio',   label: '文风与出版', icon: <SlidersHorizontal size={18} strokeWidth={1.7} />, views: ['prompts', 'publish', 'settings'] },
 ];
 
-// ─── 项目卡片 ─────────────────────────────────────────────────
+const BASE_VIEW_LABELS: Record<View, { label: string; sub?: string }> = {
+  workshop:   { label: '创作引导',     sub: '从总纲到正文' },
+  reference:  { label: '资料与便签' },
+  chat:       { label: '创作讨论',     sub: '多轮讨论并应用' },
+  world:      { label: '世界观' },
+  characters: { label: '角色' },
+  story:      { label: '故事总纲' },
+  volumes:    { label: '分卷与卷纲' },
+  plot:       { label: '章节与章纲' },
+  write:      { label: '写作台' },
+  revise:     { label: '推敲' },
+  edition:    { label: '双语对照',     sub: '日文化与日文审稿' },
+  memory:     { label: '记忆中心' },
+  candidates: { label: '候选审核' },
+  health:     { label: '作品健康',     sub: '衔接 · 伏笔 · AI 费用' },
+  context:    { label: '上下文调试' },
+  prompts:    { label: '提示词与文风', sub: '作家/审核/校验/Skill' },
+  publish:    { label: '作品导出',     sub: 'TXT · Markdown · EPUB' },
+  settings:   { label: '安全与设置' },
+};
 
-function ProjectCard({ project, onOpen, onDelete, featured = false }: {
-  project: ProjectSummary; onOpen: () => void; onDelete: () => void; featured?: boolean;
+function BrandSeal({ size = 'md' }: { size?: 'sm' | 'md' }) {
+  const dim = size === 'sm' ? 'h-8 w-8 rounded-lg' : 'h-10 w-10 rounded-xl';
+  return (
+    <div
+      className={`${dim} flex shrink-0 items-center justify-center bg-rose-600 text-paper-50 shadow-sm`}
+      style={{ boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.18), 0 2px 6px rgba(194,59,75,0.28)' }}
+    >
+      <span className={`font-serif font-semibold leading-none ${size === 'sm' ? 'text-sm' : 'text-base'}`}>軽</span>
+    </div>
+  );
+}
+
+// ─── 首页主推精装作品卡片 ────────────────────────────────────
+
+const LAST_OPENED_PROJECT_KEY = 'ln_last_opened_project_id';
+
+function readLastOpenedProjectId(): string | undefined {
+  try {
+    return globalThis.localStorage?.getItem(LAST_OPENED_PROJECT_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveLastOpenedProjectId(projectId: string) {
+  try {
+    globalThis.localStorage?.setItem(LAST_OPENED_PROJECT_KEY, projectId);
+  } catch {
+    // 忽略受限存储环境
+  }
+}
+
+function FeaturedProjectCard({
+  project,
+  paletteIndex,
+  badgeText,
+  onOpen,
+  onDelete,
+}: {
+  project: ProjectSummary;
+  paletteIndex: number;
+  badgeText?: string;
+  onOpen: (initialView?: View) => void;
+  onDelete: () => void;
 }) {
-  const totalWords = project.wordCount;
-  const accentColor = getGenreAccentColor(project.genre);
+  const genreLabel = getGenreDisplayLabel(project.genre, project.lang);
+  const progress = project.chapterCount > 0 ? Math.min(100, Math.round((project.completedChapterCount / project.chapterCount) * 100)) : 0;
+  const isComplete = project.chapterCount > 0 && project.completedChapterCount === project.chapterCount;
+
+  return (
+    <article
+      onClick={() => onOpen('write')}
+      className="paper-sheet group relative cursor-pointer p-5 sm:p-6 transition-all duration-150 hover:border-paper-400"
+    >
+      <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+        <div className="flex justify-center sm:block">
+          <BunkoBookCover title={project.title} size="hero" paletteIndex={paletteIndex} subtitle={genreLabel} />
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="truncate font-serif text-xl font-semibold tracking-tight text-stone-900 group-hover:text-rose-700 transition-colors">
+                  《{project.title.trim() || '未命名作品'}》
+                </h3>
+                {badgeText && (
+                  <span className="rounded-full bg-rose-50 px-2.5 py-0.5 text-[11px] font-medium text-rose-700 border border-rose-200">
+                    {badgeText}
+                  </span>
+                )}
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                <span className={`rounded-full px-2.5 py-0.5 font-medium ${
+                  project.lang === 'ja' ? 'bg-aiiro-100 text-aiiro-700' : 'bg-celadon-100 text-celadon-700'
+                }`}>
+                  {project.lang === 'ja' ? '日本語' : '中文'}
+                </span>
+                <span className="rounded-full border border-paper-300 bg-paper-100 px-2.5 py-0.5 text-stone-600">
+                  {genreLabel}
+                </span>
+                {isComplete && (
+                  <span className="rounded-full bg-celadon-100 px-2.5 py-0.5 font-medium text-celadon-700">
+                    已完稿
+                  </span>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              title="移入回收站"
+              aria-label={`删除作品 ${project.title || '未命名作品'}`}
+              onClick={e => { e.stopPropagation(); onDelete(); }}
+              className="rounded-lg p-1.5 text-stone-300 opacity-0 transition-all hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 focus:opacity-100"
+            >
+              <Trash2 size={15} />
+            </button>
+          </div>
+
+          {project.summary && (
+            <p
+              className="mt-3 text-sm leading-relaxed text-stone-600"
+              style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}
+            >
+              {project.summary}
+            </p>
+          )}
+
+          {/* 进度与统计 */}
+          <div className="mt-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500 tabular-nums">
+              <span>
+                {project.volumeCount} 卷 · {project.chapterCount} 章 · <strong className="font-medium text-stone-800">{project.wordCount.toLocaleString()}</strong> 字
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded-full bg-celadon-50 px-2 py-0.5 text-[11px] text-celadon-700">
+                  <span className="h-1.5 w-1.5 rounded-full bg-celadon-600" />
+                  完稿 {project.completedChapterCount}/{project.chapterCount || 0} 章
+                </span>
+                <span className="text-[11px] text-stone-400">
+                  更新于 {new Date(project.updatedAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })}
+                </span>
+              </div>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-paper-200">
+              <div
+                className="h-full rounded-full bg-rose-600 transition-all duration-300"
+                style={{ width: `${progress}%` }}
+              />
+            </div>
+          </div>
+
+          {/* 快捷直达操作 */}
+          <div className="mt-4 flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); onOpen('write'); }}
+              className="btn-primary text-xs px-4 py-2"
+            >
+              继续写作 <ArrowRight size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); onOpen('edition'); }}
+              className="btn-ghost text-xs px-3 py-1.5"
+            >
+              <Languages size={13} /> {project.lang === 'ja' ? '日文审稿' : '双语对照'}
+            </button>
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); onOpen('publish'); }}
+              className="btn-ghost text-xs px-3 py-1.5"
+            >
+              <BookDown size={13} /> 作品导出
+            </button>
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); onOpen('health'); }}
+              className="btn-ghost text-xs px-3 py-1.5"
+            >
+              <Activity size={13} /> 作品健康
+            </button>
+          </div>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+// ─── 书架网格作品小卡 ─────────────────────────────────────────
+
+function BookshelfCard({
+  project,
+  index,
+  selected,
+  onSelect,
+  onOpen,
+  onDelete,
+}: {
+  project: ProjectSummary;
+  index: number;
+  selected: boolean;
+  onSelect: () => void;
+  onOpen: () => void;
+  onDelete: () => void;
+}) {
   const genreLabel = getGenreDisplayLabel(project.genre, project.lang);
   const isComplete = project.chapterCount > 0 && project.completedChapterCount === project.chapterCount;
 
   return (
-    <div onClick={onOpen} style={{ transition: 'all 0.15s ease', borderTop: `3px solid ${accentColor}` }}
-      className="bg-white rounded-2xl border border-stone-200 hover:border-stone-300 hover:shadow-panel cursor-pointer group overflow-hidden">
-      <div className="p-5">
-        <div className="flex items-start justify-between mb-2">
-          <div className="flex-1 min-w-0 pr-2">
-            <h3 style={{ fontSize: featured ? 18 : 15 }} className="font-semibold text-stone-900 group-hover:text-rose-700 transition-colors truncate">
-              {project.title.trim() || '未命名作品'}
-            </h3>
-            <div className="flex items-center gap-2 mt-1">
-              <span className="text-xs text-stone-400">{genreLabel}</span>
-              {project.lang === 'ja' && <span className="text-[10px] bg-stone-100 text-stone-500 px-1.5 py-0.5 rounded">日本語</span>}
-              {isComplete && <span className="text-[10px] bg-green-50 text-green-600 px-1.5 py-0.5 rounded font-medium">完稿</span>}
-            </div>
-          </div>
-          <button onClick={e => { e.stopPropagation(); onDelete(); }}
-            className="p-1 text-stone-200 hover:text-rose-400 opacity-0 group-hover:opacity-100 transition-all rounded-lg flex-shrink-0">
-            {Icon.trash}
+    <article
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      onClick={onSelect}
+      onDoubleClick={onOpen}
+      onKeyDown={e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+      className={`paper-sheet group w-[264px] shrink-0 snap-start flex cursor-pointer items-center gap-3.5 p-3.5 transition-all duration-150 ${
+        selected
+          ? 'border-rose-500 bg-rose-50/35 ring-2 ring-rose-500/20'
+          : 'hover:border-paper-400 hover:-translate-y-0.5'
+      }`}
+    >
+      <BunkoBookCover title={project.title} size="card" paletteIndex={index} subtitle={project.lang === 'ja' ? '日本語' : '中文'} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-start justify-between gap-1.5">
+          <h3 className={`truncate font-serif text-[14px] font-semibold transition-colors ${
+            selected ? 'text-rose-700' : 'text-stone-900 group-hover:text-rose-700'
+          }`}>
+            《{project.title.trim() || '未命名作品'}》
+          </h3>
+          <button
+            type="button"
+            title="移入回收站"
+            aria-label={`删除作品 ${project.title || '未命名作品'}`}
+            onClick={e => { e.stopPropagation(); onDelete(); }}
+            className="shrink-0 rounded p-1 text-stone-300 opacity-0 transition-all hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 focus:opacity-100"
+          >
+            <Trash2 size={13} />
           </button>
         </div>
-        {project.summary && (
-          <p className="text-sm text-stone-500 mb-3 leading-relaxed" style={{ display: '-webkit-box', WebkitLineClamp: featured ? 3 : 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
-            {project.summary}
-          </p>
-        )}
-        <div className="flex items-center gap-3 text-xs text-stone-400 pt-2 border-t border-stone-100">
-          <span>{project.characterCount} 角色</span>
-          <span>{project.volumeCount} 卷 · {project.chapterCount} 章</span>
-          <span style={{ color: totalWords > 0 ? '#78716c' : undefined, fontWeight: totalWords > 0 ? 500 : undefined }}>
-            {totalWords.toLocaleString()} 字
+
+        <p className="mt-1 truncate text-xs text-stone-500 tabular-nums">
+          {project.wordCount.toLocaleString()} 字
+        </p>
+
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+          {selected && (
+            <span className="rounded bg-rose-100 px-1.5 py-0.5 font-medium text-rose-700">
+              当前展示
+            </span>
+          )}
+          <span className={`rounded px-1.5 py-0.5 font-medium ${
+            project.lang === 'ja' ? 'bg-aiiro-50 text-aiiro-700' : 'bg-celadon-50 text-celadon-700'
+          }`}>
+            {project.lang === 'ja' ? '日本語' : '中文原创'}
           </span>
-          <span className="ml-auto">{new Date(project.updatedAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })}</span>
+          <span className="truncate max-w-[92px] rounded bg-paper-200 px-1.5 py-0.5 text-stone-600">
+            {genreLabel}
+          </span>
+          {isComplete && <span className="rounded bg-celadon-100 px-1.5 py-0.5 text-celadon-700 font-medium">完稿</span>}
+        </div>
+
+        <div className="mt-2.5 flex items-center justify-between text-[11px] text-stone-400 tabular-nums">
+          <span>{project.volumeCount} 卷 · {project.chapterCount} 章</span>
+          <span>{new Date(project.updatedAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })}</span>
         </div>
       </div>
-    </div>
+    </article>
   );
 }
 
 // ─── 主应用 ───────────────────────────────────────────────────
 
 function AppContent() {
-  const { busy: aiBusy } = useAIActivity();
+  const { busy: aiBusy, background, jobs, jobState, setProject: setActivityProject } = useAIActivity();
+  const memoryBusy = !!jobState.active;
+  const blockingAI = aiBusy && !memoryBusy;
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [featuredProjectId, setFeaturedProjectId] = useState<string | undefined>(() => readLastOpenedProjectId());
+  const shelfCarouselRef = useRef<HTMLDivElement | null>(null);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
+  React.useLayoutEffect(() => setActivityProject(activeProject ?? undefined), [setActivityProject, activeProject?.id, activeProject?.collaborationMode]);
   React.useLayoutEffect(() => {
     setGenerationScope(activeProject ? { projectId: activeProject.id, lang: activeProject.lang } : undefined);
     return () => setGenerationScope();
   }, [activeProject?.id, activeProject?.lang]);
   const [view, setView] = useState<View>('workshop');
+  const reading = isBackgroundView(view);
+  const [taskAway, setTaskAway] = useState(false);
+  useEffect(() => {
+    if (!reading) setTaskAway(false);
+    else if (background) setTaskAway(true);
+  }, [background, reading]);
   const [chatInitialScope, setChatInitialScope] = useState<ChatScope | undefined>(undefined);
   const [memoryEntry, setMemoryEntry] = useState<'entities' | 'proposals'>('entities');
   const [showApiModal, setShowApiModal] = useState(false);
@@ -146,42 +404,67 @@ function AppContent() {
     configured: hasConfiguredLLM(),
     count: loadLLMRoutingConfig().profiles.length,
   }));
-  const [store] = useState(() => {
+  const collaborationModeChange = useRef<{ expectedMode: CollaborationMode | undefined; nextMode: CollaborationMode | undefined } | undefined>(undefined);
+  const collaborationModeSave = useRef<{ expectedMode: CollaborationMode | undefined; nextMode: CollaborationMode | undefined } | undefined>(undefined);  const [store] = useState(() => {
     const checkpointContent = new Map<string, string>();
     return createProjectStore({
-    getAll: async () => {
-      const summaries = await projectService.listSummaries();
-      return (await Promise.all(summaries.map(p => projectService.loadView(p.id)))).filter((p): p is Project => !!p);
-    },
-    getById: id => projectService.loadView(id),
-    listSummaries: () => projectService.listSummaries(),
-    save: async project => {
-      const saved = await projectService.saveAggregate(project);
-      const checkpointIds = new Map<string, string>();
-      for (const chapter of project.chapters) {
-        if (checkpointContent.get(chapter.id) !== chapter.content) {
-          const versionId = await versionService.createAutoCheckpointIfNeeded(project.id, chapter.id);
-          if (versionId) checkpointIds.set(chapter.id, versionId);
-          checkpointContent.set(chapter.id, chapter.content);
+      getAll: async () => {
+        const summaries = await projectService.listSummaries();
+        return (await Promise.all(summaries.map(p => projectService.loadView(p.id)))).filter((p): p is Project => !!p);
+      },
+      getById: id => projectService.loadView(id),
+      listSummaries: () => projectService.listSummaries(),
+      save: async project => {
+        const authorization = collaborationModeChange.current?.nextMode === project.collaborationMode
+          ? collaborationModeChange.current : undefined;
+        if (authorization) collaborationModeSave.current = authorization;
+        let saved: Project;
+        try {
+          saved = await projectService.saveAggregate(project, authorization ? { collaborationModeChange: authorization } : undefined);
+          if (authorization) {
+            if (collaborationModeChange.current === authorization) collaborationModeChange.current = undefined;
+            else if (collaborationModeChange.current) {
+              collaborationModeChange.current = { ...collaborationModeChange.current, expectedMode: authorization.nextMode };
+            }
+          }
+        } catch (error) {
+          if (authorization && collaborationModeChange.current && collaborationModeChange.current !== authorization) {
+            collaborationModeChange.current = { ...collaborationModeChange.current, expectedMode: authorization.expectedMode };
+          }
+          throw error;
+        } finally {
+          if (collaborationModeSave.current === authorization) collaborationModeSave.current = undefined;
         }
-      }
-      localStorageSync.scheduleProjectSync(project.id);
-      return checkpointIds.size ? { ...saved, chapters: saved.chapters.map(chapter => (
-        checkpointIds.has(chapter.id) ? { ...chapter, currentVersionId: checkpointIds.get(chapter.id) } : chapter
-      )) } : saved;
-    },
-    delete: async id => { await projectService.softDelete(id); localStorageSync.scheduleProjectSync(id); },
-    getActiveId: () => localStorage.getItem('lns_v2_active'),
-    setActiveId: id => { if (id) localStorage.setItem('lns_v2_active', id); else localStorage.removeItem('lns_v2_active'); },
-  }, async (project, chapterId, reason, note) => {
-    return versionService.createSnapshot(project, chapterId, reason, note);
+        const checkpointIds = new Map<string, string>();
+        for (const chapter of project.chapters) {
+          if (checkpointContent.get(chapter.id) !== chapter.content) {
+            const versionId = await versionService.createAutoCheckpointIfNeeded(project.id, chapter.id);
+            if (versionId) checkpointIds.set(chapter.id, versionId);
+            checkpointContent.set(chapter.id, chapter.content);
+          }
+        }
+        localStorageSync.scheduleProjectSync(project.id);
+        return checkpointIds.size ? { ...saved, chapters: saved.chapters.map(chapter => (
+          checkpointIds.has(chapter.id) ? { ...chapter, currentVersionId: checkpointIds.get(chapter.id) } : chapter
+        )) } : saved;
+      },
+      delete: async id => { await projectService.softDelete(id); localStorageSync.scheduleProjectSync(id); },
+      getActiveId: () => localStorage.getItem('lns_v2_active'),
+      setActiveId: id => { if (id) localStorage.setItem('lns_v2_active', id); else localStorage.removeItem('lns_v2_active'); },
+    }, async (project, chapterId, reason, note) => {
+      return versionService.createSnapshot(project, chapterId, reason, note);
     });
   });
   const [saveState, setSaveState] = useState<SaveState>(store.saveStatus);
   const [actionError, setActionError] = useState('');
   const [ready, setReady] = useState(false);
-  const [operationPending, setOperationPending] = useState(false);
-  const operationLock = useRef(false);
+  const [operation, setOperation] = useState<OperationState>('idle');
+  const operationPending = operation !== 'idle';
+  const [gate] = useState(() => new OperationGate(state => {
+    // Apply readOnly before a background save can transition into reload.
+    if (state === 'background') flushSync(() => setOperation(state));
+    else setOperation(state);
+  }));
   const startup = useRef<Promise<ProjectSummary[]> | null>(null);
   const [health, setHealth] = useState<StorageHealth>();
   const [dbUnavailable, setDbUnavailable] = useState(false);
@@ -193,6 +476,20 @@ function AppContent() {
   const [localSync, setLocalSync] = useState<LocalSyncState>(() => localStorageSync.getState());
   const [pendingCandidates, setPendingCandidates] = useState(0);
   const [writingInitialChapterId, setWritingInitialChapterId] = useState<string | undefined>(undefined);
+  const [initialCandidateId, setInitialCandidateId] = useState<string>();
+  useEffect(() => { if (view !== 'candidates') setInitialCandidateId(undefined); }, [view]);
+  const availableView = (next: string) => !memoryBusy || next === 'write' || isBackgroundView(next as View);
+  const navigatePanel = (next: string, targetId?: string) => {
+    if (!availableView(next)) {
+      setActionError('请等待后台任务完成，或取消任务后再打开此页面。');
+      return;
+    }
+    if (next !== view) gate.endComposition();
+    if (next === 'write') setWritingInitialChapterId(targetId);
+    if (next === 'candidates') setInitialCandidateId(targetId);
+    setView(next as View);
+  };
+  const [outlineModalOpen, setOutlineModalOpen] = useState(false);
   const [midwayModal, setMidwayModal] = useState<{
     open: boolean;
     initialTab?: 'import' | 'analyze_existing';
@@ -215,7 +512,7 @@ function AppContent() {
 
   useEffect(() => {
     void refreshPendingCandidates();
-  }, [refreshPendingCandidates, activeProject?.updatedAt, view]);
+  }, [refreshPendingCandidates, activeProject?.updatedAt, view, aiBusy]);
 
   useEffect(() => {
     if (!activeProject?.id || typeof BroadcastChannel === 'undefined') return;
@@ -247,7 +544,7 @@ function AppContent() {
       setHealth(report);
       await migrationService.initializeDatabase();
       await projectService.initialize();
-      try { await localStorageSync.syncAll(); } catch { /* 启动同步失败不阻断书架打开，状态栏会提示 */ }
+      try { await syncDiskWithRepair(); } catch { /* 启动同步失败不阻断书架打开，状态栏会提示 */ }
       const all = await store.listSummaries();
       const activeId = store.getActiveId();
       if (activeId && all.some(p => p.id === activeId)) await store.load(activeId);
@@ -280,34 +577,74 @@ function AppContent() {
   }, []);
 
   const runAction = async (action: () => Promise<void>) => {
-    if (operationLock.current) return;
-    operationLock.current = true;
-    setOperationPending(true);
     setActionError('');
     try {
-      await action();
-      const summaries = await store.listSummaries();
-      setProjects(summaries);
-      setBackupReminder(backupReminderDue(summaries));
-      setShelfRefresh(value => value + 1);
+      await gate.run(async () => {
+        await action();
+        const summaries = await store.listSummaries();
+        setProjects(summaries);
+        setBackupReminder(backupReminderDue(summaries));
+        setShelfRefresh(value => value + 1);
+      });
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '作品操作失败，请重试。');
-    } finally { operationLock.current = false; setOperationPending(false); }
+    }
   };
 
   const handleChange = useCallback((updated: Project) => {
-    try { store.update(updated); }
-    catch (error) { setActionError(error instanceof Error ? error.message : '无法更新作品。'); }
-  }, [store]);
+    if (background) {
+      const current = store.getCurrent();
+      if (!current || current.id !== updated.id) return;
+      const { collaborationMode: currentMode, ...currentContent } = current;
+      const { collaborationMode: nextMode, ...updatedContent } = updated;
+      if (currentMode === nextMode || JSON.stringify(currentContent) !== JSON.stringify(updatedContent)) {
+        setActionError('整书规划期间仅可调整协作方式。');
+        return;
+      }
+      setActivityProject(updated);
+      try {
+        store.update(updated);
+        if (current.collaborationMode !== updated.collaborationMode) {
+          const inFlight = collaborationModeSave.current;
+          const pending = collaborationModeChange.current;
+          collaborationModeChange.current = {
+            expectedMode: inFlight?.nextMode ?? pending?.expectedMode ?? current.collaborationMode,
+            nextMode: updated.collaborationMode,
+          };
+        }
+      } catch (error) { setActionError(error instanceof Error ? error.message : '无法更新协作方式。'); }
+      return;
+    }
+    setActivityProject(updated);
+    try {
+      const previous = store.getCurrent();
+      store.update(updated);
+      if (previous && previous.collaborationMode !== updated.collaborationMode) {
+        const inFlight = collaborationModeSave.current;
+        const pending = collaborationModeChange.current;
+        collaborationModeChange.current = {
+          expectedMode: inFlight?.nextMode ?? pending?.expectedMode ?? previous.collaborationMode,
+          nextMode: updated.collaborationMode,
+        };
+      }
+    } catch (error) { setActionError(error instanceof Error ? error.message : '无法更新作品。'); }
+  }, [store, background, setActivityProject]);
 
-  const openProject = (p: { id: string }) => runAction(async () => {
+  const openProject = (p: { id: string }, initialView: View = 'workshop') => runAction(async () => {
+    saveLastOpenedProjectId(p.id);
+    setFeaturedProjectId(p.id);
     await store.load(p.id);
-    setView('workshop');
+    setView(initialView);
   });
 
   const createProject = () => runAction(async () => {
     setView('workshop');
     await store.create();
+    const createdId = store.getCurrent()?.id;
+    if (createdId) {
+      saveLastOpenedProjectId(createdId);
+      setFeaturedProjectId(createdId);
+    }
   });
 
   const deleteProject = (id: string) => {
@@ -315,7 +652,12 @@ function AppContent() {
     void runAction(() => store.remove(id));
   };
 
-  const closeProject = () => runAction(() => store.close());
+  const closeProject = () => {
+    if (memoryBusy && !window.confirm('当前作品仍有后台任务在运行或排队，返回书架将取消尚未提交的任务。是否确认取消并返回？')) {
+      return;
+    }
+    void runAction(() => store.close());
+  };
   const refreshShelf = async () => {
     const all = await store.listSummaries();
     setProjects(all); setBackupReminder(backupReminderDue(all));
@@ -333,40 +675,38 @@ function AppContent() {
     if (!backup.warnings?.length) markBackup(project.id);
     if (backup.warnings?.length) setActionError(backup.warnings.join('；'));
   });
-  const session = useMemo(() => ({
+  const session = useMemo<ProjectSession>(() => ({
     saveNow: store.saveNow, reload: store.reload, getCurrent: store.getCurrent,
     onError: (error: unknown) => setActionError(error instanceof Error ? error.message : '操作失败。'),
-    runExclusive: async <T,>(action: () => Promise<T>, options?: { alreadySyncing?: boolean }): Promise<T> => {
-      if (operationLock.current) throw new Error('正在保存作品，请稍候再操作。');
-      operationLock.current = true; setOperationPending(true);
-      try {
-        const result = await action();
-        const currentId = store.getCurrent()?.id;
-        if (currentId && !options?.alreadySyncing) localStorageSync.scheduleProjectSync(currentId);
-        return result;
+    runExclusive: (action, options) => gate.run(async () => {
+      if (!options?.waitForIdle && jobs.snapshot().active) {
+        throw new Error('请等待后台任务完成或取消任务后再操作。');
       }
-      finally { operationLock.current = false; setOperationPending(false); }
-    },
-  }), [store]);
+      const result = await action();
+      const currentId = store.getCurrent()?.id;
+      if (currentId && !options?.alreadySyncing) localStorageSync.scheduleProjectSync(currentId);
+      return result;
+    }, options),
+  }), [store, gate, jobs]);
   const lastSaved = saveState.lastSavedAt === undefined ? '尚无成功保存记录'
     : `最后成功保存于 ${new Date(saveState.lastSavedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`;
   const saveLabel = { clean: '已载入', dirty: '有未保存修改', saving: '保存中…', saved: '已保存', error: '保存失败，点击重试' }[saveState.status];
   const storageFeedback = (saveState.status === 'error' || actionError) && (
-    <div role="alert" style={{ padding: '12px 24px', background: '#fff1f2', borderBottom: '1px solid #fecdd3', color: '#9f1239', fontSize: 13, flexShrink: 0 }}>
+    <div role="alert" className="shrink-0 border-b border-rose-200 bg-rose-50 px-6 py-3 text-xs text-rose-900">
       <p>{saveState.status === 'error' ? `保存失败：${saveState.errorMessage}` : actionError}</p>
-      {saveState.status === 'error' && <p style={{ marginTop: 4 }}>{lastSaved}。当前修改尚未落盘，请勿关闭或刷新页面。</p>}
-      <div style={{ display: 'flex', gap: 12, marginTop: 8 }}>
-        {saveState.status === 'error' && <button className="btn-ghost text-sm" disabled={operationPending} onClick={() => runAction(() => store.saveNow())}>重试保存</button>}
-        {activeProject && <button className="btn-ghost text-sm" disabled={operationPending} onClick={exportCurrent}>立即导出备份</button>}
-        {!activeProject && <button className="btn-ghost text-sm" disabled={operationPending} onClick={() => dbUnavailable ? retryDatabase() : runAction(refreshShelf)}>{dbUnavailable ? '重试数据库升级' : '重新读取书架'}</button>}
-        {dbUnavailable && <button className="btn-ghost text-sm" onClick={() => setShowSafety(true)}>从备份恢复</button>}
-        {saveState.status !== 'error' && <button className="btn-ghost text-sm" onClick={() => setActionError('')}>关闭提示</button>}
+      {saveState.status === 'error' && <p className="mt-1">{lastSaved}。当前修改尚未落盘，请勿关闭或刷新页面。</p>}
+      <div className="mt-2 flex flex-wrap gap-2">
+        {saveState.status === 'error' && <button className="btn-ghost text-xs py-1 px-2.5" disabled={operationPending || blockingAI} onClick={() => runAction(() => store.saveNow())}>重试保存</button>}
+        {activeProject && <button className="btn-ghost text-xs py-1 px-2.5" disabled={operationPending || blockingAI} onClick={exportCurrent}>立即导出备份</button>}
+        {!activeProject && <button className="btn-ghost text-xs py-1 px-2.5" disabled={operationPending} onClick={() => dbUnavailable ? retryDatabase() : runAction(refreshShelf)}>{dbUnavailable ? '重试数据库升级' : '重新读取书架'}</button>}
+        {dbUnavailable && <button className="btn-ghost text-xs py-1 px-2.5" onClick={() => setShowSafety(true)}>从备份恢复</button>}
+        {saveState.status !== 'error' && <button className="btn-ghost text-xs py-1 px-2.5" onClick={() => setActionError('')}>关闭提示</button>}
       </div>
     </div>
   );
 
   const midwayModalNode = midwayModal.open ? (
-    <Suspense fallback={<div role="status" className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center text-white text-sm">正在载入导入向导…</div>}>
+    <Suspense fallback={<div role="status" className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 text-sm text-white">正在载入导入向导…</div>}>
       <MidwayImportModal
         mode={activeProject ? 'existing_project' : 'new_project'}
         project={activeProject ?? undefined}
@@ -399,289 +739,624 @@ function AppContent() {
     </Suspense>
   ) : null;
 
-  // ── 首页：书架 ──────────────────────────────────────────────
+  const outlineModalNode = outlineModalOpen ? (
+    <Suspense fallback={<div role="status" className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 text-sm text-white">正在载入大纲导入向导…</div>}>
+      <OutlineImportModal
+        mode={activeProject ? 'existing_project' : 'new_project'}
+        project={activeProject ?? undefined}
+        onClose={() => setOutlineModalOpen(false)}
+        onProjectCreated={async projectId => {
+          await store.load(projectId);
+          await refreshShelf();
+          setView('workshop');
+        }}
+        onNavigate={nextView => setView(nextView)}
+      />
+    </Suspense>
+  ) : null;
+
+  // ── 首页：书架与工作室总览 ────────────────────────────────────
 
   if (!activeProject) {
+    const totalShelfWords = projects.reduce((s, p) => s + p.wordCount, 0);
+    const completedCount = projects.filter(p => p.chapterCount > 0 && p.completedChapterCount === p.chapterCount).length;
+
     return (
-      <ProjectSessionProvider value={session}><div className="h-full overflow-y-auto bg-paper-100" style={{ background: 'linear-gradient(160deg, #f9f7f4 0%, #f3ede5 100%)' }}>
-        <div className="max-w-3xl mx-auto px-6 py-14">
-          {/* 页头 */}
-          <div className="flex items-center justify-between mb-12">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl flex items-center justify-center text-white"
-                style={{ background: 'linear-gradient(135deg, #e11d5a, #be1249)' }}>
-                {Icon.book2}
-              </div>
-              <div>
-                <h1 className="text-lg font-semibold text-stone-900 leading-none">轻小说创作台</h1>
-                <p className="text-xs text-stone-400 mt-0.5 font-mono tracking-wide">Light Novel Studio</p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2"><button className="btn-ghost text-[13px]" disabled={!ready} onClick={() => setShowSafety(true)}>备份与设置</button><button onClick={() => setShowApiModal(true)}
-              className="btn-ghost text-[13px] gap-2">
-              {Icon.key} AI 接口配置{llmMeta.count > 0 ? ` · ${llmMeta.count}` : ''}
-            </button></div>
-          </div>
-
-          {storageFeedback}
-          {!ready && <p role="status" className="text-sm text-stone-500 mb-5">正在读取作品…</p>}
-          {health?.showPersistenceNotice && <div role="status" className="bg-amber-50 text-amber-800 p-3 rounded-xl mb-5 text-sm">浏览器尚未授予持久存储许可，请定期下载完整备份。<button className="ml-3 underline" onClick={() => setHealth({ ...health, showPersistenceNotice: false })}>知道了</button></div>}
-          {backupReminder && <div className="bg-amber-50 text-amber-800 p-3 rounded-xl mb-5 text-sm">有超过一万字的作品七天未备份。<button className="ml-3 underline" onClick={() => setShowSafety(true)}>现在备份</button><button className="ml-3 underline" onClick={() => { dismissBackupReminder(); setBackupReminder(false); }}>七天后提醒</button></div>}
-          <div className="flex justify-between items-center text-xs text-stone-400 mb-5"><span>存储 {formatBytes(health?.usage)} / {formatBytes(health?.quota)}</span><button className="btn-ghost text-xs" disabled={!ready || dbUnavailable} onClick={() => setShowTrash(!showTrash)}>回收站</button></div>
-          {showTrash && <RecycleBin onChange={async () => { await refreshShelf(); const items = await store.listSummaries(); items.forEach(item => localStorageSync.scheduleProjectSync(item.id)); }} />}
-
-          {/* 书架 */}
-          <div inert={!ready || operationPending || dbUnavailable} className="flex items-center gap-2 mb-5">
-            <h2 className="text-sm font-medium text-stone-500 mr-auto">我的作品</h2>
-            <button onClick={() => setMidwayModal({ open: true, initialStep: 'source' })} className="btn-ghost text-[13px]">
-              导入已有小说
-            </button>
-            <button onClick={createProject} className="btn-primary text-[13px]">
-              {Icon.plus} 新建作品
-            </button>
-          </div>
-
-          {/* 字数统计 */}
-          {projects.length > 0 && (
-            <div className="flex items-center gap-6 mb-5 text-sm text-stone-400 font-mono">
-              <span>{projects.length} 部作品</span>
-              <span>{projects.reduce((s, p) => s + p.wordCount, 0).toLocaleString()} 字</span>
-              <span>{projects.filter(p => p.chapterCount > 0 && p.completedChapterCount === p.chapterCount).length} 部完稿</span>
-            </div>
-          )}
-
-          <div inert={!ready || operationPending || dbUnavailable}>
-          {projects.length === 0 ? (
-            <div className="text-center py-24 text-stone-300">
-              <div className="w-16 h-16 rounded-3xl border-2 border-dashed border-stone-200 flex items-center justify-center mx-auto mb-4">
-                {Icon.pen}
-              </div>
-              <p className="text-sm text-stone-400 mb-4">{actionError ? '作品尚未载入，请先重试读取' : '还没有作品，从这里开始你的创作'}</p>
-              <button onClick={createProject} className="btn-ghost text-sm">新建第一部作品</button>
-            </div>
-          ) : (
-            <div>
-              {/* 首部作品：大卡 */}
-              {projects[0] && (
-                <div className="mb-4">
-                  <ProjectCard project={projects[0]} onOpen={() => openProject(projects[0])} onDelete={() => deleteProject(projects[0].id)} featured={true} />
+      <ProjectSessionProvider value={session}>
+        <div className="h-full overflow-y-auto bg-paper-100 scrollbar-thin">
+          {/* 顶部导航条 */}
+          <header className="sticky top-0 z-10 border-b border-paper-300 bg-paper-50/95 backdrop-blur-sm">
+            <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-6 py-3.5">
+              <div className="flex items-center gap-3">
+                <BrandSeal />
+                <div>
+                  <h1 className="text-base font-semibold leading-none tracking-tight text-stone-900">轻小说创作台</h1>
+                  <p className="mt-1 font-mono text-[11px] tracking-wide text-stone-400">Light Novel Studio · 文库编辑部</p>
                 </div>
-              )}
-              {/* 其余：3列小卡 */}
-              {projects.length > 1 && (
-                <div className="grid grid-cols-3 gap-3">
-                  {projects.slice(1).map(p => (
-                    <ProjectCard key={p.id} project={p} onOpen={() => openProject(p)} onDelete={() => deleteProject(p.id)} />
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          </div>
-          <div inert={!ready || dbUnavailable || operationPending}><LegacyShelf refreshKey={shelfRefresh} onConverted={async id => { await refreshShelf(); await openProject({ id }); }} /></div>
-          <div className="mt-8 pt-4 border-t border-stone-200/70 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-400">
-            {localSync.available ? (
-              <>
-                <span className="truncate">
-                  {localSync.status === 'syncing'
-                    ? '本地文件夹自动存储：正在同步…'
-                    : localSync.status === 'error'
-                      ? `本地文件夹同步异常：${localSync.errorMessage || '请重试'}`
-                      : `本地文件夹自动存储：${localSync.dataDir || 'local-data'} · 已同步 ${localSync.diskProjectCount} 部${localSync.lastSyncedAt ? `（${new Date(localSync.lastSyncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}）` : ''}`}
-                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {localSync.available && (
+                  <button
+                    type="button"
+                    disabled={!ready || localSync.status === 'syncing'}
+                    onClick={() => void syncDiskWithRepair().then(refreshShelf)}
+                    title={localSync.dataDir ? `本地目录：${localSync.dataDir}` : '点击立即双向同步'}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors ${
+                      localSync.status === 'error'
+                        ? 'border-rose-200 bg-rose-50 text-rose-700'
+                        : 'border-celadon-200 bg-celadon-50 text-celadon-700 hover:bg-celadon-100'
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${
+                      localSync.status === 'error' ? 'bg-rose-600' : localSync.status === 'syncing' ? 'bg-ochre-600 animate-pulse' : 'bg-celadon-600'
+                    }`} />
+                    {localSync.status === 'syncing' ? '同步中' : localSync.status === 'error' ? '同步异常' : '本地已同步'}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  disabled={!ready || localSync.status === 'syncing'}
-                  onClick={() => void localStorageSync.syncAll().then(refreshShelf)}
-                  className="text-stone-500 hover:text-stone-700 underline disabled:opacity-50"
+                  onClick={() => setShowApiModal(true)}
+                  className="btn-ghost rounded-full px-3 py-1.5 text-xs"
                 >
-                  {localSync.status === 'error' ? '重试同步' : '立即同步'}
+                  <KeyRound size={13} />
+                  AI 接口{llmMeta.count > 0 ? ` · ${llmMeta.count}` : ''}
                 </button>
-              </>
-            ) : localSync.status === 'unavailable' ? (
-              <span>纯浏览器存储模式（未检测到本地开发服务，不写入本地文件夹）</span>
-            ) : null}
+
+                <button
+                  type="button"
+                  disabled={!ready}
+                  onClick={() => setShowSafety(true)}
+                  className="btn-ghost rounded-full px-3 py-1.5 text-xs"
+                >
+                  <HardDrive size={13} /> 备份与设置
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!ready || operationPending || dbUnavailable}
+                  onClick={() => setOutlineModalOpen(true)}
+                  className="btn-ghost px-3.5 py-1.5 text-xs"
+                >
+                  导入大纲
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!ready || operationPending || dbUnavailable}
+                  onClick={() => setMidwayModal({ open: true, initialStep: 'source' })}
+                  className="btn-ghost px-3.5 py-1.5 text-xs"
+                >
+                  导入已有小说
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!ready || operationPending || dbUnavailable}
+                  onClick={createProject}
+                  className="btn-primary px-4 py-1.5 text-xs"
+                >
+                  <Plus size={14} /> 新建作品
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <div className="mx-auto max-w-5xl px-6 py-8">
+            {storageFeedback}
+            {!ready && <p role="status" className="mb-4 text-sm text-stone-500">正在读取作品…</p>}
+            {health?.showPersistenceNotice && (
+              <div role="status" className="mb-4 rounded-xl border border-ochre-200 bg-ochre-50 px-4 py-3 text-xs text-ochre-700">
+                浏览器尚未授予持久存储许可，请定期下载完整备份。
+                <button className="ml-3 underline" onClick={() => setHealth({ ...health, showPersistenceNotice: false })}>知道了</button>
+              </div>
+            )}
+            {backupReminder && (
+              <div className="mb-4 rounded-xl border border-ochre-200 bg-ochre-50 px-4 py-3 text-xs text-ochre-700">
+                有超过一万字的作品七天未备份。
+                <button className="ml-3 underline" onClick={() => setShowSafety(true)}>现在备份</button>
+                <button className="ml-3 underline" onClick={() => { dismissBackupReminder(); setBackupReminder(false); }}>七天后提醒</button>
+              </div>
+            )}
+
+            {/* 工作室统计细条 */}
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500 tabular-nums">
+              <div className="flex flex-wrap items-center gap-4">
+                <span>{projects.length} 部作品</span>
+                <span>{totalShelfWords.toLocaleString()} 字</span>
+                <span>{completedCount} 部完稿</span>
+                <span className="text-stone-400">存储 {formatBytes(health?.usage)} / {formatBytes(health?.quota)}</span>
+              </div>
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs text-stone-500 transition-colors hover:bg-paper-200 hover:text-stone-800 disabled:opacity-40"
+                disabled={!ready || dbUnavailable}
+                onClick={() => setShowTrash(!showTrash)}
+              >
+                <Trash2 size={13} /> 回收站
+              </button>
+            </div>
+
+            {showTrash && (
+              <div className="mb-6">
+                <RecycleBin onChange={async () => {
+                  await refreshShelf();
+                  const items = await store.listSummaries();
+                  items.forEach(item => localStorageSync.scheduleProjectSync(item.id));
+                }} />
+              </div>
+            )}
+
+            {/* 主书架内容 */}
+            <div inert={!ready || operationPending || dbUnavailable}>
+              {projects.length === 0 ? (
+                <div className="paper-sheet py-20 text-center">
+                  <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-dashed border-paper-400 bg-paper-100 text-stone-400">
+                    <PenLine size={24} />
+                  </div>
+                  <p className="mb-4 text-sm text-stone-500">
+                    {actionError ? '作品尚未载入，请先重试读取' : '还没有作品，从这里开启第一部轻小说'}
+                  </p>
+                  <button onClick={createProject} className="btn-primary text-xs">
+                    <Plus size={14} /> 新建第一部作品
+                  </button>
+                </div>
+              ) : (() => {
+                const matchedIdx = featuredProjectId ? projects.findIndex(p => p.id === featuredProjectId) : -1;
+                const featuredIndex = matchedIdx >= 0 ? matchedIdx : 0;
+                const featuredProject = projects[featuredIndex];
+                const lastOpenedId = readLastOpenedProjectId();
+                const badgeText = featuredProject.id === lastOpenedId ? '最后打开' : featuredIndex === 0 ? '最近编辑' : '当前预览';
+                const scrollShelf = (direction: -1 | 1) => {
+                  shelfCarouselRef.current?.scrollBy({ left: direction * 300, behavior: 'smooth' });
+                };
+                return (
+                  <div className="space-y-8">
+                    <FeaturedProjectCard
+                      project={featuredProject}
+                      paletteIndex={featuredIndex}
+                      badgeText={badgeText}
+                      onOpen={initialView => openProject(featuredProject, initialView)}
+                      onDelete={() => deleteProject(featuredProject.id)}
+                    />
+
+                    <section aria-label="全部作品轮播">
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <h2 className="text-xs font-semibold tracking-wide text-stone-500">全部作品 / 书架</h2>
+                          <span className="text-xs text-stone-400 tabular-nums">{projects.length} 部 · 点击切换上方展示</span>
+                        </div>
+                        {projects.length > 1 && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-label="向左滚动作品"
+                              onClick={() => scrollShelf(-1)}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-paper-300 bg-paper-50 text-stone-600 transition-colors hover:bg-paper-200 hover:text-stone-900"
+                            >
+                              <ChevronLeft size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="向右滚动作品"
+                              onClick={() => scrollShelf(1)}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-paper-300 bg-paper-50 text-stone-600 transition-colors hover:bg-paper-200 hover:text-stone-900"
+                            >
+                              <ChevronRight size={14} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <div
+                        ref={shelfCarouselRef}
+                        className="flex gap-4 overflow-x-auto pb-2 snap-x snap-mandatory scrollbar-thin"
+                      >
+                        {projects.map((p, idx) => (
+                          <BookshelfCard
+                            key={p.id}
+                            project={p}
+                            index={idx}
+                            selected={p.id === featuredProject.id}
+                            onSelect={() => setFeaturedProjectId(p.id)}
+                            onOpen={() => openProject(p)}
+                            onDelete={() => deleteProject(p.id)}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="mt-6" inert={!ready || dbUnavailable || operationPending}>
+              <LegacyShelf refreshKey={shelfRefresh} onConverted={async id => { await refreshShelf(); await openProject({ id }); }} />
+            </div>
+
+            <footer className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-paper-300 pt-4 text-xs text-stone-400">
+              {localSync.available ? (
+                <>
+                  <span className="truncate">
+                    {localSync.status === 'syncing'
+                      ? '本地文件夹自动存储：正在同步…'
+                      : localSync.status === 'error'
+                        ? `本地文件夹同步异常：${localSync.errorMessage || '请重试'}`
+                        : `本地目录 ${localSync.dataDir || 'local-data'} · 已同步 ${localSync.diskProjectCount} 部${localSync.lastSyncedAt ? `（${new Date(localSync.lastSyncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}）` : ''}`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!ready || localSync.status === 'syncing'}
+                    onClick={() => void syncDiskWithRepair().then(refreshShelf)}
+                    className="inline-flex items-center gap-1 text-stone-600 underline hover:text-stone-900 disabled:opacity-50"
+                  >
+                    <RefreshCw size={12} />
+                    {localSync.status === 'error' ? '重试同步' : '立即同步'}
+                  </button>
+                </>
+              ) : localSync.status === 'unavailable' ? (
+                <span>纯浏览器存储模式（未检测到本地开发服务，不写入本地文件夹）</span>
+              ) : null}
+            </footer>
           </div>
+
+          {showApiModal && <Suspense fallback={null}><ApiKeyModal onClose={() => setShowApiModal(false)} /></Suspense>}
+          {showSafety && (
+            <div role="dialog" aria-label="备份与设置" className="fixed inset-0 z-50 overflow-auto bg-black/35 p-6 sm:p-8">
+              <div className="mx-auto max-w-3xl rounded-2xl border border-paper-300 bg-paper-50 shadow-panel">
+                <div className="border-b border-paper-300 px-4 py-3">
+                  <button className="btn-ghost text-xs py-1.5 px-3" onClick={() => setShowSafety(false)}>关闭设置</button>
+                </div>
+                <Suspense fallback={<div className="p-6 text-xs text-stone-500">正在载入设置…</div>}>
+                  <SafetyPanel
+                    databaseUnavailable={dbUnavailable}
+                    onImported={async id => { await store.load(id); setView('workshop'); setShowSafety(false); }}
+                    onRefresh={refreshShelf}
+                  />
+                </Suspense>
+              </div>
+            </div>
+          )}
+          {midwayModalNode}
+          {outlineModalNode}
         </div>
-        {showApiModal && <Suspense fallback={null}><ApiKeyModal onClose={() => setShowApiModal(false)} /></Suspense>}
-        {showSafety && <div role="dialog" aria-label="备份与设置" className="fixed inset-0 z-50 bg-black/30 p-8 overflow-auto"><div className="bg-paper-100 rounded-2xl max-w-3xl mx-auto bg-stone-50"><button className="btn-ghost m-3" onClick={() => setShowSafety(false)}>关闭设置</button><Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入设置…</div>}><SafetyPanel databaseUnavailable={dbUnavailable} onImported={async id => { await store.load(id); setView('workshop'); setShowSafety(false); }} onRefresh={refreshShelf} /></Suspense></div></div>}
-        {midwayModalNode}
-      </div></ProjectSessionProvider>
+      </ProjectSessionProvider>
     );
   }
 
-  // ── 编辑器 ──────────────────────────────────────────────────
+  // ── 编辑器主外壳：深松烟墨窄轨 + 上下文子导航 ───────────────
 
   const totalWords = activeProject.chapters.reduce((s, c) => s + c.wordCount, 0);
   const activeMode = getWritingMode(activeProject);
   const activeLabels = unitLabels(activeMode);
-  const navItems = NAV.map(item => {
-    if (item.key === 'story') return { ...item, label: activeLabels.storyTitle };
-    if (item.key === 'volumes') return { ...item, label: activeLabels.volumeTitle };
-    if (item.key === 'plot') return { ...item, label: activeLabels.chapterTitle };
-    return item;
-  });
+
+  const viewMeta = (key: View) => {
+    const base = BASE_VIEW_LABELS[key];
+    if (key === 'story') return { ...base, label: activeLabels.storyTitle };
+    if (key === 'volumes') return { ...base, label: activeLabels.volumeTitle };
+    if (key === 'plot') return { ...base, label: activeLabels.chapterTitle };
+    return base;
+  };
+
+  const activeGroup = NAV_GROUPS.find(g => g.views.includes(view)) ?? NAV_GROUPS[0];
+  const saveDotClass = saveState.status === 'error'
+    ? 'bg-rose-500'
+    : saveState.status === 'dirty'
+      ? 'bg-ochre-500'
+      : saveState.status === 'saving'
+        ? 'bg-ochre-500 animate-pulse'
+        : 'bg-celadon-500';
 
   return (
-    <ProjectSessionProvider value={session}><div className="flex h-full w-full overflow-hidden" style={{ background: '#f9f7f4' }}>
+    <ProjectSessionProvider value={session}>
+      <div className="flex h-full w-full overflow-hidden bg-paper-100">
 
-      {/* 浅色侧边栏 */}
-      <aside inert={aiBusy || operationPending || !ready} style={{ width: 220, height: '100%', minHeight: 0, overflow: 'hidden', background: '#fff', flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: '1px solid #ede9e3', opacity: aiBusy ? 0.6 : 1 }}>
-
-        {/* 作品名 */}
-        <div style={{ padding: '20px 16px 16px', borderBottom: '1px solid #f0ece6', flexShrink: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div style={{ width: 32, height: 32, borderRadius: 10, background: 'linear-gradient(135deg,#e11d5a,#be1249)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-            </div>
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <input
-                value={activeProject.title}
-                placeholder="未命名作品"
-                onChange={e => handleChange({ ...activeProject, title: e.target.value })}
-                style={{ fontSize: 13, fontWeight: 600, color: '#1c1917', background: 'transparent', border: 'none', outline: 'none', width: '100%', lineHeight: 1.2 }}
-                title="点击编辑作品名"
-              />
-              <p style={{ fontSize: 11, color: '#a8a29e', marginTop: 2 }}>{getGenreDisplayLabel(activeProject.genre, activeProject.lang)}</p>
-            </div>
-          </div>
-        </div>
-
-        {/* 导航 */}
-        <nav style={{ flex: 1, minHeight: 0, padding: '8px 8px', overflow: 'hidden auto' }}>
-          {navItems.map(n => {
-            const active = view === n.key;
-            return (
-              <button key={n.key} onClick={() => { if (n.key === 'memory') setMemoryEntry('entities'); setView(n.key); }}
-                style={{
-                  width: '100%', display: 'flex', alignItems: 'center', gap: 10,
-                  padding: '9px 10px', borderRadius: 10, marginBottom: 2,
-                  border: 'none', cursor: 'pointer', textAlign: 'left',
-                  background: active ? 'rgba(225,29,90,0.08)' : 'transparent',
-                  boxShadow: active ? 'inset 3px 0 0 #e11d5a' : 'none',
-                  color: active ? '#be1249' : '#78716c',
-                  transition: 'all 0.12s ease',
-                }}
-                onMouseEnter={e => { if (!active) (e.currentTarget as HTMLElement).style.background = '#f5f5f4'; }}
-                onMouseLeave={e => { if (!active) (e.currentTarget as HTMLElement).style.background = 'transparent'; }}
-              >
-                <span style={{ flexShrink: 0, opacity: active ? 1 : 0.55 }}>{n.icon}</span>
-                <div style={{ flex: 1 }}>
-                  <p style={{ fontSize: 13, fontWeight: active ? 500 : 400, lineHeight: 1.2 }}>{n.label}</p>
-                  {n.sub && <p style={{ fontSize: 11, opacity: 0.5, marginTop: 1 }}>{n.sub}</p>}
-                </div>
-                {n.key === 'candidates' && pendingCandidates > 0 && (
-                  <span style={{ fontSize: 10, fontWeight: 600, padding: '1px 6px', borderRadius: 999, background: '#e11d5a', color: '#fff', flexShrink: 0 }}>
-                    {pendingCandidates}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* 底部操作区 */}
-        <div style={{ padding: '8px', borderTop: '1px solid #f0ece6', flexShrink: 0 }}>
-          {/* 字数统计 */}
-          <div style={{ padding: '8px 10px', marginBottom: 4 }}>
-            <p style={{ fontSize: 11, color: '#a8a29e' }}>
-              {activeProject.chapters.length} {activeLabels.chapter} · {totalWords.toLocaleString()} 字
-            </p>
-          </div>
-
-          {/* 保存状态 */}
-          <button onClick={() => runAction(() => store.saveNow())}
+        {/* 深松烟墨极简图标导航轨 (56px) */}
+        <aside
+          inert={blockingAI || operationPending || !ready}
+          aria-label="主工作区导航"
+          className={`flex h-full w-14 shrink-0 flex-col items-center bg-ink-900 py-3 text-paper-400 shadow-nav-rail select-none ${
+            blockingAI ? 'opacity-65' : ''
+          }`}
+        >
+          {/* 品牌书印（点击返回书架） */}
+          <button
+            type="button"
+            onClick={closeProject}
             disabled={operationPending}
-            onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#f5f5f4'}
-            onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
-            style={{
-              width: '100%', display: 'flex', alignItems: 'center', gap: 8,
-              padding: '8px 10px', borderRadius: 8, border: 'none', cursor: 'pointer',
-              background: 'transparent', color: saveState.status === 'error' ? '#be123c' : saveState.status === 'dirty' ? '#d97706' : '#78716c',
-              fontSize: 13, textAlign: 'left', transition: 'all 0.12s',
-            }}>
-            {Icon.save}
-            {saveLabel}
-          </button>
-          <p style={{ padding: '0 10px 8px', fontSize: 11, color: '#a8a29e' }}>{lastSaved}</p>
-
-          <button onClick={() => setShowApiModal(true)}
-            onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#f5f5f4'}
-            onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
-            style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', borderRadius: 8, border: 'none', cursor: 'pointer', background: 'transparent', color: '#78716c', fontSize: 13, textAlign: 'left', transition: 'all 0.12s' }}>
-            {Icon.key} AI 接口{llmMeta.count > 0 ? ` · ${llmMeta.count}` : ''}
+            title="轻小说创作台 · 返回书架"
+            aria-label="返回书架"
+            className="mb-4 rounded-lg transition-transform hover:scale-105"
+          >
+            <BrandSeal size="sm" />
           </button>
 
-          <button onClick={closeProject}
-            onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#f5f5f4'}
-            onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
-            style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', borderRadius: 8, border: 'none', cursor: 'pointer', background: 'transparent', color: '#78716c', fontSize: 13, textAlign: 'left', transition: 'all 0.12s' }}>
-            {Icon.back} 返回书架
-          </button>
-        </div>
-      </aside>
+          {/* 五组核心工作台图标 */}
+          <nav className="flex w-full flex-1 flex-col items-center gap-1.5 px-1.5">
+            {NAV_GROUPS.map(group => {
+              const active = activeGroup.key === group.key;
+              const nextView = group.views.find(availableView);
+              const badge = group.key === 'memory' && pendingCandidates > 0 ? pendingCandidates : 0;
+              return (
+                <button
+                  key={group.key}
+                  type="button"
+                  disabled={!nextView}
+                  title={!nextView ? '后台任务完成后可用' : memoryBusy ? viewMeta(nextView).label : group.label}
+                  aria-label={group.label}
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => {
+                    if (active || !nextView) return;
+                    if (nextView === 'memory') setMemoryEntry('entities');
+                    navigatePanel(nextView);
+                  }}
+                  className={`relative flex h-10 w-full items-center justify-center rounded-lg transition-colors disabled:opacity-40 ${
+                    active
+                      ? 'bg-ink-700 text-paper-50'
+                      : 'text-paper-400 hover:bg-ink-800 hover:text-paper-100'
+                  }`}
+                >
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-rose-600"
+                    />
+                  )}
+                  {group.icon}
+                  {badge > 0 && (
+                    <span className="absolute right-1 top-1 min-w-[15px] rounded-full bg-rose-600 px-1 text-center text-[9px] font-semibold leading-[15px] text-paper-50">
+                      {badge > 99 ? '99+' : badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
 
-      {/* 主内容区 */}
-      <main style={{ flex: 1, height: '100%', minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#f9f7f4' }}>
+          {/* 底部状态与全局工具 */}
+          <div className="flex w-full flex-col items-center gap-1.5 border-t border-white/10 px-1.5 pt-3">
+            <button
+              type="button"
+              onClick={() => runAction(() => store.saveNow())}
+              disabled={operationPending}
+              title={`${saveLabel} · ${lastSaved}（点击立即保存）`}
+              aria-label={`保存作品：${saveLabel}`}
+              className="relative flex h-9 w-full items-center justify-center rounded-lg text-paper-400 transition-colors hover:bg-ink-800 hover:text-paper-100 disabled:opacity-40"
+            >
+              <Save size={16} />
+              <span className={`absolute right-2 top-1.5 h-2 w-2 rounded-full ring-2 ring-ink-900 ${saveDotClass}`} />
+            </button>
 
-        {/* 顶部面包屑 */}
-        <div style={{ height: 48, padding: '0 24px', borderBottom: '1px solid #ede9e3', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#fff', flexShrink: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ color: '#e11d5a', flexShrink: 0 }}>{navItems.find(n => n.key === view)?.icon}</span>
-            <span style={{ fontSize: 14, fontWeight: 500, color: '#1c1917' }}>{navItems.find(n => n.key === view)?.label}</span>{activeMode === 'web' && <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-medium">Web 连载</span>}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontSize: 12, color: '#a8a29e' }}>
-            <span>{activeProject.characters.length} 角色</span>
-            <span>{activeProject.volumes.length} {activeLabels.volume} · {activeProject.chapters.length} {activeLabels.chapter}</span>
-            <span style={{ color: '#78716c', fontWeight: 500 }}>{totalWords.toLocaleString()} 字</span>
-          </div>
-        </div>
+            <button
+              type="button"
+              onClick={() => setShowApiModal(true)}
+              title={`AI 接口配置${llmMeta.count > 0 ? `（已配置 ${llmMeta.count} 个）` : '（未配置）'}`}
+              disabled={memoryBusy}
+              aria-label="AI 接口配置"
+              className="relative flex h-9 w-full items-center justify-center rounded-lg text-paper-400 transition-colors hover:bg-ink-800 hover:text-paper-100"
+            >
+              <KeyRound size={16} />
+              <span
+                className={`absolute right-2 top-1.5 h-2 w-2 rounded-full ring-2 ring-ink-900 ${
+                  llmMeta.configured ? 'bg-celadon-500' : 'bg-ochre-500'
+                }`}
+              />
+            </button>
 
-        {storageFeedback}
-        {otherTab && <div role="status" className="p-3 text-sm bg-amber-50 text-amber-800">该作品已在另一个标签页打开。同时编辑会以后保存的内容为准，请关闭另一处编辑页面。</div>}
-
-        {/* API 未配置提示 */}
-        {!llmMeta.configured && (
-          <div style={{ padding: '10px 24px', background: '#fef3c7', borderBottom: '1px solid #fde68a', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
-            <span style={{ fontSize: 13, color: '#92400e' }}>AI 功能尚未配置，点击右侧按钮填入 API Key 才能使用生成功能</span>
-            <button onClick={() => setShowApiModal(true)}
-              style={{ padding: '4px 14px', borderRadius: 8, border: 'none', background: '#d97706', color: '#fff', fontSize: 12, cursor: 'pointer', fontWeight: 500 }}>
-              立即配置
+            <button
+              type="button"
+              onClick={closeProject}
+              disabled={operationPending}
+              title="返回书架"
+              aria-label="返回书架"
+              className="flex h-9 w-full items-center justify-center rounded-lg text-paper-400 transition-colors hover:bg-ink-800 hover:text-paper-100"
+            >
+              <ArrowLeft size={16} />
             </button>
           </div>
-        )}
+        </aside>
 
-        {/* 面板内容 */}
-        <div key={activeProject.id} inert={aiBusy || operationPending || !ready || dbUnavailable} style={{ flex: 1, minHeight: 0, minWidth: 0, position: 'relative', overflow: 'hidden' }}>
-          <div style={{ position: 'absolute', inset: 0, overflow: 'hidden' }}>
-          <Suspense fallback={<div style={{ padding: 24, fontSize: 13, color: '#78716c' }}>正在载入模块…</div>}>
-            {view === 'workshop'   && <CreativeWorkshop project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} onOpenMidwayImport={tab => setMidwayModal({ open: true, initialTab: tab ?? 'import', initialStep: 'source' })} onOpenWritingChapter={chapterId => { if (chapterId) setWritingInitialChapterId(chapterId); setView('write'); }} />}
-            {view === 'chat'       && <ChatPanel project={activeProject} initialScope={chatInitialScope} onConsumeInitialScope={() => setChatInitialScope(undefined)} />}
-            {view === 'world'      && <WorldPanel       project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-            {view === 'characters' && <CharacterPanel   project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-            {view === 'story'      && <StoryOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-            {view === 'volumes'    && <VolumeOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-            {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
-            {view === 'write'      && <WritingPanel     project={activeProject} onChange={handleChange} onNavigate={v => setView(v as View)} initialChapterId={writingInitialChapterId} onConsumeInitialChapter={() => setWritingInitialChapterId(undefined)} onOpenChatForChapter={chapterId => { setChatInitialScope({ kind: 'chapter', targetId: chapterId }); setView('chat'); }} />}
-            {view === 'revise'     && <RevisionPanel    project={activeProject} onNavigate={v => setView(v as View)} />}
-            {view === 'edition'    && <EditionPanel project={activeProject} onChange={handleChange} />}
-            {view === 'health' && <HealthPanel project={activeProject} navigate={(v, id) => { if (v === 'write') setWritingInitialChapterId(id); setView(v); }} />}
-            {view === 'publish' && <PublicationPanel key={activeProject.id} project={activeProject} />}
-            {view === 'prompts'    && <PromptStudioPanel project={activeProject} />}
-            {view === 'memory'     && <MemoryCenter projectId={activeProject.id} initialTab={memoryEntry} onNavigateCandidates={() => setView('candidates')} />}
-            {view === 'candidates' && <CandidateReview projectId={activeProject.id} afterChange={refreshPendingCandidates} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
-            {view === 'context'    && <ContextDebugger projectId={activeProject.id} />}
-            {view === 'settings'   && <SafetyPanel projectId={activeProject.id} onRefresh={refreshShelf} onImported={async id => { await store.load(id); }} />}
-          </Suspense>
+        {/* 主内容区 */}
+        <main className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-paper-100">
+
+          {/* 顶部上下文栏（作品名 + 分组子导航 + 统计） */}
+          <header inert={blockingAI || operationPending || !ready} className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-paper-300 bg-paper-50 px-4 sm:px-5">
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              {/* 内联编辑作品名 */}
+              <div className="flex min-w-0 max-w-[180px] items-center gap-2 shrink-0">
+                <BookOpen size={14} className="shrink-0 text-rose-600" />
+                <input
+                  value={activeProject.title}
+                  readOnly={memoryBusy}
+                  placeholder="未命名作品"
+                  aria-label="作品名称"
+                  onChange={e => handleChange({ ...activeProject, title: e.target.value })}
+                  title="点击编辑作品名"
+                  className="w-full truncate border-none bg-transparent text-xs font-semibold text-stone-900 outline-none focus:underline"
+                />
+              </div>
+
+              <span aria-hidden="true" className="h-4 w-px shrink-0 bg-paper-300" />
+
+              {/* 当前组内子视图胶囊切换 */}
+              <nav aria-label={`${activeGroup.label}子菜单`} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scrollbar-thin py-1">
+                {activeGroup.views.map(key => {
+                  const meta = viewMeta(key);
+                  const active = view === key;
+                  return (
+                    <React.Fragment key={key}>
+                      {activeGroup.key === 'planning' && key === 'reference' && (
+                        <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-paper-300" />
+                      )}
+                      <button
+                        type="button"
+                        disabled={!availableView(key)}
+                        onClick={() => {
+                          if (key === 'memory') setMemoryEntry('entities');
+                          navigatePanel(key);
+                        }}
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs transition-colors disabled:opacity-40 ${
+                          active
+                            ? 'bg-ink-900 font-medium text-paper-50'
+                            : 'text-stone-500 hover:bg-paper-200 hover:text-stone-900'
+                        }`}
+                      >
+                        <span>{meta.label}</span>
+                        {key === 'candidates' && pendingCandidates > 0 && (
+                          <span className={`rounded-full px-1.5 text-[10px] font-semibold ${
+                            active ? 'bg-rose-600 text-paper-50' : 'bg-rose-100 text-rose-700'
+                          }`}>
+                            {pendingCandidates}
+                          </span>
+                        )}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+                {activeMode === 'web' && (
+                  <span className="ml-1 shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700">
+                    Web 连载
+                  </span>
+                )}
+              </nav>
+            </div>
+
+            {/* 右侧统计与保存提示 */}
+            <div className="hidden md:flex shrink-0 items-center gap-4 text-xs text-stone-400 tabular-nums">
+              <span>{activeProject.characters.length} 角色</span>
+              <span>{activeProject.volumes.length} {activeLabels.volume} · {activeProject.chapters.length} {activeLabels.chapter}</span>
+              <span className="font-medium text-stone-700">{totalWords.toLocaleString()} 字</span>
+              <span className="flex items-center gap-1.5 text-[11px]" title={lastSaved}>
+                <span className={`h-1.5 w-1.5 rounded-full ${saveDotClass}`} />
+                {saveLabel}
+              </span>
+            </div>
+          </header>
+
+          <div className="flex shrink-0 justify-end border-b border-paper-300 bg-paper-50 px-4 py-1">
+            <CollaborationPicker project={activeProject} onChange={handleChange} disabled={operationPending} compact />
           </div>
-        </div>
-      </main>
-      {midwayModalNode}
 
+          {jobState.active && 'kind' in jobState.active && (
+            <div role="status" className="shrink-0 border-b border-aiiro-200 bg-aiiro-50 px-4 py-1 text-xs text-aiiro-800">
+              后台续排运行中：可继续编辑不参与本次规划的正文；若修改连载主线、篇纲或已确认伏笔，生成结果将标为过期并需重新规划。
+            </div>
+          )}
+          {jobState.notice && <div className="flex shrink-0 items-center gap-2 border-b border-paper-300 bg-paper-50 px-4 py-1 text-xs text-stone-700">
+            <span role="status" className="min-w-0 flex-1 break-words">{jobState.notice.message}</span>
+            {jobState.notice.reloadFailed && <button type="button" className="btn-ghost shrink-0 px-2 py-1 text-xs"
+              disabled={operationPending} onClick={() => { void runAction(async () => { await store.reload(); jobs.dismiss(); }); }}>
+              重新载入结果
+            </button>}
+            {jobState.notice.candidateId && <button type="button" className="btn-ghost shrink-0 px-2 py-1 text-xs"
+              disabled={aiBusy || operationPending} onClick={() => { navigatePanel('candidates', jobState.notice?.candidateId); jobs.dismiss(); }}>
+              <BrainCircuit size={14}/>{jobState.notice.rolling ? '审核话纲' : '审核记忆'}
+            </button>}
+            <button type="button" className="shrink-0 rounded p-1.5 hover:bg-paper-200" aria-label="关闭任务提示" title="关闭任务提示"
+              onClick={() => jobs.dismiss()}><X size={14}/></button>
+          </div>}
+          {storageFeedback}
+          {otherTab && (
+            <div role="status" className="shrink-0 border-b border-ochre-200 bg-ochre-50 px-5 py-2 text-xs text-ochre-700">
+              该作品已在另一个标签页打开。同时编辑会以后保存的内容为准，请关闭另一处编辑页面。
+            </div>
+          )}
 
+          {/* API 未配置提示 */}
+          {!llmMeta.configured && (
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-ochre-200 bg-ochre-50 px-5 py-2">
+              <span className="text-xs text-ochre-700">AI 功能尚未配置，填入 API Key 后即可启用生成与审校功能</span>
+              <button
+                type="button"
+                onClick={() => setShowApiModal(true)}
+                disabled={aiBusy || operationPending}
+                className="rounded-md bg-ochre-600 px-3 py-1 text-xs font-medium text-paper-50 hover:bg-ochre-700 transition-colors"
+              >
+                立即配置
+              </button>
+            </div>
+          )}
 
-      {showApiModal && <ApiKeyModal onClose={() => setShowApiModal(false)} />}
-    </div></ProjectSessionProvider>
+          {(background || (reading && taskAway)) && (
+            <div
+              role="status"
+              className={`flex shrink-0 flex-wrap items-center gap-3 border-b px-5 py-2 text-xs ${
+                background
+                  ? 'border-rose-200 bg-rose-50/90 text-rose-800'
+                  : 'border-celadon-200 bg-celadon-50 text-celadon-700'
+              }`}
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${background ? 'bg-rose-500 animate-pulse' : 'bg-celadon-500'}`} />
+                {background ? 'AI 正在后台生成，作品暂时只读。请保持本标签页打开。' : '后台任务已结束'}
+              </span>
+              {view !== 'workshop' && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-paper-300 bg-paper-50 px-2.5 py-1 text-xs font-medium text-stone-700 hover:border-rose-300 hover:text-rose-700 transition-colors"
+                  onClick={() => setView('workshop')}
+                >
+                  <ArrowLeft size={13}/>返回创作引导{!background && '查看结果'}
+                </button>
+              )}
+              {background && view !== 'reference' && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-paper-300 bg-paper-50 px-2.5 py-1 text-xs font-medium text-stone-700 hover:border-rose-300 hover:text-rose-700 transition-colors"
+                  onClick={() => setView('reference')}
+                >
+                  <NotebookPen size={13}/>查资料、记灵感
+                </button>
+              )}
+              {background && view !== 'publish' && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-paper-300 bg-paper-50 px-2.5 py-1 text-xs font-medium text-stone-700 hover:border-rose-300 hover:text-rose-700 transition-colors"
+                  onClick={() => setView('publish')}
+                >
+                  <BookDown size={13}/>导出已确认内容
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 面板内容 */}
+          <div key={activeProject.id} inert={((blockingAI || operation === 'foreground') && !(background && reading)) || !ready || dbUnavailable}
+            onCompositionStartCapture={() => gate.startComposition()}
+            onCompositionEndCapture={() => gate.endComposition()}
+            onBlurCapture={() => gate.endComposition()}
+            className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div className="absolute inset-0 overflow-hidden">
+              <Suspense fallback={<div className="p-6 text-xs text-stone-500">正在载入模块…</div>}>
+                {(view === 'workshop' || reading) && <div hidden={view !== 'workshop'} className="h-full">
+                  <CreativeWorkshop project={activeProject} onChange={handleChange} onNavigate={navigatePanel} onOpenMidwayImport={tab => setMidwayModal({ open: true, initialTab: tab ?? 'import', initialStep: 'source' })} onOpenOutlineImport={() => setOutlineModalOpen(true)} onOpenWritingChapter={chapterId => navigatePanel('write', chapterId)} />
+                </div>}
+                {view === 'reference' && <ReferencePanel project={activeProject} />}
+                {view === 'chat'       && <ChatPanel project={activeProject} initialScope={chatInitialScope} onConsumeInitialScope={() => setChatInitialScope(undefined)} />}
+                {view === 'world'      && <WorldPanel       project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+                {view === 'characters' && <CharacterPanel   project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+                {view === 'story'      && <StoryOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+                {view === 'volumes'    && <VolumeOutlinePanel project={activeProject} onChange={handleChange} onNavigateCandidates={() => setView('candidates')} />}
+                {view === 'plot'       && <PlotPanel        project={activeProject} onChange={handleChange} onNavigate={navigatePanel} />}
+                {view === 'write'      && <WritingPanel project={activeProject} saveStatus={saveState.status} writeLocked={operationPending} onChange={handleChange} onNavigate={navigatePanel} initialChapterId={writingInitialChapterId} onConsumeInitialChapter={() => setWritingInitialChapterId(undefined)} onOpenChatForChapter={chapterId => { setChatInitialScope({ kind: 'chapter', targetId: chapterId }); navigatePanel('chat'); }} />}
+                {view === 'revise'     && <RevisionPanel    project={activeProject} onNavigate={v => setView(v as View)} />}
+                {view === 'edition'    && <EditionPanel project={activeProject} onChange={handleChange} />}
+                {view === 'health'     && <HealthPanel project={activeProject} onChange={handleChange} navigate={navigatePanel} />}
+                {view === 'publish'    && <PublicationPanel key={activeProject.id} project={activeProject} />}
+                {view === 'prompts'    && <PromptStudioPanel project={activeProject} />}
+                {view === 'memory'     && <MemoryCenter projectId={activeProject.id} initialTab={memoryEntry} onNavigateCandidates={() => setView('candidates')} />}
+                {view === 'candidates' && <CandidateReview key={initialCandidateId} projectId={activeProject.id} initialCandidateId={initialCandidateId} afterChange={refreshPendingCandidates} onNavigateMemory={() => { setMemoryEntry('proposals'); setView('memory'); }} />}
+                {view === 'context'    && <ContextDebugger projectId={activeProject.id} />}
+                {view === 'settings'   && <SafetyPanel projectId={activeProject.id} onRefresh={refreshShelf} onImported={async id => { await store.load(id); }} />}
+              </Suspense>
+            </div>
+          </div>
+        </main>
+        {midwayModalNode}
+        {outlineModalNode}
+        {showApiModal && <Suspense fallback={null}><ApiKeyModal onClose={() => setShowApiModal(false)} /></Suspense>}
+      </div>
+    </ProjectSessionProvider>
   );
 }
 

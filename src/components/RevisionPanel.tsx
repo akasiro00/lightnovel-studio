@@ -185,7 +185,8 @@ export default function RevisionPanel({ project, onNavigate }: Props) {
   };
 
   const run = async (deaiModeOverride?: DeaiPolishMode) => {
-    const release = activity.begin(undefined, { chapterId: selectedChapter?.id, volumeId: selectedChapter?.volumeId });
+    const intent = phase === 'deai' ? 'draft' : 'review';
+    const release = activity.begin(undefined, { chapterId: selectedChapter?.id, volumeId: selectedChapter?.volumeId }, undefined, intent);
     if (!release) return;
     setLoading(true);
     setResult('');

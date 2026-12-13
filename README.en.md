@@ -8,7 +8,7 @@ English | [简体中文](README.md)
 
 ## Screenshots
 
-| Bookshelf | Writing Desk (Volumes & Sections) |
+| Bookshelf (Featured + Carousel) | Writing Desk (Volumes & Sections) |
 |---|---|
 | ![bookshelf](screenshots/1.png) | ![writing](screenshots/6.png) |
 
@@ -24,22 +24,18 @@ English | [简体中文](README.md)
 
 ## Features
 
-- 🎯 **Hierarchical planning** — a story outline governs the series, volume outlines govern each book, and chapter outlines govern events. Each has its own module with manual and AI editing.
-- 📚 **Volume management** — plan volumes and their chapter counts, move chapters between volumes, and use volume headings in the writing desk and TXT export.
-- 🌏 **Chinese & Japanese** — built-in Chinese genres (xianxia, romance, sci-fi, mystery, wuxia…) and Japanese light-novel genres (異世界転生 / 悪役令嬢 / 魔法学園 / ラブコメ…).
-- 🤖 **Multiple AI providers** — Google Gemini / Anthropic Claude / OpenAI / any OpenAI-compatible endpoint (DeepSeek, Qwen, local Ollama, etc.).
-- 📝 **Writing desk** — AI continuation / character dialogue / scene generation, with serif typography, paragraph indentation, and an immersive mode.
-- 👤 **Character management** — appearance, public vs. private persona, motivation, character arc, relationships.
-- 🌍 **Worldbuilding / outline / review** — full setting panels plus consistency and reader-experience review.
-- 💾 **Local-first & disk sync** — V2 projects use IndexedDB through Dexie; during local `npm run dev` (strictly bound to `127.0.0.1:3000`), projects automatically sync bidirectionally to `local-data/projects/<id>/` (`project.json` + plain-text `manuscript.txt`, configurable via `LN_DATA_DIR`, excluding API keys). Existing localStorage manuscripts remain in a read-only shelf until you explicitly convert them.
-- 🛟 **Recovery** — complete backups, validated import, immutable chapter versions, restore, recycle bin, and visible save failures.
-- 🧠 **Story memory** — review facts, events, states, knowledge, relationships and plot threads against immutable original-text evidence.
-- 🔎 **Context** — Chinese/Japanese search, POV boundaries, task budgets, and a debugger showing the complete prompt.
-- ✅ **AI candidates** — generated results require review before application; stale candidates cannot overwrite later edits, and generation can be stopped.
+- 📚 **Bookshelf & Serial Relay** — the top hero card highlights your last-opened or edited project while the bottom carousel lets you browse and switch among all projects; in Web Serial mode, plan the next episode batch inline right after completing a chapter.
+- 🎯 **Hierarchical Planning & Pacing** — story, volume, and chapter outlines with manual or AI editing; target length presets and dynamic pacing metrics (distinguishing drafted vs. completed words with payoff reminders).
+- 🌏 **Chinese & Japanese + Ruby Preview** — built-in Chinese and Japanese light-novel genres; safe horizontal/vertical preview for `｜Base《Ruby》` and `《《Emphasis》》` markup plus pre-export verification.
+- 🤖 **Multi-Provider AI & Collaboration Modes** — Google Gemini / Anthropic Claude / OpenAI / OpenAI-compatible endpoints; per-project collaboration guardrails (`Editor`, `Co-create`, `Smart`).
+- ⚡ **Background Queue & Non-Blocking Drafting** — single-lane background queue for post-completion memory extraction and queued rolling plans; scene-focused selection rewriting (`action / dialogue / sensory`) with added-fact risk warnings.
+- 👤 **Characters & Author Utilities** — appearance, public/private persona, voice & address rules with 3-tier conflict classification, offline zh/ja name suggestions, local authorized sample style analysis, and editable illustration text prompts.
+- 🛟 **Recovery & Verifiable Provenance** — complete backups, validated import, immutable chapter versions with verifiable provenance chain, restore, recycle bin, and visible save failures.
+- 🧠 **Story Memory & Dynamic Context** — evidence-backed memory with surplus budget borrowing, relevance-ranked plot threads, and pre-send selection reason/source previews.
 
 ## Tech Stack
 
-React 19 · Vite 6 · TypeScript · Dexie · Zod · MiniSearch · Tailwind (CDN). Tests use Node test, Vitest and fake-indexeddb. Local development uses a Vite proxy for AI calls; static production builds call providers directly.
+React 19 · Vite 6 · TypeScript · Dexie · Zod · MiniSearch · Tailwind CSS. Tests use Node test, Vitest and fake-indexeddb. Local development uses a Vite proxy for AI calls and syncs projects to `local-data/projects/<id>/`; static production builds call providers directly.
 
 ## Getting Started
 
@@ -60,7 +56,7 @@ The wizard plans 1–50 volumes and 1–500 chapters in total; individual volume
 
 OpenAI-compatible generation uses streaming with immediate proxy forwarding. HTTP 524 indicates an upstream gateway timeout; lower reasoning effort and retry. A local proxy cannot extend the provider's gateway deadline.
 
-Development checks require Node.js 22.18+: `npm test` and `npm run typecheck`.
+Development checks require Node.js 22.18+: `npm test`, `npm run check:fast`, and `npm run check:task`.
 
 Production build:
 

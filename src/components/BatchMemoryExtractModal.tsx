@@ -131,7 +131,7 @@ export default function BatchMemoryExtractModal({
       setError('请先配置至少一个可用的 AI 接口，再执行批量记忆提取。');
       return;
     }
-    const release = activity.begin();
+    const release = activity.begin(undefined, undefined, undefined, 'memory');
     if (!release) return;
 
     const controller = new AbortController();

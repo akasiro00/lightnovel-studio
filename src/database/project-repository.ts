@@ -1,6 +1,9 @@
+import { isAppend } from './episode-schema';
+import { appendToCurrent } from '../services/episode-append';
 import Dexie, { type Table } from 'dexie';
-import type { Project } from '../types';
+import type { CollaborationMode, Project } from '../types';
 import type {
+  AICandidate,
   ChapterRecord,
   CharacterEntityRecord,
   ProjectRecord,
@@ -11,6 +14,8 @@ import type {
 } from '../v2-types';
 import { db, PROJECT_DATA_TABLES, type LightNovelStudioDatabase } from './db';
 import { projectViewToRows, rowsToProjectView, type AggregateRows } from './view-mapper';
+import { hashProjectView } from './hash';
+import { assertCollaboration, candidateCollaborationIntent } from '../services/collaboration';
 
 export class StaleAggregateError extends Error {
   constructor() {
@@ -22,6 +27,8 @@ export class StaleAggregateError extends Error {
 export interface SaveAggregateOptions {
   expectedAggregateHash?: string;
   acceptCandidateId?: string;
+  reviewedCandidate?: AICandidate;
+  collaborationModeChange?: { expectedMode: CollaborationMode | undefined; nextMode: CollaborationMode | undefined };
 }
 
 function equalRows(left: unknown, right: unknown): boolean {
@@ -155,6 +162,41 @@ export class ProjectRepository {
           || acceptingCandidate.projectId !== view.id || acceptingCandidate.status !== 'pending')) {
           throw new Error('要接受的作品候选不存在、目标不匹配或已处理。');
         }
+        if (options.reviewedCandidate && !equalRows(acceptingCandidate, options.reviewedCandidate)) {
+          throw new Error('候选已变化，请重新审核');
+        }
+        if (acceptingCandidate) {
+          if (!currentProject || currentProject.deletedAt !== undefined) throw new Error('候选所属作品不存在');
+          assertCollaboration(currentProject, candidateCollaborationIntent(acceptingCandidate));
+        }
+        const currentMode = currentProject?.planning.collaborationMode;
+        const requestedMode = view.collaborationMode;
+        const modeChange = options.collaborationModeChange;
+        if (modeChange) {
+          if (acceptingCandidate || modeChange.expectedMode !== currentMode || modeChange.nextMode !== requestedMode) {
+            throw new Error('协作方式已变化，请重新载入后调整。');
+          }
+        } else if (currentProject && !acceptingCandidate && currentMode !== requestedMode) {
+          throw new Error('协作方式已变化，请重新载入后调整。');
+        }
+        if (acceptingCandidate && currentProject && currentMode !== requestedMode) {
+          const planning = { ...next.project.planning };
+          if (currentMode === undefined) delete planning.collaborationMode;
+          else planning.collaborationMode = currentMode;
+          next.project.planning = planning;
+          next.project.aggregateHash = await hashProjectView({ ...view, collaborationMode: currentMode });
+        }
+        if (acceptingCandidate && isAppend(acceptingCandidate.payload)) {
+          const latest = await this.loadView(view.id);
+          if (!latest || !currentProject || currentProject.deletedAt !== undefined || !options.reviewedCandidate
+            || currentProject.aggregateHash !== options.expectedAggregateHash) throw new StaleAggregateError();
+          const threads = await this.database.plotThreads.where('projectId').equals(view.id).toArray();
+          const expected = appendToCurrent(latest, acceptingCandidate, threads);
+          const ids = expected.chapters.slice(latest.chapters.length).map(c => c.id);
+          if (!equalRows(expected,view) || (await this.database.chapters.bulkGet(ids)).some(Boolean)) {
+            throw new Error('追加内容不匹配，请重新审核');
+          }
+        }
         const expectedHash = options.expectedAggregateHash ?? acceptingCandidate?.baseProjectHash;
         if (expectedHash && currentProject?.aggregateHash !== expectedHash) {
           if (!acceptingCandidate) throw new StaleAggregateError();
@@ -210,7 +252,7 @@ export class ProjectRepository {
           const pendingOutlineCandidates = await this.database.aiCandidates
             .where('projectId').equals(view.id)
             .and(candidate => candidate.status === 'pending'
-              && candidate.targetType === 'outline'
+              && candidate.targetType === 'outline' && !isAppend(candidate.payload)
               && candidate.id !== options.acceptCandidateId)
             .toArray();
           if (pendingOutlineCandidates.length) {

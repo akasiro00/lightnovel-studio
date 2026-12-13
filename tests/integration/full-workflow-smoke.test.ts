@@ -33,6 +33,7 @@ describe('Full novel creation smoke workflow', () => {
   it('runs planning -> candidate accept -> chapter draft -> de-AI polish -> chat patch -> backup roundtrip', async () => {
     // 1. 新建作品并保存基准
     const base = newProject();
+    base.collaborationMode = 'smart';
     base.title = '蒸汽与星屑';
     base.summary = '在浮空城学园追寻失踪兄长的少女，揭开天穹背后的真相。';
     const vol1 = newVolume(1, 2);

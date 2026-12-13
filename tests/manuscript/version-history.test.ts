@@ -16,6 +16,18 @@ function database(): LightNovelStudioDatabase {
 afterEach(async () => Promise.all(databases.splice(0).map(value => value.delete())));
 
 describe('immutable version history', () => {
+  it('Web 已完稿话修改正文后恢复草稿，原版本保持不变', async () => {
+    const data = database();
+    const project = makeProject(1);
+    project.writingMode = 'web';
+    project.chapters[0].status = 'complete';
+    await new ProjectRepository(data).saveAggregate(project);
+    const original = await new VersionService(data).createSnapshot(project.id, 'chapter-1', 'manual_snapshot');
+    await new ManuscriptService(data).commitChapter({ projectId: project.id, chapterId: 'chapter-1', content: '新稿', origin: 'user_edit' });
+    expect((await data.chapters.get('chapter-1'))?.status).toBe('draft');
+    expect((await data.documentVersions.get(original))?.content).toBe(project.chapters[0].content);
+    expect((await data.projects.get(project.id))?.statistics.completedChapterCount).toBe(0);
+  });
   it('serializes concurrent revision allocation and restores by creating a new revision', async () => {
     const data = database();
     const repository = new ProjectRepository(data);

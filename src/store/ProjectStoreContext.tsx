@@ -1,10 +1,11 @@
 import React, { createContext, useContext } from 'react';
 import type { Project } from '../types';
+import type { OperationOptions } from './operation-gate';
 
 export interface ProjectSession {
   saveNow(): Promise<void>;
   reload(): Promise<void>;
-  runExclusive<T>(work: () => Promise<T>, options?: { alreadySyncing?: boolean }): Promise<T>;
+  runExclusive<T>(work: () => Promise<T>, options?: OperationOptions & { alreadySyncing?: boolean }): Promise<T>;
   getCurrent(): Project | null;
   onError(error: unknown): void;
 }

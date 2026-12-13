@@ -92,8 +92,11 @@ export function countWords(content: string): number {
   return Array.from(content.replace(/\s/gu, '')).length;
 }
 
-export async function hashProjectView<T extends { updatedAt?: string }>(project: T): Promise<string> {
-  return sha256(JSON.stringify(project, (key, value) => (
+export async function hashProjectView<T extends { updatedAt?: string; collaborationMode?: string }>(project: T, digest = sha256): Promise<string> {
+  // The picker appends the mode, while the mapper groups it with settings.
+  // Hash it in one position without changing legacy serializations.
+  const { collaborationMode, ...content } = project;
+  return digest(JSON.stringify({ ...content, collaborationMode }, (key, value) => (
     key === 'updatedAt' || key === 'currentVersionId' || key === 'wordCount' ? undefined : value
   )));
 }

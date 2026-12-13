@@ -1,6 +1,11 @@
-import React, { Suspense, lazy, useState, useRef, useEffect, useLayoutEffect } from 'react';
+import React, { Suspense, lazy, useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
+import { liveQuery } from 'dexie';
 import { Project, Chapter } from '../types';
-import type { SpeechOccasion } from '../types';
+import type { SaveStatus, SpeechOccasion, Volume } from '../types';
+import SerialNextStep from './SerialNextStep';
+import BookProgress from './BookProgress';
+import { pendingEpisodePlan } from '../services/rolling-planner';
+import { hasSerialOrder } from '../utils/workshop-guide';
 import { occasions } from '../utils/character-voice';
 import { newChapter, newVolume } from '../storage';
 import { orderChapters, confirmVolumeOutlinesReviewed } from '../planning';
@@ -38,21 +43,28 @@ import {
   saveLastWritingLocation,
 } from '../utils/writing-tree';
 import { resolveCenterEditorBarState, resolveDefaultAiMode } from '../utils/writing-editor-actions';
-import { extractSingleChapterMemory, getChapterMemoryDiff, type ChapterMemoryDiffInfo } from '../services/memory-extract-workflow';
-import { versionService } from '../services/version-service';
+import { getChapterMemoryDiff, type ChapterMemoryDiffInfo } from '../services/memory-extract-workflow';
+import { memorySummary } from '../services/memory-summary';
+import { createMemoryWorker } from '../services/memory-job';
+import { allowsCollaboration } from '../services/collaboration';
+import { canPerform } from '../services/creation-jobs';
+import { sha256Sync } from '../database/hash';
 import { applySelectionReplacement, computeCompactDiff, computeParagraphDiff } from '../utils/text-diff';
-import { deaiPolish } from '../services/deai-service';
+import { buildSceneRewriteInstruction, deaiPolish, detectAddedFactRisks, type SceneRewriteFocus } from '../services/deai-service';
 import { deaiConfigStore } from '../services/deai-config-store';
 import type { DeaiAnalysis } from '../utils/deai-rules';
 import { promptConfigStore } from '../services/prompt-config-store';
 import { NARRATIVE_VOICE_OPTIONS, type NarrativeVoice } from '../utils/prompt-presets';
 import ModuleModelPicker from './ModuleModelPicker';
 import VersionHistory from './VersionHistory';
+import IllustrationPromptPanel from './IllustrationPromptPanel';
 
 interface Props {
   project: Project;
+  saveStatus: SaveStatus;
+  writeLocked: boolean;
   onChange: (p: Project) => void;
-  onNavigate?: (view: string) => void;
+  onNavigate?: (view: string, candidateId?: string) => void;
   onOpenChatForChapter?: (chapterId: string) => void;
   initialChapterId?: string;
   onConsumeInitialChapter?: () => void;
@@ -68,16 +80,15 @@ const AUTO_EXTRACT_ON_COMPLETE_KEY = 'ln_auto_extract_memory_on_complete';
 
 function readAutoExtractPreference(): boolean {
   try {
-    if (typeof globalThis.localStorage === 'undefined') return true;
-    const raw = globalThis.localStorage.getItem(AUTO_EXTRACT_ON_COMPLETE_KEY);
-    return raw === null ? true : raw === 'true';
+    const saved = globalThis.localStorage?.getItem(AUTO_EXTRACT_ON_COMPLETE_KEY);
+    return saved === 'true';
   } catch (error) {
     void error;
-    return true;
+    return false;
   }
 }
 
-export default function WritingPanel({ project, onChange, onNavigate, onOpenChatForChapter, initialChapterId, onConsumeInitialChapter }: Props) {
+export default function WritingPanel({ project, saveStatus, writeLocked, onChange, onNavigate, onOpenChatForChapter, initialChapterId, onConsumeInitialChapter }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
   const initialSelection = resolveInitialWritingSelection(project, initialChapterId, readLastWritingLocation(project.id));
@@ -87,6 +98,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   const initialChapter = project.chapters.find(c => c.id === initialSelection.chapterId) ?? null;
   const [aiMode, setAiMode] = useState<AIMode>(() => resolveDefaultAiMode(initialChapter, getWritingMode(project)));
   const [aiInput, setAiInput] = useState('');
+  const [sceneRewriteFocus, setSceneRewriteFocus] = useState<SceneRewriteFocus | ''>('');
   const [contextMode, setContextMode] = useState<'auto' | 'assisted' | 'professional'>('auto');
   const [inputBudget, setInputBudget] = useState('');
   const { pending, requestReview } = useWritingReview();
@@ -106,18 +118,24 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   const [accepting, setAccepting] = useState(false);
   const [acceptError, setAcceptError] = useState('');
   const [copied, setCopied] = useState(false);
-  const [aiOpen, setAiOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1200 : false));
   const [immersive, setImmersive] = useState(false);
+  const [mobileTree, setMobileTree] = useState(false);
+  useEffect(() => {
+    const compact = window.matchMedia('(max-width: 1199px)');
+    const closeDrawer = () => { if (compact.matches) setAiOpen(false); };
+    compact.addEventListener('change', closeDrawer);
+    return () => compact.removeEventListener('change', closeDrawer);
+  }, []);
   const [candidateId, setCandidateId] = useState<string>();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selection, setSelection] = useState<TextSelection | null>(null);
   const [rewriteOriginal, setRewriteOriginal] = useState('');
-  const [extractingMemory, setExtractingMemory] = useState(false);
   const [memoryNotice, setMemoryNotice] = useState('');
-  const [autoExtractOnComplete, setAutoExtractOnComplete] = useState<boolean>(readAutoExtractPreference);
+  const [autoExtractOnComplete, setAutoExtractOnComplete] = useState(readAutoExtractPreference);
+  const addingChapter = useRef(false);
   const [chapterDiffInfo, setChapterDiffInfo] = useState<ChapterMemoryDiffInfo | null>(null);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
-  const [diffRefreshTick, setDiffRefreshTick] = useState(0);
   const [deaiBaseText, setDeaiBaseText] = useState('');
   const [deaiResult, setDeaiResult] = useState('');
   const [deaiLoading, setDeaiLoading] = useState(false);
@@ -135,6 +153,16 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   const [sectionSplitCandidateId, setSectionSplitCandidateId] = useState<string | undefined>(undefined);
   const [splittingSections, setSplittingSections] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const focusChapter = useRef<string | null>(null);
+  const activeChapter = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activeChapter.current = selectedId;
+    if (selectedId && focusChapter.current === selectedId) {
+      focusChapter.current = null;
+      textareaRef.current?.focus();
+    }
+    return () => { activeChapter.current = null; };
+  }, [project.id, selectedId]);
   const aiPreviewRef = useRef<HTMLDivElement>(null);
 
   void promptTick;
@@ -181,6 +209,12 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   }, [session]);
 
   const selected = project.chapters.find(c => c.id === selectedId);
+  const { jobState } = activity;
+  const extractingMemory = !!selected && canPerform('memory', jobState, selected.id) === 'block';
+  const writingBlocked = writeLocked || canPerform('write', jobState) === 'block';
+  const blockedRef = useRef(writingBlocked);
+  useLayoutEffect(() => { blockedRef.current = writingBlocked; }, [writingBlocked]);
+  const restricted = writeLocked || canPerform('destructive', jobState) === 'block';
   useEffect(() => {
     setSpeakerId(''); setAiSceneId(''); setPovEntityId(''); setDisclosure('pov_only');
     setFlashbackEnabled(false); setFlashbackOrder(''); setFlashbackTimelineId('main'); setFlashbackChapterId('');
@@ -207,7 +241,68 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
     : undefined;
   const draftedSectionCount = selectedScenes.filter(s => Boolean(s.drafted)).length;
   const hasSelectedStale = Boolean(selected?.outlineStale || selectedVolume?.outlineStale);
-  const totalWords = project.chapters.reduce((s, c) => s + c.wordCount, 0);
+  const [openThreads, setOpenThreads] = useState<Array<{ title: string }>>([]);
+  const [chapterMemoryState, setChapterMemoryState] = useState<{
+    discovered: number;
+    pending: number;
+    low: number;
+    review: number;
+    conflict: number;
+    unknown: number;
+    accepted: number;
+    rejected: number;
+    invalid: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const sub = liveQuery(() => db.plotThreads.where('projectId').equals(project.id).toArray()).subscribe({
+      next: rows => {
+        setOpenThreads(
+          rows
+            .filter(t => t.status === 'open' || t.status === 'developing')
+            .sort((a, b) => (b.lastProgressChapter ?? 0) - (a.lastProgressChapter ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+            .map(t => ({ title: t.title })),
+        );
+      },
+      error: session.onError,
+    });
+    return () => sub.unsubscribe();
+  }, [project.id, session.onError]);
+
+  useEffect(() => {
+    if (!selected?.id) {
+      setChapterMemoryState(null);
+      return;
+    }
+    const chapterId = selected.id;
+    const currentVersionId = selected.currentVersionId;
+    const chapterSnapshot = { id: selected.id, currentVersionId: selected.currentVersionId, content: selected.content };
+    const sub = liveQuery(async () => {
+      const [versions, candidates, proposals, sources, conflicts] = await Promise.all([
+        db.documentVersions.where('projectId').equals(project.id).filter(v => v.chapterId === chapterId).toArray(),
+        db.aiCandidates.where('projectId').equals(project.id).filter(c => c.targetType === 'memory').toArray(),
+        db.memoryProposals.where('projectId').equals(project.id).toArray(),
+        db.memorySources.where('projectId').equals(project.id).filter(s => s.chapterId === chapterId).toArray(),
+        db.memoryConflicts.where('projectId').equals(project.id).toArray(),
+      ]);
+      const result = memorySummary(
+        { projectId: project.id, versions, chapters: [chapterSnapshot], candidates },
+        { proposals, sources, conflicts },
+      );
+      const targetVersionId = currentVersionId ?? versions.sort((a, b) => b.revision - a.revision)[0]?.id;
+      const counts = targetVersionId ? result.versions.get(targetVersionId) : undefined;
+      if (!counts) return null;
+      const { discovered, pending, low, review, conflict, unknown, accepted, rejected, invalid } = counts;
+      if (discovered + pending + accepted + rejected + invalid === 0) return null;
+      return { discovered, pending, low, review, conflict, unknown, accepted, rejected, invalid };
+    }).subscribe({
+      next: value => setChapterMemoryState(value),
+      error: session.onError,
+    });
+    return () => sub.unsubscribe();
+  }, [project.id, selected?.id, selected?.currentVersionId, selected?.content, session.onError]);
+
+  const totalWords = useMemo(() => project.chapters.reduce((s, c) => s + c.wordCount, 0), [project.chapters]);
   const writtenChapterCount = project.chapters.filter(c => c.content.trim().length > 0).length;
   const volumeGroups = groupChaptersByVolume(project.volumes, project.chapters);
 
@@ -252,7 +347,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [project.id, selected?.id, selected?.content, diffRefreshTick]);
+  }, [project.id, selected?.id, selected?.content, jobState.notice?.id]);
 
   const captureSelection = () => {
     const el = textareaRef.current;
@@ -268,20 +363,63 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
     if (aiMode !== 'rewrite') setSelection(null);
   };
 
-  const addChapter = () => {
-    const volume = project.volumes.find(v => v.id === selected?.volumeId) || project.volumes[0] || { ...newVolume(1), title: `第1${labels.volume}` };
-    const ch = { ...newChapter(project.chapters.length + 1, volume.id), title: `第${project.chapters.length + 1}${labels.chapter}` };
-    const updated = { ...project, volumes: project.volumes.length ? project.volumes : [volume], chapters: [...project.chapters, ch] };
-    onChange({ ...updated, chapters: orderChapters(updated) });
+  const selectChapter = (ch: Chapter, focusEditor = false) => {
+    if (aiLoading || deaiLoading || accepting) return;
+    focusChapter.current = focusEditor ? ch.id : null;
+    setMobileTree(false);
     setSelectedId(ch.id);
-    setExpandedVolumeIds(prev => {
-      const next = new Set(prev);
-      next.add(volume.id);
-      return next;
-    });
+    setExpandedVolumeIds(prev => new Set(prev).add(ch.volumeId));
+    if (focusEditor) setAiMode(resolveDefaultAiMode(ch, writingMode));
+    setAiResult(''); setResultChapterId(null); setCandidateId(undefined); setAcceptError(''); setSelection(null); setRewriteOriginal(''); setMemoryNotice(''); setActiveSectionSceneId(undefined); setSectionSplitCandidateId(undefined); resetDeaiState();
+  };
+
+  const addChapter = async (target?: Volume) => {
+    if (addingChapter.current || writingBlocked) return;
+    const volume = target || project.volumes.find(v => v.id === selected?.volumeId) || project.volumes[0] || { ...newVolume(1), title: `第1${labels.volume}` };
+    let source = project;
+    if (writingMode === 'web') {
+      if (saveStatus === 'error') return;
+      addingChapter.current = true;
+      try {
+        const pending = await pendingEpisodePlan(project.id, volume.id);
+        const current = session.getCurrent();
+        if (!current || current.id !== project.id || activeChapter.current !== selectedId) return;
+        if (blockedRef.current) {
+          setMemoryNotice(project.lang === 'ja' ? '処理中です。少し待ってから追加してください。' : '正在处理作品，请稍后再添加。');
+          return;
+        }
+        if (pending) {
+          setMemoryNotice(project.lang === 'ja' ? 'この編には確認待ちの構成案があります。' : '本篇已有待审话纲，请先接受或拒绝后再添加。');
+          return;
+        }
+        if (current.chapters.length !== project.chapters.length || current.volumes.length !== project.volumes.length
+          || (current.volumes.length && !current.volumes.some(v => v.id === volume.id))) return;
+        source = current;
+      } catch (error) {
+        session.onError(error);
+        return;
+      } finally { addingChapter.current = false; }
+    }
+    const number = source.chapters.length + 1;
+    const unit = writingMode === 'web' && project.lang === 'ja' ? '話' : labels.chapter;
+    const ch = { ...newChapter(number, volume.id), title: `第${number}${unit}` };
+    const volumes = source.volumes.length ? source.volumes : [volume];
+    const updated = { ...source, volumes, chapters: [...source.chapters, ch] };
+    if (writingMode === 'web') {
+      if (!hasSerialOrder(updated)) {
+        session.onError(new Error(project.lang === 'ja' ? '編と話数を確認し、末尾に追加してください。' : '请核对篇序和话号，在全书末尾追加。'));
+        return;
+      }
+      const count = updated.chapters.filter(c => c.volumeId === volume.id).length;
+      if (count > 500) { session.onError(new Error(project.lang === 'ja' ? '500話に達しました。次の編を作成してください。' : '本篇已满 500 话，请开启下一篇。')); return; }
+      updated.volumes = volumes.map(v => v.id === volume.id ? { ...v, targetChapterCount: Math.max(v.targetChapterCount, count) } : v);
+    }
+    onChange({ ...updated, chapters: orderChapters(updated) });
+    selectChapter(ch, true);
   };
 
   const deleteChapter = (id: string) => {
+    if (restricted) return;
     if (!window.confirm(`确定删除这一${labels.chapter}？已有正文版本仍可从备份与版本记录中恢复。`)) return;
     const removed = project.chapters.find(c => c.id === id);
     const chapters = project.chapters
@@ -300,7 +438,10 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
     if (selection && content.slice(selection.start, selection.end) !== selection.text) {
       setSelection(null);
     }
-    onChange({ ...project, chapters: project.chapters.map(c => c.id === selected.id ? { ...c, content, wordCount } : c) });
+    const revised = writingMode === 'web' && selected.status === 'complete' && selected.content !== content;
+    if (revised) setMemoryNotice('');
+    onChange({ ...project, chapters: project.chapters.map(c => c.id === selected.id
+      ? { ...c, content, wordCount, status: revised ? 'draft' : c.status } : c) });
   };
 
   const exportTxt = () => {
@@ -341,7 +482,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
 
   const triggerQuickSplitSections = async () => {
     if (!selected) return;
-    const release = activity.begin('写作台智能拆节', { chapterId: selected.id, volumeId: selected.volumeId });
+    const release = activity.begin('写作台智能拆节', { chapterId: selected.id, volumeId: selected.volumeId }, undefined, 'plan');
     if (!release) return;
     setResultChapterId(selected.id);
     setSplittingSections(true);
@@ -367,7 +508,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
     const activeProject = overrideProject ?? project;
     const targetChapter = overrideChapter ?? selected;
     if (!targetChapter) return;
-    const release = activity.begin(undefined, { chapterId: targetChapter.id, volumeId: targetChapter.volumeId });
+    const release = activity.begin(undefined, { chapterId: targetChapter.id, volumeId: targetChapter.volumeId }, undefined, 'draft');
     if (!release) return;
     setResultChapterId(targetChapter.id);
     setAcceptError('');
@@ -469,7 +610,10 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
         await saveDraft(aiMode, fullContent, result);
       } else if (aiMode === 'rewrite') {
         if (!selection || !selection.text.trim()) throw new Error('请先在左侧正文框中选中需要改写的片段');
-        result = await rewriteSelection(currentProject, latestChapter, selection.text, aiInput, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives, timeOverride);
+        const rewriteInstruction = sceneRewriteFocus
+          ? buildSceneRewriteInstruction(sceneRewriteFocus, currentProject.lang, aiInput)
+          : aiInput;
+        result = await rewriteSelection(currentProject, latestChapter, selection.text, rewriteInstruction, disclosure, aiSceneId || undefined, povEntityId || undefined, onDelta, directives, timeOverride);
         setAiResult(result);
         const fullContent = applySelectionReplacement(latestChapter.content, selection.start, selection.end, selection.text, result);
         setRewriteOriginal(selection.text);
@@ -552,7 +696,7 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   ) => {
     if (!selected || !targetText.trim()) return;
     const targetChapterId = selected.id;
-    const release = activity.begin(undefined, { chapterId: selected?.id, volumeId: selected?.volumeId });
+    const release = activity.begin(undefined, { chapterId: selected?.id, volumeId: selected?.volumeId }, undefined, 'draft');
     if (!release) return;
     setResultChapterId(targetChapterId);
     setAcceptError('');
@@ -633,81 +777,42 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
   };
 
   const toggleAutoExtractOnComplete = () => {
-    setAutoExtractOnComplete(prev => {
-      const next = !prev;
-      try {
-        globalThis.localStorage?.setItem(AUTO_EXTRACT_ON_COMPLETE_KEY, String(next));
-      } catch (error) {
-        void error;
-      }
-      return next;
-    });
-  };
-
-  const extractChapterMemory = async (
-    mode: 'auto' | 'full' | 'incremental' = 'auto',
-    override?: { chapterId: string; chapterNumber: number; content: string; trigger?: 'manual' | 'complete' },
-  ) => {
-    const targetChapterId = override?.chapterId ?? selected?.id;
-    const targetChapterNumber = override?.chapterNumber ?? selected?.number;
-    const targetContent = override?.content ?? selected?.content ?? '';
-    if (!targetChapterId || !targetChapterNumber || !targetContent.trim()) return;
-    const release = activity.begin(undefined, { chapterId: targetChapterId, volumeId: project.chapters.find(c => c.id === targetChapterId)?.volumeId });
-    if (!release) return;
-    setExtractingMemory(true);
-    setMemoryNotice('');
+    const next = !autoExtractOnComplete;
+    if (next && !window.confirm(project.lang === 'ja'
+      ? '完成時に本文・関連設定と確定済みの記憶をモデルに送信します。料金が発生する場合があります。いつでもオフにできます。自動抽出を有効にしますか？'
+      : '开启后，每次完稿保存成功时会将本章正文、相关设定和已确认记忆发送给模型，可能产生费用。结果需你审核，可随时关闭。开启自动提取？')) return;
     try {
-      const ensureSnapshot = () => session.runExclusive(async () => {
-        await session.saveNow();
-        const latestProject = session.getCurrent();
-        const latestChapter = latestProject?.chapters.find(c => c.id === targetChapterId) ?? selected;
-        const current = latestChapter?.currentVersionId
-          ? await versionService.getById(latestChapter.currentVersionId)
-          : undefined;
-        if (current && latestChapter && current.content === latestChapter.content) return current;
-        const versionId = await versionService.createSnapshot(project.id, targetChapterId, 'manual_snapshot', '记忆提取前快照');
-        await session.reload();
-        const created = await versionService.getById(versionId);
-        if (!created) throw new Error('无法读取已创建的章节版本快照');
-        return created;
-      });
-
-      const snapshot = await ensureSnapshot();
-      const result = await session.runExclusive(async () => {
-        await session.saveNow();
-        const extracted = await extractSingleChapterMemory(project.id, targetChapterId, {
-          mode, signal: release.signal, ensureSnapshot: async () => snapshot,
-        });
-        await session.reload();
-        return extracted;
-      });
-
-      if (result.skipReason === 'empty') {
-        setMemoryNotice('本章没有正文，已跳过记忆提取。');
-      } else if (result.skipped && result.skipReason === 'synced') {
-        setMemoryNotice(`第${targetChapterNumber}章正文与上次记忆提取完全一致，无需重复提取。`);
-      } else {
-        const prefix = override?.trigger === 'complete' ? '已完稿并自动提取：' : '';
-        const modeText = result.modeUsed === 'incremental' && result.diffSummary
-          ? `增量 Diff（+${result.diffSummary.addedParagraphs}/-${result.diffSummary.removedParagraphs} 段）`
-          : '全量';
-        const warningText = result.warnings.length ? `（${result.warnings.join('；')}）` : '';
-        setMemoryNotice(`${prefix}已从第${targetChapterNumber}章通过${modeText}提取 ${result.proposalCount} 条记忆候选${warningText}，请到候选审核中确认后入库。`);
-      }
-      setDiffModalOpen(false);
-      setDiffRefreshTick(t => t + 1);
-    } catch (error) {
-      setMemoryNotice(release.signal.aborted ? '记忆提取已取消。' : '提取失败，正文已保留，可重新提取。');
-      if (!release.signal.aborted) session.onError(error);
-    } finally {
-      setExtractingMemory(false);
-      release();
+      globalThis.localStorage.setItem(AUTO_EXTRACT_ON_COMPLETE_KEY, String(next));
+    } catch {
+      session.onError(new Error('无法保存自动提取偏好，本次选择仅在当前写作页有效。'));
     }
+    setAutoExtractOnComplete(next);
   };
 
-  const toggleChapterComplete = () => {
+  const extractChapterMemory = (mode: 'auto' | 'full' | 'incremental', saved?: Chapter) => {
+    const chapter = saved ?? selected;
+    if (!chapter?.content.trim()) return;
+    if (!hasConfiguredLLM()) {
+      session.onError(new Error('请先配置 AI 接口，再提取记忆。'));
+      return;
+    }
+    try {
+      activity.jobs.enqueue({
+        projectId: project.id, chapterId: chapter.id, volumeId: chapter.volumeId,
+        number: chapter.number, unit: project.lang === 'ja' && writingMode === 'web' ? '話' : labels.chapter,
+        contentHash: sha256Sync(chapter.content), baseVersionId: chapter.currentVersionId,
+        status: chapter.status, automatic: !!saved, mode,
+      }, createMemoryWorker(session));
+      setMemoryNotice('');
+      setDiffModalOpen(false);
+    } catch (error) { session.onError(error); }
+  };
+
+  const toggleChapterComplete = async () => {
     if (!selected) return;
     const willComplete = selected.status !== 'complete';
+    if (willComplete && !selected.content.trim()) return;
+    setMemoryNotice('');
     onChange({
       ...project,
       chapters: project.chapters.map(chapter =>
@@ -716,13 +821,17 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
           : chapter,
       ),
     });
-    if (willComplete && autoExtractOnComplete && selected.content.trim() && hasConfiguredLLM() && !aiLoading && !deaiLoading && !extractingMemory) {
-      void extractChapterMemory('auto', {
-        chapterId: selected.id,
-        chapterNumber: selected.number,
-        content: selected.content,
-        trigger: 'complete',
-      });
+    try {
+      await session.saveNow();
+    } catch {
+      // ProjectStore already exposes the failed save and retry action in the editor.
+      return;
+    }
+    const current = session.getCurrent();
+    const saved = current?.chapters.find(c => c.id === selected.id);
+    if (current?.id !== project.id || activeChapter.current !== selected.id || saved?.content !== selected.content || saved.status !== 'complete') return;
+    if (willComplete && autoExtractOnComplete && hasConfiguredLLM() && !aiLoading && !deaiLoading) {
+      extractChapterMemory('auto', saved);
     }
   };
 
@@ -778,574 +887,756 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
     }
   }, [selected?.id, selected?.content, barState.mode]);
 
+  const currentSceneTitle = activeTargetScene?.title?.trim() || (selectedScenes.length ? `第 ${selectedScenes.findIndex(s => s.id === activeTargetScene?.id) + 1} 节` : '');
+  const contextModeText = contextMode === 'auto' ? '自动' : contextMode === 'assisted' ? '辅助' : '专业';
+
   return (
-    <div style={{ display: 'flex', height: '100%', width: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', position: 'relative' }}>
+    <div className="relative flex h-full w-full min-h-0 min-w-0 overflow-hidden bg-paper-100">
 
       {pending && <WritingReviewDialog {...pending} professional={contextMode === 'professional'} />}
-      {/* 章节列表（沉浸模式隐藏） */}
-      {!immersive && (
-        <div style={{ width: 196, flexShrink: 0, minHeight: 0, borderRight: '1px solid #ede9e3', background: '#fafaf9', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={{ padding: '12px', borderBottom: '1px solid #ede9e3', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
+
+      {/* 左侧分卷章节树（沉浸模式隐藏） */}
+      {(!immersive || !selected) && (
+        <aside className={`${mobileTree || !selected ? 'flex' : 'hidden'} w-full md:flex md:w-56 shrink-0 min-h-0 flex-col overflow-hidden border-r border-paper-300 bg-paper-200`}>
+          <div className="flex shrink-0 items-center justify-between border-b border-paper-300 px-3.5 py-3">
+            {selected && <button type="button" className="p-1 md:hidden" title="关闭目录" aria-label="关闭目录" onClick={() => setMobileTree(false)}><X size={16} /></button>}
             <div>
-              <p style={{ fontSize: 12, fontWeight: 500, color: '#78716c' }}>{labels.chapter}</p>
-              <p style={{ fontSize: 11, color: '#c4bfbb', marginTop: 2 }}>{totalWords.toLocaleString()} 字</p>
+              <p className="text-xs font-semibold text-stone-800">目录 · {labels.chapter}</p>
+              <p className="mt-0.5 text-[11px] text-stone-400 tabular-nums">{totalWords.toLocaleString()} 字</p>
             </div>
-            <button aria-label="添加正文章节" disabled={aiLoading || deaiLoading || accepting} onClick={addChapter} style={{ padding: 4, border: 'none', background: 'transparent', cursor: aiLoading || deaiLoading || accepting ? 'not-allowed' : 'pointer', color: '#e11d5a', opacity: aiLoading || deaiLoading || accepting ? 0.4 : 1 }}>
-              <Plus size={14} />
+            <button
+              type="button"
+              aria-label="添加正文章节"
+              disabled={aiLoading || deaiLoading || accepting || writingBlocked || (writingMode === 'web' && saveStatus === 'error')}
+              onClick={() => addChapter()}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-rose-600 transition-colors hover:bg-paper-50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Plus size={15} />
             </button>
           </div>
-          <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '6px' }} className="scrollbar-thin">
-            {project.chapters.length === 0 && <p style={{ fontSize: 12, color: '#d6d3d1', textAlign: 'center', marginTop: 24 }}>点击 + 新建{labels.chapter}</p>}
+
+          <div className="scrollbar-thin flex-1 min-h-0 overflow-auto p-2">
+            {project.chapters.length === 0 && (
+              <p className="mt-6 text-center text-xs text-stone-400">点击 + 新建{labels.chapter}</p>
+            )}
             {volumeGroups.map(group => {
               const isExpanded = expandedVolumeIds.has(group.volumeId);
               const volHeading = group.volumeNumber !== undefined
                 ? `第${group.volumeNumber}${labels.volume}${group.volumeTitle ? ` · ${group.volumeTitle}` : ''}`
                 : group.volumeTitle;
               return (
-                <div key={group.volumeId} style={{ marginBottom: 4 }}>
+                <div key={group.volumeId} className="mb-1">
                   <button
                     type="button"
                     aria-expanded={isExpanded}
                     title={volHeading}
                     onClick={() => toggleVolumeExpanded(group.volumeId)}
-                    style={{
-                      width: '100%', display: 'flex', alignItems: 'center', gap: 4,
-                      padding: '6px 6px', border: 'none', borderRadius: 6,
-                      background: 'transparent', cursor: 'pointer', textAlign: 'left',
-                      color: '#57534e', fontSize: 12, fontWeight: 600,
-                    }}
+                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs font-semibold text-stone-700 transition-colors hover:bg-paper-100/70"
                   >
-                    {isExpanded ? <ChevronDown size={13} className="text-stone-400 shrink-0" /> : <ChevronRight size={13} className="text-stone-400 shrink-0" />}
-                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{volHeading}</span>
-                    <span style={{ fontSize: 10, color: '#a8a29e', fontWeight: 500, flexShrink: 0 }}>{group.chapters.length}</span>
+                    {isExpanded ? <ChevronDown size={13} className="shrink-0 text-stone-400" /> : <ChevronRight size={13} className="shrink-0 text-stone-400" />}
+                    <span className="flex-1 truncate">{volHeading}</span>
+                    <span className="shrink-0 text-[10px] font-medium text-stone-400 tabular-nums">{group.chapters.length}</span>
                   </button>
                   {isExpanded && (
-                    <div style={{ paddingLeft: 6, marginTop: 2 }}>
+                    <div className="mt-1 space-y-1 pl-2">
                       {group.chapters.length === 0 && (
-                        <p style={{ fontSize: 11, color: '#d6d3d1', padding: '4px 8px' }}>暂无{labels.chapter}</p>
+                        <p className="px-2 py-1 text-[11px] text-stone-400">暂无{labels.chapter}</p>
                       )}
-                      {group.chapters.map(ch => (
-                        <div
-                          key={ch.id}
-                          onClick={() => {
-                            if (aiLoading || deaiLoading || accepting) return;
-                            setSelectedId(ch.id); setAiResult(''); setResultChapterId(null); setCandidateId(undefined); setAcceptError(''); setSelection(null); setRewriteOriginal(''); setMemoryNotice(''); setActiveSectionSceneId(undefined); setSectionSplitCandidateId(undefined); resetDeaiState();
-                          }}
-                          className="chapter-card"
-                          style={{
-                            background: selectedId === ch.id ? 'rgba(225,29,90,0.08)' : undefined,
-                            boxShadow: selectedId === ch.id ? 'inset 3px 0 0 #e11d5a' : undefined,
-                            position: 'relative',
-                            opacity: aiLoading || deaiLoading || accepting ? 0.65 : 1,
-                            cursor: aiLoading || deaiLoading || accepting ? 'not-allowed' : 'pointer',
-                          }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                            <p title={`第${ch.number}${labels.chapter} ${ch.title}`} style={{ fontSize: 12, fontWeight: 500, color: selectedId === ch.id ? '#e11d5a' : '#44403c', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              第{ch.number}{labels.chapter} {ch.title}
-                            </p>
-                            <button disabled={aiLoading || deaiLoading || accepting} onClick={e => { e.stopPropagation(); deleteChapter(ch.id); }}
-                              style={{ padding: 2, border: 'none', background: 'transparent', cursor: 'pointer', color: '#d6d3d1', flexShrink: 0, opacity: 0 }}
-                              className="delete-btn">
-                              <Trash2 size={11} />
-                            </button>
+                      {group.chapters.map(ch => {
+                        const isSelected = selectedId === ch.id;
+                        const isDone = ch.status === 'complete';
+                        return (
+                          <div
+                            key={ch.id}
+                            onClick={() => selectChapter(ch)}
+                            className={`chapter-card group relative border ${
+                              isSelected
+                                ? 'selected border-paper-300'
+                                : 'border-transparent'
+                            } ${aiLoading || deaiLoading || accepting ? 'cursor-not-allowed opacity-65' : 'cursor-pointer'}`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  isSelected ? 'bg-rose-600' : isDone ? 'bg-celadon-600' : 'bg-paper-400'
+                                }`}
+                              />
+                              <p
+                                title={`第${ch.number}${labels.chapter} ${ch.title}`}
+                                className={`flex-1 truncate text-xs ${
+                                  isSelected ? 'font-semibold text-stone-900' : 'font-medium text-stone-700'
+                                }`}
+                              >
+                                第{ch.number}{labels.chapter} {ch.title}
+                              </p>
+                              <button
+                                type="button"
+                                disabled={restricted || aiLoading || deaiLoading || accepting}
+                                onClick={e => { e.stopPropagation(); deleteChapter(ch.id); }}
+                                className="delete-btn shrink-0 rounded p-0.5 text-stone-300 opacity-0 transition-opacity hover:text-rose-600"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                            <p className="mt-1 pl-3 text-[11px] text-stone-400 tabular-nums">{ch.wordCount.toLocaleString()} 字</p>
                           </div>
-                          <p style={{ fontSize: 11, color: '#a8a29e', marginTop: 2 }}>{ch.wordCount.toLocaleString()} 字</p>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
-        </div>
+        </aside>
       )}
 
-      {/* 写作区 */}
+      {/* 中央写作与右侧 AI 助手区 */}
       {selected ? (
-        <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: 'flex', overflow: 'hidden' }}>
-          {/* 正文编辑器 */}
-          <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column', background: '#fff', overflow: 'hidden' }}>
-            <div style={{ padding: '10px 24px', borderBottom: '1px solid #f5f5f4', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexShrink: 0 }}>
-              <h2 style={{ fontSize: 14, fontWeight: 600, color: '#1c1917' }}>
-                {writingMode === 'web' && selectedVolume
-                  ? `第${selectedVolume.number}篇 · 第${selected.number}话　${selected.title}`
-                  : `第${selected.number}章　${selected.title}`}
-                {writingMode === 'web' && (
-                  <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 400, color: '#a8a29e' }}>已写 {writtenChapterCount} 话</span>
-                )}
-              </h2>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                <span style={{ fontSize: 12, color: '#a8a29e' }}>{selected.wordCount.toLocaleString()} 字</span>
-                {onOpenChatForChapter && (
-                  <button onClick={() => onOpenChatForChapter(selected.id)}
-                    title="带着本章上下文进入多轮 AI 创作讨论室"
-                    style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #ede9e3', borderRadius: 8, background: '#fff', color: '#78716c', fontSize: 12, cursor: 'pointer' }}>
-                    <MessageSquare size={12} /> 讨论本章
-                  </button>
-                )}
-                <button onClick={toggleChapterComplete}
-                  title={selected.status === 'complete' ? '继续编辑本章' : autoExtractOnComplete ? '将本章标记为完稿并自动提取记忆候选' : '将本章标记为完稿'}
-                  style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #ede9e3', borderRadius: 8, background: selected.status === 'complete' ? '#ecfdf5' : '#fff', color: selected.status === 'complete' ? '#047857' : '#78716c', fontSize: 12, cursor: 'pointer' }}>
-                  <Check size={12} /> {selected.status === 'complete' ? '已完稿' : '标记完稿'}
-                </button>
-                <button
-                  onClick={toggleAutoExtractOnComplete}
-                  title="切换：标记完稿时是否自动触发记忆提取（结果先进入候选审核区）"
-                  style={{
-                    display: 'flex', alignItems: 'center', gap: 4, padding: '5px 8px',
-                    border: `1px solid ${autoExtractOnComplete ? '#a7f3d0' : '#ede9e3'}`, borderRadius: 8,
-                    background: autoExtractOnComplete ? '#ecfdf5' : '#fff',
-                    color: autoExtractOnComplete ? '#047857' : '#a8a29e',
-                    fontSize: 11, cursor: 'pointer',
-                  }}
-                >
-                  {autoExtractOnComplete ? '完稿自动提:开' : '完稿自动提:关'}
-                </button>
-                <button onClick={exportTxt} title="导出全文 TXT"
-                  style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #ede9e3', borderRadius: 8, background: '#fff', color: '#78716c', fontSize: 12, cursor: 'pointer' }}>
-                  <Download size={12} /> 导出
-                </button>
-                {chapterDiffInfo?.syncStatus === 'modified' && (
-                  <button
-                    onClick={() => setDiffModalOpen(true)}
-                    title={`正文相对上次记忆提取已变更（+${chapterDiffInfo.addedParagraphs}/-${chapterDiffInfo.removedParagraphs} 段），点击查看 Diff 对比并增量提取`}
-                    style={{
-                      display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px',
-                      border: '1px solid #fcd34d', borderRadius: 8, background: '#fffbeb',
-                      color: '#b45309', fontSize: 12, cursor: 'pointer', fontWeight: 500,
-                    }}
-                  >
-                    <GitCompare size={12} />
-                    变更对比 (+{chapterDiffInfo.addedParagraphs}/-{chapterDiffInfo.removedParagraphs})
-                  </button>
-                )}
-                <button onClick={() => void extractChapterMemory('auto')} disabled={aiLoading || extractingMemory || !selected.content.trim()}
-                  title={chapterDiffInfo?.syncStatus === 'modified' ? '正文已修改，点击按 Diff 增量提取变更部分记忆' : '从当前章节提取记忆候选'}
-                  style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #ede9e3', borderRadius: 8, background: '#fff', color: '#78716c', fontSize: 12, cursor: 'pointer', opacity: !selected.content.trim() ? 0.5 : 1 }}>
-                  {extractingMemory ? <Loader2 size={12} className="animate-spin" /> : <Database size={12} />}
-                  {chapterDiffInfo?.syncStatus === 'modified' ? '增量提取' : '提取记忆'}
-                </button>
-                <button onClick={() => setHistoryOpen(true)} title="查看版本历史"
-                  style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', border: '1px solid #ede9e3', borderRadius: 8, background: '#fff', color: '#78716c', fontSize: 12, cursor: 'pointer' }}>
-                  <History size={12} /> 版本
-                </button>
-                <button onClick={() => setImmersive(!immersive)} title="沉浸模式"
-                  style={{ padding: '5px 8px', border: '1px solid #ede9e3', borderRadius: 8, background: '#fff', color: '#78716c', cursor: 'pointer', display: 'flex', alignItems: 'center' }}>
-                  {immersive ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-                </button>
-                <button onClick={() => setAiOpen(!aiOpen)}
-                  style={{
-                    display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px',
-                    border: `1px solid ${aiOpen ? '#ffc7d8' : '#ede9e3'}`, borderRadius: 8,
-                    background: aiOpen ? '#fff1f5' : '#fff', color: aiOpen ? '#e11d5a' : '#78716c',
-                    fontSize: 12, cursor: 'pointer',
-                  }}>
-                  <Wand2 size={12} /> AI 助手
-                </button>
-              </div>
-            </div>
-            {memoryNotice && (
-              <div role="status" style={{ padding: '8px 32px', background: '#ecfdf5', borderBottom: '1px solid #a7f3d0', color: '#065f46', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                <span>{memoryNotice}</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {onNavigate && (
-                    <button onClick={() => onNavigate('candidates')} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '3px 10px', borderRadius: 6, border: '1px solid #6ee7b7', background: '#fff', color: '#047857', fontSize: 12, cursor: 'pointer' }}>
-                      前往候选审核 <ArrowRight size={11} />
+        <div className={`${mobileTree && !immersive ? 'hidden md:flex' : 'flex'} min-h-0 min-w-0 flex-1 overflow-hidden`}>
+          {/* 悬浮象牙纸白稿纸区 */}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-paper-100 p-2 sm:p-4">
+            <div className="paper-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
+
+              {/* 克制稿纸顶栏 */}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-paper-200 px-5 py-3">
+                <div className="flex min-w-0 items-baseline gap-2.5">
+                  {!immersive && <button type="button" className="shrink-0 self-center p-1 md:hidden" title="打开目录" aria-label="打开目录" onClick={() => setMobileTree(true)}><BookOpen size={16} /></button>}
+                  <h2 className="truncate font-serif text-[15px] font-semibold text-stone-900">
+                    {writingMode === 'web' && selectedVolume
+                      ? `第${selectedVolume.number}篇 · 第${selected.number}话　${selected.title}`
+                      : `第${selected.number}章　${selected.title}`}
+                  </h2>
+                  {writingMode === 'web' && (
+                    <span className="shrink-0 text-[11px] text-stone-400 tabular-nums">已写 {writtenChapterCount} 话</span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onOpenChatForChapter && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenChatForChapter(selected.id)}
+                      disabled={restricted}
+                      title="带着本章上下文进入多轮 AI 创作讨论室"
+                      className="inline-flex items-center gap-1 rounded-lg border border-paper-300 bg-paper-50 px-2.5 py-1 text-xs text-stone-600 transition-colors hover:bg-paper-100 hover:text-stone-900"
+                    >
+                      <MessageSquare size={12} /> 讨论
                     </button>
                   )}
-                  <button onClick={() => setMemoryNotice('')} title="关闭提示" style={{ border: 'none', background: 'transparent', color: '#047857', cursor: 'pointer', display: 'flex' }}><X size={13} /></button>
+
+                  <div className="inline-flex items-center overflow-hidden rounded-lg border border-paper-300 bg-paper-50">
+                    <button
+                      type="button"
+                      onClick={toggleChapterComplete}
+                      disabled={writingBlocked || accepting || (selected.status !== 'complete' && !selected.content.trim())}
+                      title={selected.status === 'complete' ? '继续编辑本章' : autoExtractOnComplete ? '将本章标记为完稿并自动提取记忆候选' : '将本章标记为完稿'}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                        selected.status === 'complete'
+                          ? 'bg-celadon-50 font-medium text-celadon-700'
+                          : 'text-stone-600 hover:bg-paper-100'
+                      }`}
+                    >
+                      <Check size={12} /> {selected.status !== 'complete' ? '完稿' : saveStatus === 'error' ? '完稿未保存'
+                        : saveStatus === 'dirty' || saveStatus === 'saving' ? '保存中…' : '已完稿'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleAutoExtractOnComplete}
+                      disabled={!allowsCollaboration(project, 'autoMemory')}
+                      role="switch" aria-checked={autoExtractOnComplete && allowsCollaboration(project, 'autoMemory')} aria-label="完稿时自动提取记忆"
+                      title={allowsCollaboration(project, 'autoMemory')
+                        ? '切换：标记完稿时是否自动触发记忆提取（结果先进入候选审核区）'
+                        : '编辑陪写模式下不允许自动提取记忆，请手动整理或切换协作模式'}
+                      className={`border-l border-paper-300 px-2 py-1 text-[11px] transition-colors ${
+                        autoExtractOnComplete ? 'bg-celadon-50/70 text-celadon-700' : 'text-stone-400 hover:text-stone-600'
+                      }`}
+                    >
+                      {autoExtractOnComplete ? '自动提:开' : '自动提:关'}
+                    </button>
+                  </div>
+
+                  {chapterDiffInfo?.syncStatus === 'modified' && (
+                    <button
+                      type="button"
+                      onClick={() => setDiffModalOpen(true)}
+                      title={`正文相对上次记忆提取已变更（+${chapterDiffInfo.addedParagraphs}/-${chapterDiffInfo.removedParagraphs} 段），点击查看 Diff 对比并增量提取`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-ochre-200 bg-ochre-50 px-2.5 py-1 text-xs font-medium text-ochre-700 transition-colors hover:bg-ochre-100"
+                    >
+                      <GitCompare size={12} />
+                      +{chapterDiffInfo.addedParagraphs}/-{chapterDiffInfo.removedParagraphs}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void extractChapterMemory('auto')}
+                    disabled={writingBlocked || aiLoading || extractingMemory || !selected.content.trim()}
+                    title={chapterDiffInfo?.syncStatus === 'modified' ? '正文已修改，点击按 Diff 增量提取变更部分记忆' : '从当前章节提取记忆候选'}
+                    className="inline-flex items-center gap-1 rounded-lg border border-paper-300 bg-paper-50 px-2.5 py-1 text-xs text-stone-600 transition-colors hover:bg-paper-100 hover:text-stone-900 disabled:opacity-45"
+                  >
+                    {extractingMemory ? <Loader2 size={12} className="animate-spin" /> : <Database size={12} />}
+                    {chapterDiffInfo?.syncStatus === 'modified' ? '增量提取' : '提取记忆'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setHistoryOpen(true)}
+                    disabled={restricted}
+                    title="查看版本历史"
+                    aria-label="查看版本历史"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-paper-300 bg-paper-50 text-stone-600 transition-colors hover:bg-paper-100 hover:text-stone-900"
+                  >
+                    <History size={13} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={exportTxt}
+                    title="导出全文 TXT"
+                    aria-label="导出全文 TXT"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-paper-300 bg-paper-50 text-stone-600 transition-colors hover:bg-paper-100 hover:text-stone-900"
+                  >
+                    <Download size={13} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setImmersive(!immersive)}
+                    title={immersive ? '退出沉浸模式' : '沉浸模式'}
+                    aria-label={immersive ? '退出沉浸模式' : '沉浸模式'}
+                    className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                      immersive
+                        ? 'border-ink-900 bg-ink-900 text-paper-50'
+                        : 'border-paper-300 bg-paper-50 text-stone-600 hover:bg-paper-100 hover:text-stone-900'
+                    }`}
+                  >
+                    {immersive ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAiOpen(!aiOpen)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      aiOpen
+                        ? 'border-rose-200 bg-rose-50 text-rose-700'
+                        : 'border-paper-300 bg-paper-50 text-stone-700 hover:bg-paper-100'
+                    }`}
+                  >
+                    <Wand2 size={12} /> AI 助手
+                  </button>
                 </div>
               </div>
-            )}
-            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '24px 48px' }} className="scrollbar-thin">
-              <div style={{ maxWidth: 820, margin: '0 auto', width: '100%', minHeight: '100%', display: 'flex', flexDirection: 'column' }}>
-                {hasSelectedStale && selected && (
-                  <div role="status" style={{ marginBottom: 16, padding: '10px 14px', borderRadius: 10, background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: 12, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                    <span>上层规划曾有修改，当前{selectedVolume?.outlineStale ? labels.volumeOutline : ''}{selectedVolume?.outlineStale && selected?.outlineStale ? '与' : ''}{selected?.outlineStale ? labels.chapterOutline : ''}处于「待复核」状态，确认前会暂停 AI 生成。</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <button onClick={() => {
-                        let next = selectedVolume?.outlineStale ? confirmVolumeOutlinesReviewed(project, selectedVolume.id, false) : project;
-                        if (selected.outlineStale) {
-                          next = { ...next, chapters: next.chapters.map(c => c.id === selected.id ? { ...c, outlineStale: false } : c) };
-                        }
-                        onChange(next);
-                        if (aiResult.startsWith('错误：')) setAiResult('');
-                      }} style={{ padding: '4px 10px', borderRadius: 6, border: 'none', background: '#d97706', color: '#fff', fontSize: 12, cursor: 'pointer', fontWeight: 500 }}>
-                        确认规划无误，解除当前待复核
+
+              {writingMode === 'web' && onNavigate && selected.content.trim() && (
+                <SerialNextStep key={`${project.id}:${selected.id}`} project={project} chapter={selected} saveStatus={saveStatus} onChange={onChange}
+                  disabled={accepting || aiLoading || deaiLoading || writingBlocked || splittingSections}
+                  onOpen={chapter => selectChapter(chapter, true)} onAdd={addChapter} onNavigate={onNavigate} />
+              )}
+              {extractingMemory && <p role="status" className="shrink-0 border-b border-ochre-200 bg-ochre-50 px-5 py-1.5 text-xs text-ochre-700">
+                {project.lang === 'ja' ? '記憶を抽出中です。本文や完成状態を変更すると、古い結果は反映されません。' : `本${labels.chapter}正在提取记忆。修改正文或完稿状态会使旧结果失效。`}
+              </p>}
+              {memoryNotice && (
+                <div role="status" className="flex shrink-0 items-center justify-between gap-3 border-b border-celadon-200 bg-celadon-50 px-5 py-2 text-xs text-celadon-700">
+                  <span>{memoryNotice}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onNavigate && !restricted && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('candidates')}
+                        className="inline-flex items-center gap-1 rounded-md border border-celadon-200 bg-paper-50 px-2.5 py-0.5 text-xs font-medium text-celadon-700 hover:bg-celadon-100"
+                      >
+                        前往候选审核 <ArrowRight size={11} />
                       </button>
-                      {onNavigate && (
-                        <>
-                          <button onClick={() => onNavigate('volumes')} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fcd34d', background: '#fff', color: '#92400e', fontSize: 12, cursor: 'pointer' }}>查看{labels.volumeOutline}</button>
-                          <button onClick={() => onNavigate('plot')} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fcd34d', background: '#fff', color: '#92400e', fontSize: 12, cursor: 'pointer' }}>查看{labels.chapterOutline}</button>
-                        </>
-                      )}
+                    )}
+                    <button type="button" onClick={() => setMemoryNotice('')} title="关闭提示" className="text-celadon-700 hover:opacity-75">
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {chapterMemoryState && !extractingMemory && (
+                <div role="status" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-paper-300 bg-paper-50 px-5 py-1.5 text-xs text-stone-700">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="font-medium text-ink-800">{project.lang === 'ja' ? '本話の記憶変化' : `本${labels.chapter}记忆变化`}：</span>
+                    {chapterMemoryState.discovered > 0 && (
+                      <span className="text-aiiro-700">
+                        {project.lang === 'ja'
+                          ? `${chapterMemoryState.discovered} 件の変化候補（設定未反映）`
+                          : `发现 ${chapterMemoryState.discovered} 项变化，尚未写入设定`}
+                      </span>
+                    )}
+                    {chapterMemoryState.pending > 0 && (
+                      <span>
+                        {project.lang === 'ja' ? '確認待ち ' : '待审 '}
+                        {chapterMemoryState.pending}
+                        （{project.lang === 'ja' ? '低リスク' : '低风险'} {chapterMemoryState.low} / {project.lang === 'ja' ? '要確認' : '需复核'} {chapterMemoryState.review} / {project.lang === 'ja' ? '競合' : '冲突'} {chapterMemoryState.conflict}
+                        {chapterMemoryState.unknown > 0 ? ` / ${project.lang === 'ja' ? '未分類' : '未分类'} ${chapterMemoryState.unknown}` : ''}）
+                      </span>
+                    )}
+                    {(chapterMemoryState.accepted > 0 || chapterMemoryState.rejected > 0 || chapterMemoryState.invalid > 0) && (
+                      <span className="text-stone-500">
+                        {project.lang === 'ja'
+                          ? `確定 ${chapterMemoryState.accepted} · 却下 ${chapterMemoryState.rejected} · 失効 ${chapterMemoryState.invalid}`
+                          : `已确认 ${chapterMemoryState.accepted} · 拒绝 ${chapterMemoryState.rejected} · 失效 ${chapterMemoryState.invalid}`}
+                      </span>
+                    )}
+                  </div>
+                  {onNavigate && !restricted && (chapterMemoryState.discovered > 0 || chapterMemoryState.pending > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(chapterMemoryState.discovered > 0 ? 'candidates' : 'memory')}
+                      className="inline-flex items-center gap-1 rounded-md border border-paper-300 bg-white px-2 py-0.5 text-xs font-medium text-ink-800 hover:bg-paper-100"
+                    >
+                      {chapterMemoryState.discovered > 0
+                        ? (project.lang === 'ja' ? '候補を確認' : '查看提取候选')
+                        : (project.lang === 'ja' ? '記憶を審査' : '前往审核记忆')}
+                      <ArrowRight size={11} />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 稿纸内部滚动区 */}
+              <div className="scrollbar-thin flex-1 min-h-0 overflow-y-auto px-6 py-5 sm:px-10">
+                <div className="mx-auto flex min-h-full w-full max-w-[740px] flex-col gap-3">
+                  <BookProgress project={project} openThreads={openThreads}
+                    onChooseBatch={count => onChange({ ...project, webSerial: { ...project.webSerial, rollingCount: count } })}
+                    onContinue={() => {
+                      const currentIndex = project.chapters.findIndex(chapter => chapter.id === selected?.id);
+                      const next = currentIndex >= 0 ? project.chapters[currentIndex + 1] : undefined;
+                      if (next) selectChapter(next, true); else addChapter();
+                    }}
+                    onAdjustTarget={targetWords => onChange({ ...project, targetLength: String(targetWords) })}
+                    onPlanEnding={() => onNavigate?.('plot')} />
+
+                  {/* 常驻 POV 与场景上下文胶囊条 */}
+                  <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-paper-300 bg-paper-100/80 px-3.5 py-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${focus?.issue ? 'bg-ochre-600' : 'bg-aiiro-600'}`} />
+                      <span className={`truncate ${focus?.issue ? 'font-medium text-ochre-700' : 'text-stone-700'}`}>
+                        {focus
+                          ? focus.issue || [
+                              focus.narrator ? `${focus.narrator.name}视角` : '全知视角',
+                              disclosure === 'pov_only' ? label('严格限知', '一元視点') : disclosure === 'pov_plus_tagged' ? label('限知＋伏笔', '伏線付き') : label('全知', '全知視点'),
+                              currentSceneTitle,
+                              aiMode === 'dialogue' && speaker ? `${speaker.name}发言` : '',
+                              flashbackEnabled && flashbackOrder ? `回忆时刻 ${flashbackOrder}` : '',
+                            ].filter(Boolean).join(' · ')
+                          : `${selected.wordCount.toLocaleString()} 字 · ${currentSceneTitle || '自由写作'}`}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="rounded bg-paper-50 px-2 py-0.5 text-[11px] text-stone-500 border border-paper-300">
+                        {contextModeText}模式
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAiOpen(true)}
+                        className="text-[11px] font-medium text-aiiro-600 hover:underline"
+                      >
+                        调整
+                      </button>
                     </div>
                   </div>
-                )}
 
-                {(acceptError || barState.deaiError || barState.aiError) && (
-                  <div role="alert" style={{ marginBottom: 16, padding: '10px 14px', borderRadius: 10, background: '#fff1f2', border: '1px solid #fecdd3', color: '#9f1239', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                    <span>{acceptError || barState.deaiError || barState.aiError}</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                      {!acceptError && barState.deaiError && deaiBaseText && (
-                        <button onClick={() => void runDeaiPolish(deaiBaseText, deaiSourceKind, deaiSelectionSnapshot)} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fda4af', background: '#fff', color: '#be123c', fontSize: 12, cursor: 'pointer' }}>
-                          重试去味
+                  {hasSelectedStale && selected && (
+                    <div role="status" className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-ochre-200 bg-ochre-50 px-4 py-2.5 text-xs text-ochre-700">
+                      <span>上层规划曾有修改，当前{selectedVolume?.outlineStale ? labels.volumeOutline : ''}{selectedVolume?.outlineStale && selected?.outlineStale ? '与' : ''}{selected?.outlineStale ? labels.chapterOutline : ''}处于「待复核」状态，确认前会暂停 AI 生成。</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={restricted}
+                          onClick={() => {
+                            let next = selectedVolume?.outlineStale ? confirmVolumeOutlinesReviewed(project, selectedVolume.id, false) : project;
+                            if (selected.outlineStale) {
+                              next = { ...next, chapters: next.chapters.map(c => c.id === selected.id ? { ...c, outlineStale: false } : c) };
+                            }
+                            onChange(next);
+                            if (aiResult.startsWith('错误：')) setAiResult('');
+                          }}
+                          className="rounded-md bg-ochre-600 px-2.5 py-1 text-xs font-medium text-paper-50 hover:bg-ochre-700"
+                        >
+                          确认规划无误，解除待复核
                         </button>
-                      )}
-                      {!acceptError && barState.aiError && (
-                        <button onClick={() => void runAI(selected, activeSectionSceneId)} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid #fda4af', background: '#fff', color: '#be123c', fontSize: 12, cursor: 'pointer' }}>
-                          重试
-                        </button>
-                      )}
-                      <button onClick={() => { if (acceptError) setAcceptError(''); else if (barState.deaiError) resetDeaiState(); else setAiResult(''); }} title="关闭错误提示" style={{ border: 'none', background: 'transparent', color: '#be123c', cursor: 'pointer', display: 'flex' }}>
-                        <X size={13} />
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {barState.mode === 'deai' ? (
-                  <div ref={aiPreviewRef} className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                    <div style={{ padding: '12px 16px', borderRadius: 12, background: '#fffbeb', border: '1px solid #fde68a', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 13, fontWeight: 600, color: '#92400e' }}>
-                          {deaiLoading ? '正在去 AI 味精修…' : '去 AI 味前后对比（未写入正典，确认后生效）'}
-                        </span>
-                        {deaiBeforeAnalysis && deaiAfterAnalysis && (
-                          <span style={{ fontSize: 11, color: '#047857', background: '#ecfdf5', padding: '2px 8px', borderRadius: 999, border: '1px solid #a7f3d0' }}>
-                            AI 味命中 {deaiBeforeAnalysis.totalHits} → {deaiAfterAnalysis.totalHits}
-                          </span>
+                        {onNavigate && !restricted && (
+                          <>
+                            <button type="button" onClick={() => onNavigate('volumes')} className="rounded-md border border-ochre-200 bg-paper-50 px-2.5 py-1 text-xs text-ochre-700">查看{labels.volumeOutline}</button>
+                            <button type="button" onClick={() => onNavigate('plot')} className="rounded-md border border-ochre-200 bg-paper-50 px-2.5 py-1 text-xs text-ochre-700">查看{labels.chapterOutline}</button>
+                          </>
                         )}
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <ModuleModelPicker moduleKey="deai" compact />
-                        <div style={{ display: 'flex', gap: 4 }}>
-                          {(['diff', 'split', 'after'] as DeaiViewMode[]).map(mode => (
-                            <button key={mode} onClick={() => setDeaiViewMode(mode)}
-                              style={{
-                                padding: '3px 9px', fontSize: 11, borderRadius: 6, border: '1px solid #fde68a', cursor: 'pointer',
-                                background: deaiViewMode === mode ? '#fef3c7' : '#fff',
-                                color: deaiViewMode === mode ? '#92400e' : '#78716c',
-                                fontWeight: deaiViewMode === mode ? 600 : 400,
-                              }}>
-                              {mode === 'diff' ? '红删绿增' : mode === 'split' ? '原稿对照' : '仅看去味稿'}
-                            </button>
+                    </div>
+                  )}
+
+                  {(acceptError || barState.deaiError || barState.aiError) && (
+                    <div role="alert" className="mb-4 flex items-center justify-between gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
+                      <span>{acceptError || barState.deaiError || barState.aiError}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {!acceptError && barState.deaiError && deaiBaseText && (
+                          <button type="button" disabled={restricted} onClick={() => void runDeaiPolish(deaiBaseText, deaiSourceKind, deaiSelectionSnapshot)} className="rounded-md border border-rose-200 bg-paper-50 px-2.5 py-1 text-xs text-rose-700">
+                            重试去味
+                          </button>
+                        )}
+                        {!acceptError && barState.aiError && (
+                          <button type="button" disabled={restricted} onClick={() => void runAI(selected, activeSectionSceneId)} className="rounded-md border border-rose-200 bg-paper-50 px-2.5 py-1 text-xs text-rose-700">
+                            重试
+                          </button>
+                        )}
+                        <button type="button" onClick={() => { if (acceptError) setAcceptError(''); else if (barState.deaiError) resetDeaiState(); else setAiResult(''); }} title="关闭错误提示" className="text-rose-700">
+                          <X size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {barState.mode === 'deai' ? (
+                    <div ref={aiPreviewRef} className="animate-fade-in flex flex-col gap-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-ochre-200 bg-ochre-50 px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-ochre-700">
+                            {deaiLoading ? '正在去 AI 味精修…' : '去 AI 味前后对比（未写入正典，确认后生效）'}
+                          </span>
+                          {deaiBeforeAnalysis && deaiAfterAnalysis && (
+                            <span className="rounded-full border border-celadon-200 bg-celadon-50 px-2 py-0.5 text-[11px] text-celadon-700">
+                              AI 味命中 {deaiBeforeAnalysis.totalHits} → {deaiAfterAnalysis.totalHits}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <ModuleModelPicker moduleKey="deai" compact />
+                          <div className="flex gap-1">
+                            {(['diff', 'split', 'after'] as DeaiViewMode[]).map(mode => (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => setDeaiViewMode(mode)}
+                                className={`rounded-md border px-2.5 py-1 text-[11px] transition-colors ${
+                                  deaiViewMode === mode
+                                    ? 'border-ochre-200 bg-ochre-100 font-semibold text-ochre-700'
+                                    : 'border-paper-300 bg-paper-50 text-stone-600'
+                                }`}
+                              >
+                                {mode === 'diff' ? '红删绿增' : mode === 'split' ? '原稿对照' : '仅看去味稿'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {deaiBeforeAnalysis && deaiBeforeAnalysis.findings.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {deaiBeforeAnalysis.findings.slice(0, 8).map((item, idx) => (
+                            <span key={idx} className="rounded-full border border-ochre-200 bg-ochre-50 px-2 py-0.5 text-[11px] text-ochre-700">
+                              {item.label} ×{item.count}
+                            </span>
                           ))}
                         </div>
-                      </div>
-                    </div>
+                      )}
 
-                    {deaiBeforeAnalysis && deaiBeforeAnalysis.findings.length > 0 && (
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                        {deaiBeforeAnalysis.findings.slice(0, 8).map((item, idx) => (
-                          <span key={idx} style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999, background: '#fff7ed', color: '#9a3412', border: '1px solid #fed7aa' }}>
-                            {item.label} ×{item.count}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    {deaiLoading || deaiViewMode === 'after' ? (
-                      <div className="writing-area" style={{ fontSize: 16, color: '#1c1917', background: '#fafaf9', borderRadius: 12, padding: '18px 22px', border: '1px solid #ede9e3', whiteSpace: 'pre-wrap', lineHeight: 2.2, maxWidth: 'none' }}>
-                        {deaiResult || '正在分析句式与禁用词…'}
-                      </div>
-                    ) : deaiViewMode === 'split' ? (
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 }}>
-                        <div style={{ padding: '14px 16px', borderRadius: 12, background: '#fef2f2', border: '1px solid #fecaca', fontSize: 14, color: '#7f1d1d', whiteSpace: 'pre-wrap', lineHeight: 2 }}>
-                          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>去味前原稿</div>
-                          {deaiBaseText}
+                      {deaiLoading || deaiViewMode === 'after' ? (
+                        <div className="writing-area max-w-none whitespace-pre-wrap rounded-xl border border-paper-300 bg-paper-100/60 px-5 py-4 text-base leading-[2.2] text-stone-900">
+                          {deaiResult || '正在分析句式与禁用词…'}
                         </div>
-                        <div style={{ padding: '14px 16px', borderRadius: 12, background: '#f0fdf4', border: '1px solid #bbf7d0', fontSize: 14, color: '#14532d', whiteSpace: 'pre-wrap', lineHeight: 2 }}>
-                          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>去 AI 味后</div>
-                          {deaiResult}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="writing-area" style={{ fontSize: 16, color: '#1c1917', background: '#fafaf9', borderRadius: 12, padding: '18px 22px', border: '1px solid #ede9e3', whiteSpace: 'pre-wrap', lineHeight: 2.2, maxWidth: 'none' }}>
-                        {deaiParagraphDiff.map((row, idx) => (
-                          <div key={idx} style={{
-                            marginBottom: 6,
-                            padding: row.kind === 'equal' ? 0 : '2px 8px',
-                            borderRadius: 6,
-                            background: row.kind === 'removed' ? '#fee2e2' : row.kind === 'added' ? '#dcfce7' : 'transparent',
-                            color: row.kind === 'removed' ? '#991b1b' : row.kind === 'added' ? '#166534' : '#1c1917',
-                            textDecoration: row.kind === 'removed' ? 'line-through' : 'none',
-                          }}>
-                            {row.text || '\u00A0'}
+                      ) : deaiViewMode === 'split' ? (
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                          <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-sm leading-loose text-rose-900 whitespace-pre-wrap">
+                            <div className="mb-2 text-xs font-semibold">去味前原稿</div>
+                            {deaiBaseText}
                           </div>
-                        ))}
-                      </div>
-                    )}
+                          <div className="rounded-xl border border-celadon-200 bg-celadon-50/70 p-4 text-sm leading-loose text-celadon-700 whitespace-pre-wrap">
+                            <div className="mb-2 text-xs font-semibold">去 AI 味后</div>
+                            {deaiResult}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="writing-area max-w-none whitespace-pre-wrap rounded-xl border border-paper-300 bg-paper-100/60 px-5 py-4 text-base leading-[2.2] text-stone-900">
+                          {deaiParagraphDiff.map((row, idx) => (
+                            <div
+                              key={idx}
+                              className={`mb-1.5 rounded-md ${row.kind === 'equal' ? '' : 'px-2 py-0.5'} ${
+                                row.kind === 'removed'
+                                  ? 'bg-rose-100 text-rose-900 line-through'
+                                  : row.kind === 'added'
+                                    ? 'bg-celadon-100 text-celadon-700'
+                                    : ''
+                              }`}
+                            >
+                              {row.text || '\u00A0'}
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
-                    {!deaiLoading && deaiBaseText && (
-                      <div style={{ paddingTop: 10, borderTop: '1px dashed #ede9e3', display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <input
-                          value={quickBannedInput}
-                          onChange={e => setQuickBannedInput(e.target.value)}
-                          placeholder="发现残留禁用词？输入后追加并重跑（逗号分隔）"
-                          className="field-input"
-                          style={{ flex: 1, fontSize: 12, padding: '6px 10px' }}
+                      {!deaiLoading && deaiBaseText && (
+                        <div className="flex items-center gap-2 border-t border-dashed border-paper-300 pt-2.5">
+                          <input
+                            value={quickBannedInput}
+                            onChange={e => setQuickBannedInput(e.target.value)}
+                            placeholder="发现残留禁用词？输入后追加并重跑（逗号分隔）"
+                            className="field-input flex-1 py-1.5 px-2.5 text-xs"
+                          />
+                          <select
+                            value={quickBanScope}
+                            onChange={e => setQuickBanScope(e.target.value as 'project' | 'global')}
+                            className="field-input w-20 py-1.5 px-2 text-xs"
+                          >
+                            <option value="project">{label('本作', 'この作品')}</option>
+                            <option value="global">{label('全局', '全作品')}</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => void addQuickBannedWordsAndRerun()}
+                            disabled={restricted || !quickBannedInput.trim() || deaiLoading}
+                            className="shrink-0 rounded-lg border border-ochre-200 bg-ochre-50 px-3 py-1.5 text-xs text-ochre-700 hover:bg-ochre-100 disabled:opacity-45"
+                          >
+                            追加并重跑
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      {(barState.hasProse || barState.mode !== 'ai') && (
+                        <textarea
+                          ref={textareaRef}
+                          value={selected.content}
+                          readOnly={writeLocked || aiLoading || deaiLoading || accepting}
+                          onChange={e => updateContent(e.target.value)}
+                          onSelect={captureSelection}
+                          onMouseUp={captureSelection}
+                          onKeyUp={captureSelection}
+                          placeholder={'　　开始写作……\n\n　　每段首行缩进，保持细腻的动作与感官描写。'}
+                          className="writing-area w-full resize-none border-none bg-transparent text-stone-900 outline-none"
+                          style={{
+                            minHeight: barState.mode === 'ai' ? 140 : 460,
+                            overflow: barState.mode === 'ai' ? 'auto' : 'hidden',
+                          }}
                         />
-                        <select
-                          value={quickBanScope}
-                          onChange={e => setQuickBanScope(e.target.value as 'project' | 'global')}
-                          className="field-input"
-                          style={{ width: 76, fontSize: 12, padding: '6px 8px' }}
+                      )}
+
+                      {barState.mode === 'ai' && (
+                        <div
+                          ref={aiPreviewRef}
+                          className={`animate-fade-in flex flex-col gap-2.5 ${
+                            barState.hasProse ? 'mt-5 border-t border-dashed border-rose-300 pt-4' : ''
+                          }`}
                         >
-                          <option value="project">{label('本作', 'この作品')}</option>
-                          <option value="global">{label('全局', '全作品')}</option>
-                        </select>
-                        <button
-                          onClick={() => void addQuickBannedWordsAndRerun()}
-                          disabled={!quickBannedInput.trim() || deaiLoading}
-                          style={{ padding: '6px 12px', fontSize: 12, borderRadius: 8, border: '1px solid #fde68a', background: '#fffbeb', color: '#b45309', cursor: 'pointer', whiteSpace: 'nowrap' }}
-                        >
-                          追加并重跑
-                        </button>
-                      </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-rose-700">
+                              {aiLoading
+                                ? 'AI 正在生成内容…'
+                                : rewriteDiff
+                                  ? '选区改写对比（待接受）'
+                                  : 'AI 生成内容（待接受，尚未写入正文）'}
+                            </span>
+                            <span className="text-xs text-stone-400 tabular-nums">
+                              {aiResult.replace(/\s/g, '').length.toLocaleString()} 字
+                            </span>
+                          </div>
+                          {rewriteDiff ? (
+                            <div className="writing-area max-w-none whitespace-pre-wrap rounded-xl border border-rose-200 bg-rose-50/50 px-5 py-4 text-base leading-[2.2] text-stone-900">
+                              <span>{rewriteDiff.prefix}</span>
+                              {rewriteDiff.removed && <del className="bg-rose-100 text-rose-900">{rewriteDiff.removed}</del>}
+                              {rewriteDiff.added && <ins className="bg-celadon-100 text-celadon-700 no-underline">{rewriteDiff.added}</ins>}
+                              <span>{rewriteDiff.suffix}</span>
+                            </div>
+                          ) : (
+                            <div
+                              className={`writing-area max-w-none whitespace-pre-wrap text-base leading-[2.3] text-stone-900 ${
+                                barState.hasProse ? 'rounded-xl border border-rose-200 bg-rose-50/40 px-5 py-4' : 'py-1'
+                              }`}
+                            >
+                              {aiResult || '正在等待 AI 返回正文…'}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {barState.showBar && barState.mode === 'ai' && project.lang === 'ja' && candidateId && !aiLoading && selected.id === resultChapterId && (
+                <CandidateExplanation key={candidateId} projectId={project.id} text={aiResult} />
+              )}
+
+              {/* 底部精简悬浮状态条 */}
+              {barState.showBar && (
+                <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-paper-200 bg-paper-50 px-5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 tabular-nums">
+                    <span className={`h-2 w-2 rounded-full ${aiLoading || deaiLoading ? 'bg-ochre-500 animate-pulse' : 'bg-celadon-600'}`} />
+                    {barState.mode === 'ai' && (
+                      <span>{pending ? '尚未发送' : aiLoading ? '流式生成中…' : `AI 候选预览 · ${aiResult.replace(/\s/g, '').length.toLocaleString()} 字`}</span>
+                    )}
+                    {barState.mode === 'ai' && candidateId && !aiLoading && selected.id === resultChapterId && (
+                      <span className="text-stone-400">
+                        输入 {draftUsage?.inputTokens ?? '—'} / 输出 {draftUsage?.outputTokens ?? '—'} · {cacheLabel(draftUsage)}
+                      </span>
+                    )}
+                    {barState.mode === 'deai' && (
+                      <span>
+                        {deaiLoading ? '去 AI 味精修中…' : '去 AI 味预览'}
+                        {deaiBeforeAnalysis && deaiAfterAnalysis ? ` · AI 味 ${deaiBeforeAnalysis.totalHits} → ${deaiAfterAnalysis.totalHits}` : ''}
+                      </span>
+                    )}
+                    {barState.mode === 'prose' && (
+                      <span>
+                        {selected.wordCount.toLocaleString()} 字
+                        {selection ? ` · 已选中 ${selection.text.replace(/\s/g, '').length} 字` : ''}
+                      </span>
                     )}
                   </div>
-                ) : (
-                  <>
-                    {(barState.hasProse || barState.mode !== 'ai') && (
-                      <textarea
-                        ref={textareaRef}
-                        value={selected.content}
-                        readOnly={aiLoading || deaiLoading || accepting}
-                        onChange={e => updateContent(e.target.value)}
-                        onSelect={captureSelection}
-                        onMouseUp={captureSelection}
-                        onKeyUp={captureSelection}
-                        placeholder={'　　开始写作……\n\n　　每段首行缩进，保持第三人称过去时，善用五感描写。'}
-                        className="writing-area"
-                        style={{
-                          width: '100%',
-                          minHeight: barState.mode === 'ai' ? 140 : 460,
-                          overflow: barState.mode === 'ai' ? 'auto' : 'hidden',
-                          resize: 'none',
-                          background: 'transparent',
-                          border: 'none',
-                          outline: 'none',
-                          color: '#1c1917',
-                        }}
-                      />
-                    )}
 
-                    {barState.mode === 'ai' && (
-                      <div
-                        ref={aiPreviewRef}
-                        className="animate-fade-in"
-                        style={{
-                          marginTop: barState.hasProse ? 20 : 0,
-                          paddingTop: barState.hasProse ? 18 : 0,
-                          borderTop: barState.hasProse ? '1px dashed #fda4af' : 'none',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 10,
-                        }}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {barState.mode === 'prose' && selection && (
+                      <button
+                        type="button"
+                        onClick={() => { setAiOpen(true); setAiMode('rewrite'); }}
+                        title="对当前选中的正文片段进行局部改写"
+                        className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                          <span style={{ fontSize: 12, fontWeight: 600, color: '#be123c' }}>
-                            {aiLoading
-                              ? 'AI 正在生成内容…'
-                              : rewriteDiff
-                                ? '选区改写对比（待接受）'
-                                : 'AI 生成内容（待接受，尚未写入正文）'}
-                          </span>
-                          <span style={{ fontSize: 12, color: '#a8a29e' }}>
-                            {aiResult.replace(/\s/g, '').length.toLocaleString()} 字
-                          </span>
-                        </div>
-                        {rewriteDiff ? (
-                          <div className="writing-area" style={{ fontSize: 16, color: '#1c1917', background: '#fff9fa', borderRadius: 12, padding: '16px 20px', border: '1px solid #fecdd3', whiteSpace: 'pre-wrap', lineHeight: 2.2, maxWidth: 'none' }}>
-                            <span>{rewriteDiff.prefix}</span>
-                            {rewriteDiff.removed && <del style={{ background: '#fee2e2', color: '#991b1b' }}>{rewriteDiff.removed}</del>}
-                            {rewriteDiff.added && <ins style={{ background: '#dcfce7', color: '#166534', textDecoration: 'none' }}>{rewriteDiff.added}</ins>}
-                            <span>{rewriteDiff.suffix}</span>
-                          </div>
-                        ) : (
-                          <div
-                            className="writing-area"
-                            style={{
-                              fontSize: 16,
-                              color: '#1c1917',
-                              background: barState.hasProse ? '#fff9fa' : 'transparent',
-                              borderRadius: barState.hasProse ? 12 : 0,
-                              padding: barState.hasProse ? '16px 20px' : '4px 0',
-                              border: barState.hasProse ? '1px solid #fecdd3' : 'none',
-                              whiteSpace: 'pre-wrap',
-                              lineHeight: 2.3,
-                              maxWidth: 'none',
-                            }}
-                          >
-                            {aiResult || '正在等待 AI 返回正文…'}
-                          </div>
-                        )}
-                      </div>
+                        <Sparkles size={12} /> 改写选区（{selection.text.replace(/\s/g, '').length} 字）
+                      </button>
                     )}
-                  </>
-                )}
-              </div>
+
+                    {barState.showDeaiButton && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (barState.mode === 'ai') {
+                            void runDeaiPolish(aiResult, aiMode === 'rewrite' ? 'selection' : 'ai_result', aiMode === 'rewrite' ? selection : null);
+                          } else {
+                            void runDeaiPolish(selection ? selection.text : selected.content, selection ? 'selection' : 'chapter', selection);
+                          }
+                        }}
+                        disabled={restricted || aiLoading || deaiLoading || accepting}
+                        className="btn-ghost rounded-full px-3 py-1 text-xs"
+                      >
+                        {deaiLoading ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                        {barState.mode === 'prose' && selection ? '去选区 AI 味' : '去 AI 味'}
+                      </button>
+                    )}
+
+                    {barState.showRewriteButton && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (barState.mode === 'deai') {
+                            void runDeaiPolish(deaiBaseText, deaiSourceKind, deaiSelectionSnapshot);
+                          } else {
+                            void runAI(selected, activeSectionSceneId);
+                          }
+                        }}
+                        disabled={restricted || aiLoading || deaiLoading || accepting || splittingSections}
+                        className="btn-ghost rounded-full px-3 py-1 text-xs"
+                      >
+                        <RotateCcw size={12} /> 重写
+                      </button>
+                    )}
+
+                    {barState.showAcceptOriginalButton && (
+                      <button
+                        type="button"
+                        onClick={() => void insertResult()}
+                        disabled={restricted || aiLoading || deaiLoading || accepting}
+                        className="btn-ghost rounded-full px-3 py-1 text-xs"
+                      >
+                        改用原稿
+                      </button>
+                    )}
+
+                    {barState.showCopyButton && (
+                      <button
+                        type="button"
+                        onClick={() => void copyText(barState.mode === 'deai' ? deaiResult : aiResult)}
+                        className="btn-ghost rounded-full px-3 py-1 text-xs"
+                      >
+                        {copied ? <Check size={12} className="text-celadon-600" /> : <Copy size={12} />}
+                        {copied ? '已复制' : '复制'}
+                      </button>
+                    )}
+
+                    {barState.showDiscardButton && (
+                      <button
+                        type="button"
+                        disabled={accepting}
+                        onClick={() => {
+                          setAcceptError('');
+                          if (barState.mode === 'deai') {
+                            resetDeaiState();
+                          } else {
+                            setAiResult('');
+                            setCandidateId(undefined);
+                            setRewriteOriginal('');
+                            setActiveSectionSceneId(undefined);
+                            setResultChapterId(null);
+                          }
+                        }}
+                        className="btn-ghost rounded-full px-3 py-1 text-xs"
+                      >
+                        放弃
+                      </button>
+                    )}
+
+                    {barState.showAcceptButton && (
+                      <button
+                        type="button"
+                        onClick={() => void (barState.mode === 'deai' ? acceptDeaiResult() : insertResult())}
+                        disabled={restricted || aiLoading || deaiLoading || accepting}
+                        className="btn-primary rounded-full px-4 py-1 text-xs"
+                      >
+                        {accepting ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                        {accepting
+                          ? '写入中…'
+                          : barState.mode === 'deai'
+                            ? '接受去味稿'
+                            : aiMode === 'rewrite'
+                              ? '接受替换'
+                              : '接受'}
+                      </button>
+                    )}
+                  </div>
+                </footer>
+              )}
             </div>
-
-            {barState.showBar && barState.mode === 'ai' && project.lang === 'ja' && candidateId && !aiLoading && selected.id === resultChapterId && (
-              <CandidateExplanation key={candidateId} projectId={project.id} text={aiResult} />
-            )}
-            {barState.showBar && (
-              <div style={{ flexShrink: 0, padding: '10px 24px', borderTop: '1px solid #ede9e3', background: '#fafaf9', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <div style={{ fontSize: 12, color: '#78716c', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  {barState.mode === 'ai' && (
-                    <span>{pending ? '尚未发送' : aiLoading ? '流式生成中…' : `AI 候选预览 · ${aiResult.replace(/\s/g, '').length.toLocaleString()} 字`}</span>
-                  )}
-                  {barState.mode === 'ai' && candidateId && !aiLoading && selected.id === resultChapterId && <span>
-                    输入 {draftUsage?.inputTokens ?? '—'} / 输出 {draftUsage?.outputTokens ?? '—'} · {cacheLabel(draftUsage)}
-                  </span>}
-                  {barState.mode === 'deai' && (
-                    <span>
-                      {deaiLoading ? '去 AI 味精修中…' : '去 AI 味预览'}
-                      {deaiBeforeAnalysis && deaiAfterAnalysis ? ` · AI 味 ${deaiBeforeAnalysis.totalHits} → ${deaiAfterAnalysis.totalHits}` : ''}
-                    </span>
-                  )}
-                  {barState.mode === 'prose' && (
-                    <span>
-                      当前正文 {selected.wordCount.toLocaleString()} 字
-                      {selection ? ` · 已选中 ${selection.text.replace(/\s/g, '').length} 字` : ''}
-                    </span>
-                  )}
-                </div>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                  {barState.mode === 'prose' && selection && (
-                    <button
-                      onClick={() => { setAiOpen(true); setAiMode('rewrite'); }}
-                      title="对当前选中的正文片段进行局部改写"
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 12px', border: '1px solid #ffc7d8', borderRadius: 8, background: '#fff1f5', color: '#e11d5a', fontSize: 12, cursor: 'pointer', fontWeight: 500 }}
-                    >
-                      <Sparkles size={12} /> 改写选区（{selection.text.replace(/\s/g, '').length} 字）
-                    </button>
-                  )}
-
-                  {barState.showDeaiButton && (
-                    <button
-                      onClick={() => {
-                        if (barState.mode === 'ai') {
-                          void runDeaiPolish(aiResult, aiMode === 'rewrite' ? 'selection' : 'ai_result', aiMode === 'rewrite' ? selection : null);
-                        } else {
-                          void runDeaiPolish(selection ? selection.text : selected.content, selection ? 'selection' : 'chapter', selection);
-                        }
-                      }}
-                      disabled={aiLoading || deaiLoading || accepting}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 12px', border: '1px solid #fde68a', borderRadius: 8, background: '#fffbeb', color: '#b45309', fontSize: 12, cursor: 'pointer', fontWeight: 500 }}
-                    >
-                      {deaiLoading ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
-                      {barState.mode === 'prose' && selection ? '去选区 AI 味' : '去 AI 味'}
-                    </button>
-                  )}
-
-                  {barState.showRewriteButton && (
-                    <button
-                      onClick={() => {
-                        if (barState.mode === 'deai') {
-                          void runDeaiPolish(deaiBaseText, deaiSourceKind, deaiSelectionSnapshot);
-                        } else {
-                          void runAI(selected, activeSectionSceneId);
-                        }
-                      }}
-                      disabled={aiLoading || deaiLoading || accepting || splittingSections}
-                      className="btn-ghost"
-                      style={{ padding: '6px 12px', fontSize: 12 }}
-                    >
-                      <RotateCcw size={12} /> 重写
-                    </button>
-                  )}
-
-                  {barState.showAcceptOriginalButton && (
-                    <button
-                      onClick={() => void insertResult()}
-                      disabled={aiLoading || deaiLoading || accepting}
-                      className="btn-ghost"
-                      style={{ padding: '6px 12px', fontSize: 12 }}
-                    >
-                      改用原稿
-                    </button>
-                  )}
-
-                  {barState.showCopyButton && (
-                    <button
-                      onClick={() => void copyText(barState.mode === 'deai' ? deaiResult : aiResult)}
-                      className="btn-ghost"
-                      style={{ padding: '6px 12px', fontSize: 12 }}
-                    >
-                      {copied ? <Check size={12} style={{ color: '#22c55e' }} /> : <Copy size={12} />}
-                      {copied ? '已复制' : '复制'}
-                    </button>
-                  )}
-
-                  {barState.showDiscardButton && (
-                    <button
-                      disabled={accepting}
-                      onClick={() => {
-                        setAcceptError('');
-                        if (barState.mode === 'deai') {
-                          resetDeaiState();
-                        } else {
-                          setAiResult('');
-                          setCandidateId(undefined);
-                          setRewriteOriginal('');
-                          setActiveSectionSceneId(undefined);
-                          setResultChapterId(null);
-                        }
-                      }}
-                      className="btn-ghost"
-                      style={{ padding: '6px 12px', fontSize: 12 }}
-                    >
-                      放弃
-                    </button>
-                  )}
-
-                  {barState.showAcceptButton && (
-                    <button
-                      onClick={() => void (barState.mode === 'deai' ? acceptDeaiResult() : insertResult())}
-                      disabled={aiLoading || deaiLoading || accepting}
-                      className="btn-primary"
-                      style={{ padding: '6px 14px', fontSize: 12 }}
-                    >
-                      {accepting ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
-                      {accepting
-                        ? '写入中…'
-                        : barState.mode === 'deai'
-                          ? '接受去味稿'
-                          : aiMode === 'rewrite'
-                            ? '接受替换'
-                            : '接受'}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
           </div>
 
-          {/* AI 助手面板 */}
+          {/* 右侧 AI 写作助手抽屉 */}
           {aiOpen && (
-            <div style={{ width: 300, height: '100%', minHeight: 0, flexShrink: 0, borderLeft: '1px solid #ede9e3', background: '#fafaf9', display: 'flex', flexDirection: 'column', overflow: 'hidden' }} className="animate-fade-in">
-              <div style={{ padding: '12px 16px', borderBottom: '1px solid #ede9e3', flexShrink: 0 }}>
-                <p style={{ fontSize: 13, fontWeight: 600, color: '#1c1917', marginBottom: 8 }}>AI 写作助手</p>
-                <div style={{ marginBottom: 8 }}>
+            <aside className="animate-fade-in flex h-full w-80 max-w-full shrink-0 min-h-0 flex-col overflow-hidden border-l border-paper-300 bg-stone-50 max-[1199px]:absolute max-[1199px]:inset-y-0 max-[1199px]:right-0 max-[1199px]:z-20">
+              <div className="shrink-0 border-b border-paper-300 px-4 py-3">
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-stone-900">AI 写作助手</p>
+                  <button
+                    type="button"
+                    aria-label="收起 AI 写作助手"
+                    onClick={() => setAiOpen(false)}
+                    className="rounded p-1 text-stone-400 hover:bg-paper-200 hover:text-stone-700"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                <div className="mb-2.5">
                   <ModuleModelPicker moduleKey="writing" compact />
                 </div>
-                <div style={{ display: 'flex', gap: 4 }}>
+                <div className="flex gap-1 rounded-xl border border-paper-300 bg-paper-100 p-1">
                   {aiModes.map(m => {
                     const MIcon = m.icon;
+                    const active = aiMode === m.key;
                     return (
-                      <button key={m.key} disabled={aiLoading || deaiLoading || accepting} onClick={() => { setAiMode(m.key); setAiInput(''); }}
-                        style={{
-                          flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4,
-                          padding: '6px 4px', borderRadius: 8, fontSize: 12, border: 'none', cursor: 'pointer',
-                          background: aiMode === m.key ? '#e11d5a' : '#fff',
-                          color: aiMode === m.key ? '#fff' : '#78716c',
-                          boxShadow: aiMode === m.key ? 'none' : 'inset 0 0 0 1px #ede9e3',
-                        }}>
+                      <button
+                        key={m.key}
+                        type="button"
+                        disabled={aiLoading || deaiLoading || accepting}
+                        onClick={() => { setAiMode(m.key); setAiInput(''); }}
+                        className={`flex flex-1 items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bg-rose-600 text-paper-50 shadow-sm'
+                            : 'text-stone-600 hover:bg-paper-50 hover:text-stone-900'
+                        }`}
+                      >
                         <MIcon size={11} />{m.label}
                       </button>
                     );
@@ -1353,354 +1644,491 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                 </div>
               </div>
 
-              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 16px' }} className="scrollbar-thin">
-                <fieldset disabled={aiLoading || deaiLoading || accepting} style={{ border: 'none', padding: 0, margin: 0, minWidth: 0 }}>
-                <div style={{ marginBottom: 10, padding: '8px 10px', borderRadius: 8, background: '#fff', border: '1px solid #ede9e3' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                    <span style={{ fontSize: 11, fontWeight: 600, color: '#57534e' }}>文风与写作 Skill</span>
-                    {onNavigate && (
-                      <button
-                        type="button"
-                        onClick={() => onNavigate('prompts')}
-                        style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#e11d5a', cursor: 'pointer', padding: 0 }}
-                      >
-                        提示词管理 →
-                      </button>
-                    )}
-                  </div>
-                  <select
-                    aria-label="写作文风预设"
-                    value={promptWorkspace.activeStyleId || ''}
-                    onChange={e => {
-                      promptConfigStore.setActiveStyle({ projectId: project.id }, e.target.value);
-                      setPromptTick(v => v + 1);
-                    }}
-                    className="field-input"
-                    style={{ fontSize: 11, padding: '5px 8px', marginBottom: 6 }}
-                  >
-                    <option value="">{label('默认文风（不额外限定）', '既定の文体')}</option>
-                    {promptWorkspace.styles.map(style => (
-                      <option key={style.id} value={style.id}>
-                        {label(style.name, style.nameJa)}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label="叙事人称视角"
-                    value={promptWorkspace.narrativeVoice}
-                    onChange={e => {
-                      promptConfigStore.setNarrativeVoice({ projectId: project.id }, e.target.value as NarrativeVoice);
-                      setPromptTick(v => v + 1);
-                    }}
-                    className="field-input"
-                    style={{ fontSize: 11, padding: '5px 8px', marginBottom: 6 }}
-                  >
-                    {NARRATIVE_VOICE_OPTIONS.map(opt => (
-                      <option key={opt.value || 'default'} value={opt.value}>{voiceLabel(opt.value)}</option>
-                    ))}
-                  </select>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                    {promptWorkspace.skills.map(skill => {
-                      const active = promptWorkspace.activeSkillIds.includes(skill.id);
-                      return (
-                        <button
-                          key={skill.id}
-                          type="button"
-                          title={skill.description}
-                          onClick={() => {
-                            promptConfigStore.toggleSkill({ projectId: project.id }, skill.id);
-                            setPromptTick(v => v + 1);
-                          }}
-                          style={{
-                            fontSize: 10, padding: '2px 6px', borderRadius: 999, cursor: 'pointer',
-                            border: `1px solid ${active ? '#fda4af' : '#e7e5e4'}`,
-                            background: active ? '#fff1f2' : '#fafaf9',
-                            color: active ? '#be123c' : '#78716c',
-                          }}
-                        >
-                          {active ? '✓ ' : ''}{label(skill.name, skill.nameJa)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                {aiMode === 'section' && (
-                  <div style={{ marginBottom: 8, padding: '8px 10px', borderRadius: 8, background: '#fff', border: '1px solid #ede9e3', display: 'flex', flexDirection: 'column', gap: 7 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                      <span style={{ fontSize: 11, fontWeight: 600, color: '#57534e' }}>
-                        {writingMode === 'web' ? '单话目标字数' : '本章目标字数'}
-                      </span>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <input
-                          aria-label={writingMode === 'web' ? '写作台单话目标字数' : '写作台单章目标字数'}
-                          type="number"
-                          min={300}
-                          max={50000}
-                          step={500}
-                          value={effectiveTargetLength}
-                          onChange={e => handleQuickTargetLengthChange(Number(e.target.value))}
-                          className="field-input"
-                          style={{ width: 76, fontSize: 11, padding: '3px 6px', textAlign: 'right' }}
-                        />
-                        <span style={{ fontSize: 11, color: '#a8a29e' }}>字</span>
-                      </div>
-                    </div>
-                    {sectionSplitCandidateId && (
-                      <CandidateBanner
-                        key={sectionSplitCandidateId}
-                        candidateId={sectionSplitCandidateId}
-                        message="拆节方案候选已生成："
-                        onAccepted={() => setSectionSplitCandidateId(undefined)}
-                        onNavigateCandidates={onNavigate ? () => onNavigate('candidates') : undefined}
-                        onDismiss={() => setSectionSplitCandidateId(undefined)}
-                      />
-                    )}
-                    {selectedScenes.length > 0 ? (
-                      <>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: '#78716c' }}>
-                          <span>分节进度：{draftedSectionCount}/{selectedScenes.length} 节已写</span>
-                          <button
-                            type="button"
-                            disabled={splittingSections || aiLoading}
-                            onClick={() => void triggerQuickSplitSections()}
-                            style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#e11d5a', cursor: 'pointer', padding: 0 }}
-                          >
-                            {splittingSections ? '拆节中…' : '重拆未写节'}
-                          </button>
-                        </div>
-                        <div style={{ maxHeight: 132, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }} className="scrollbar-thin">
-                          {selectedScenes.map((s, idx) => {
-                            const isTarget = activeTargetScene?.id === s.id;
-                            return (
-                              <button
-                                key={s.id}
-                                type="button"
-                                onClick={() => {
-                                  setAiSceneId(s.id);
-                                  setPovEntityId('');
-                                  setDisclosure('pov_only');
-                                }}
-                                style={{
-                                  display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
-                                  padding: '4px 7px', borderRadius: 6, textAlign: 'left', cursor: 'pointer',
-                                  border: `1px solid ${isTarget ? '#fda4af' : '#f0ece6'}`,
-                                  background: isTarget ? '#fff1f2' : s.drafted ? '#f0fdf4' : '#fafaf9',
-                                  fontSize: 11,
-                                  color: s.drafted ? '#166534' : isTarget ? '#be123c' : '#57534e',
-                                }}
-                              >
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
-                                  {s.drafted ? '✓' : isTarget ? '▶' : '○'} {idx + 1}. {s.title || '未命名节'}
-                                </span>
-                                {s.targetLength && <span style={{ fontSize: 10, color: '#a8a29e', flexShrink: 0 }}>{s.targetLength}字</span>}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: '#57534e', cursor: 'pointer' }}>
-                          <input
-                            type="checkbox"
-                            checked={autoChainNextSection}
-                            onChange={e => setAutoChainNextSection(e.target.checked)}
-                          />
-                          <span>接受后自动写下一节（每节仍需确认接受）</span>
-                        </label>
-                      </>
-                    ) : (
-                      <div style={{ fontSize: 11, color: '#78716c', lineHeight: 1.5 }}>
-                        {writingMode === 'web' && effectiveTargetLength <= 4500 ? (
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                            <span>Web 短篇单话可直接一次写入，也可拆节：</span>
-                            <button
-                              type="button"
-                              disabled={splittingSections || aiLoading}
-                              onClick={() => void triggerQuickSplitSections()}
-                              style={{ border: '1px solid #ede9e3', borderRadius: 6, background: '#fafaf9', color: '#57534e', padding: '2px 7px', fontSize: 11, cursor: 'pointer', flexShrink: 0 }}
-                            >
-                              {splittingSections ? '拆节中…' : '拆成多节'}
-                            </button>
-                          </div>
-                        ) : (
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                            <span>当前尚未拆节（建议 {getRecommendedSectionCount(effectiveTargetLength, project.lang)} 节）：</span>
-                            <button
-                              type="button"
-                              disabled={splittingSections || aiLoading}
-                              onClick={() => void triggerQuickSplitSections()}
-                              style={{ border: '1px solid #ffc7d8', borderRadius: 6, background: '#fff1f5', color: '#e11d5a', padding: '3px 8px', fontSize: 11, cursor: 'pointer', fontWeight: 500, flexShrink: 0 }}
-                            >
-                              {splittingSections ? '拆节中…' : 'AI 自动拆节'}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-                {(aiMode === 'continue' || aiMode === 'scene') && selectedScenes.length > 0 && (
-                  <div style={{ marginBottom: 8, padding: '7px 9px', borderRadius: 8, background: aiSceneId && activeTargetScene?.targetLength ? '#fff1f2' : '#fffbeb', border: `1px solid ${aiSceneId && activeTargetScene?.targetLength ? '#fecdd3' : '#fde68a'}`, fontSize: 11, color: aiSceneId && activeTargetScene?.targetLength ? '#9f1239' : '#92400e', lineHeight: 1.5 }}>
-                    {aiSceneId && activeTargetScene?.targetLength ? (
-                      <span>已选定场景目标字数：约 {activeTargetScene.targetLength} 字。</span>
-                    ) : (
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <span>当前为短幅模式（约 400～800 字）；本章已规划 {selectedScenes.length} 节（每节约 {activeTargetSectionLength ?? effectiveTargetLength} 字）。</span>
+              <div className="scrollbar-thin flex-1 min-h-0 overflow-y-auto px-4 py-3">
+                <fieldset disabled={restricted || aiLoading || deaiLoading || accepting} className="m-0 min-w-0 border-none p-0 space-y-3">
+                  {/* 文风与写作 Skill 卡 */}
+                  <div className="rounded-xl border border-paper-300 bg-paper-50 p-3">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-stone-700">文风与写作 Skill</span>
+                      {onNavigate && (
                         <button
                           type="button"
-                          onClick={() => setAiMode('section')}
-                          style={{ border: '1px solid #f59e0b', borderRadius: 6, background: '#fff', color: '#b45309', padding: '2px 7px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 500 }}
+                          onClick={() => onNavigate('prompts')}
+                          className="text-[11px] text-rose-600 hover:underline"
                         >
-                          切到按节
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-                <div role="group" aria-label="上下文模式" className="mb-2 flex rounded-lg bg-stone-100 p-1">
-                  {([['auto', '自动', '自動'], ['assisted', '辅助', '補助'], ['professional', '专业', '詳細']] as const).map(([key, zh, ja]) =>
-                    <button key={key} type="button" aria-pressed={contextMode === key} onClick={() => setContextMode(key)}
-                      className={`min-w-0 flex-1 rounded-md py-1 text-xs ${contextMode === key ? 'bg-white text-stone-900 shadow-sm' : 'text-stone-500'}`}>
-                      {label(zh, ja)}
-                    </button>)}
-                </div>
-                {contextMode === 'professional' && <label className="mb-2 block text-xs text-stone-600">输入预算（tokens）
-                  <input type="number" min={1000} max={28000} step={1} className="field-input mt-1" value={inputBudget}
-                    placeholder={`默认 ${aiMode === 'section' || aiMode === 'scene' ? 28000 : 18000}`} onChange={e => setInputBudget(e.target.value)} />
-                </label>}
-                {focus && <p role="status" className="mb-2 text-xs leading-relaxed text-stone-600">
-                  {focus.issue || [focus.reason, focus.narrator && `${focus.narrator.name}视角`, aiMode === 'dialogue' && speaker && `${speaker.name}发言`].filter(Boolean).join(' · ')}
-                </p>}
-                {!!selected.scenes?.length && <div style={{ marginBottom: 8 }}>
-                  <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>目标场景</label>
-                  <select value={aiSceneId} onChange={event => {
-                    const sceneId = event.target.value;
-                    setAiSceneId(sceneId);
-                    setPovEntityId('');
-                    setDisclosure('pov_only');
-                  }} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                    <option value="">{selected.scenes.length > 1 && aiMode !== 'section' ? '请选择场景' : '自动选择'}</option>{selected.scenes.map((scene, index) => <option key={scene.id} value={scene.id}>{index + 1}. {scene.title || '未命名场景'}</option>)}
-                  </select>
-                </div>}
-                <div style={{ marginBottom: 8 }}>
-                  <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>视角角色</label>
-                  <select value={povEntityId} onChange={event => {
-                    const value = event.target.value; setPovEntityId(value);
-                    if (disclosure === 'omniscient') setDisclosure('pov_only');
-                  }} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                    <option value="">沿用场景视角</option>{project.characters.map((character, index) => <option key={character.id} value={character.id}>{index + 1}. {character.name}（{character.role}）</option>)}
-                  </select>
-                </div>
-                <div style={{ marginBottom: 8 }}>
-                  <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>知识披露</label>
-                  <select value={disclosure} onChange={event => {
-                    setDisclosure(event.target.value as typeof disclosure);
-                    if (event.target.value === 'omniscient') setPovEntityId('');
-                  }} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                    <option value="pov_only">{label('严格限知', '一元視点')}</option><option value="pov_plus_tagged">{label('限知＋伏笔标记', '伏線付き')}</option><option value="omniscient">{label('全知', '全知視点')}</option>
-                  </select>
-                </div>
-                <div style={{ marginBottom: 8, padding: '7px 9px', borderRadius: 8, background: '#fff', border: '1px solid #ede9e3' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 500, color: '#57534e', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={flashbackEnabled}
-                      onChange={e => {
-                        const checked = e.target.checked;
-                        setFlashbackEnabled(checked);
-                        if (checked && !flashbackOrder && selected) {
-                          const fallbackOrder = Math.max(1, selected.number - 1);
-                          setFlashbackOrder(String(fallbackOrder));
-                        }
-                      }}
-                    />
-                    <span>回忆 / 倒叙时间截断</span>
-                  </label>
-                  {flashbackEnabled && (
-                    <div style={{ marginTop: 7, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <select
-                        aria-label="回忆锚定章节"
-                        value={flashbackChapterId}
-                        onChange={e => {
-                          const cid = e.target.value;
-                          setFlashbackChapterId(cid);
-                          const ch = project.chapters.find(item => item.id === cid);
-                          if (ch) setFlashbackOrder(String(ch.number));
-                        }}
-                        className="field-input"
-                        style={{ fontSize: 11, padding: '4px 8px' }}
-                      >
-                        <option value="">自定义时刻（或选回忆目标章）</option>
-                        {project.chapters.map(c => (
-                          <option key={c.id} value={c.id}>截至第{c.number}章 · {c.title}</option>
-                        ))}
-                      </select>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <input
-                          aria-label="回忆故事时刻序号"
-                          type="number"
-                          value={flashbackOrder}
-                          onChange={e => setFlashbackOrder(e.target.value)}
-                          placeholder="时刻序号"
-                          className="field-input"
-                          style={{ fontSize: 11, padding: '4px 8px', flex: 1 }}
-                        />
-                        <input
-                          aria-label="回忆时间线"
-                          value={flashbackTimelineId}
-                          onChange={e => setFlashbackTimelineId(e.target.value)}
-                          placeholder="main"
-                          className="field-input"
-                          style={{ fontSize: 11, padding: '4px 8px', width: 72 }}
-                        />
-                      </div>
-                      <p style={{ fontSize: 10, color: '#a8a29e', lineHeight: 1.4 }}>
-                        自动屏蔽该时刻之后的事实、事件、关系变化、新伏笔及后续章原文。
-                      </p>
-                    </div>
-                  )}
-                </div>
-                {project.characters.some(c => c.addressRules?.some(r => r.occasion && r.occasion !== 'general')) && (
-                  <label className="mb-2 block text-xs text-stone-600">{label('称呼场合', '呼び方の場面')}
-                    <select value={occasion} className="field-input mt-1" style={{ fontSize: 12, padding: '6px 10px' }}
-                      onChange={e => setOccasion(e.target.value as SpeechOccasion)}>
-                      {Object.entries(occasions).map(([key, pair]) => <option key={key} value={key}>{label(pair[0], pair[1])}</option>)}
-                    </select>
-                  </label>
-                )}
-                {aiMode === 'rewrite' && (
-                  <div style={{ marginBottom: 8, padding: '8px 10px', borderRadius: 8, background: '#fff', border: '1px solid #ede9e3' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                      <span style={{ fontSize: 11, color: '#78716c', fontWeight: 500 }}>
-                        {selection ? `已锁定选区（${selection.text.replace(/\s/g, '').length} 字）` : '未选中正文片段'}
-                      </span>
-                      {selection && (
-                        <button onClick={() => setSelection(null)} style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#a8a29e', cursor: 'pointer' }}>
-                          清除
+                          提示词管理 →
                         </button>
                       )}
                     </div>
-                    <p style={{ fontSize: 11, color: selection ? '#57534e' : '#a8a29e', lineHeight: 1.5, maxHeight: 54, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {selection ? selection.text : '请在左侧正文编辑框中用鼠标或键盘选中要局部改写的段落。'}
-                    </p>
-                  </div>
-                )}
-                {aiMode === 'dialogue' && (
-                  <div style={{ marginBottom: 8 }}>
-                    <label style={{ display: 'block', fontSize: 11, color: '#a8a29e', marginBottom: 4 }}>说话角色</label>
-                    <select aria-label="说话角色" value={speaker?.id ?? ''}
-                      onChange={e => setSpeakerId(e.target.value)} className="field-input" style={{ fontSize: 12, padding: '6px 10px' }}>
-                      <option value="" disabled>{project.characters.length ? '请选择发言人 / 話者' : '请先添加角色'}</option>
-                      {project.characters.map((c, index) => <option key={c.id} value={c.id}>{index + 1}. {c.name}（{c.role}）</option>)}
+                    <select
+                      aria-label="写作文风预设"
+                      value={promptWorkspace.activeStyleId || ''}
+                      onChange={e => {
+                        promptConfigStore.setActiveStyle({ projectId: project.id }, e.target.value);
+                        setPromptTick(v => v + 1);
+                      }}
+                      className="field-input mb-1.5 py-1.5 px-2.5 text-[11px]"
+                    >
+                      <option value="">{label('默认文风（不额外限定）', '既定の文体')}</option>
+                      {promptWorkspace.styles.map(style => (
+                        <option key={style.id} value={style.id}>
+                          {label(style.name, style.nameJa)}
+                        </option>
+                      ))}
                     </select>
+                    <select
+                      aria-label="叙事人称视角"
+                      value={promptWorkspace.narrativeVoice}
+                      onChange={e => {
+                        promptConfigStore.setNarrativeVoice({ projectId: project.id }, e.target.value as NarrativeVoice);
+                        setPromptTick(v => v + 1);
+                      }}
+                      className="field-input mb-2 py-1.5 px-2.5 text-[11px]"
+                    >
+                      {NARRATIVE_VOICE_OPTIONS.map(opt => (
+                        <option key={opt.value || 'default'} value={opt.value}>{voiceLabel(opt.value)}</option>
+                      ))}
+                    </select>
+                    <div className="flex flex-wrap gap-1">
+                      {promptWorkspace.skills.map(skill => {
+                        const active = promptWorkspace.activeSkillIds.includes(skill.id);
+                        return (
+                          <button
+                            key={skill.id}
+                            type="button"
+                            title={skill.description}
+                            onClick={() => {
+                              promptConfigStore.toggleSkill({ projectId: project.id }, skill.id);
+                              setPromptTick(v => v + 1);
+                            }}
+                            className={`rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                              active
+                                ? 'border-rose-200 bg-rose-50 font-medium text-rose-700'
+                                : 'border-paper-300 bg-paper-100 text-stone-600 hover:bg-paper-200'
+                            }`}
+                          >
+                            {active ? '✓ ' : ''}{label(skill.name, skill.nameJa)}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                )}
-                <textarea value={aiInput} onChange={e => setAiInput(e.target.value)} rows={3}
-                  placeholder={aiModes.find(m => m.key === aiMode)?.placeholder}
-                  className="field-input scrollbar-thin" style={{ resize: 'none', fontSize: 12, lineHeight: 1.7 }} />
+
+                  {/* 分节进度可视化时间轴 */}
+                  {aiMode === 'section' && (
+                    <div className="rounded-xl border border-paper-300 bg-paper-50 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-stone-700">
+                          {writingMode === 'web' ? '单话目标字数' : '本章目标字数'}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <input
+                            aria-label={writingMode === 'web' ? '写作台单话目标字数' : '写作台单章目标字数'}
+                            type="number"
+                            min={300}
+                            max={50000}
+                            step={500}
+                            value={effectiveTargetLength}
+                            onChange={e => handleQuickTargetLengthChange(Number(e.target.value))}
+                            className="field-input w-20 py-1 px-2 text-right text-[11px] tabular-nums"
+                          />
+                          <span className="text-[11px] text-stone-400">字</span>
+                        </div>
+                      </div>
+
+                      {sectionSplitCandidateId && (
+                        <CandidateBanner
+                          key={sectionSplitCandidateId}
+                          candidateId={sectionSplitCandidateId}
+                          message="拆节方案候选已生成："
+                          onAccepted={() => setSectionSplitCandidateId(undefined)}
+                          onNavigateCandidates={onNavigate ? () => onNavigate('candidates') : undefined}
+                          onDismiss={() => setSectionSplitCandidateId(undefined)}
+                        />
+                      )}
+
+                      {selectedScenes.length > 0 ? (
+                        <>
+                          <div className="flex items-center justify-between text-[11px] text-stone-500">
+                            <span className="tabular-nums">分节进度 · {draftedSectionCount}/{selectedScenes.length} 节</span>
+                            <button
+                              type="button"
+                              disabled={splittingSections || aiLoading}
+                              onClick={() => void triggerQuickSplitSections()}
+                              className="text-[11px] font-medium text-rose-600 hover:underline disabled:opacity-45"
+                            >
+                              {splittingSections ? '拆节中…' : '重拆未写节'}
+                            </button>
+                          </div>
+
+                          {/* 竖向时间轴 */}
+                          <div className="scrollbar-thin max-h-40 space-y-1 overflow-y-auto pr-1">
+                            {selectedScenes.map((s, idx) => {
+                              const isTarget = activeTargetScene?.id === s.id;
+                              const isLast = idx === selectedScenes.length - 1;
+                              return (
+                                <button
+                                  key={s.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setAiSceneId(s.id);
+                                    setPovEntityId('');
+                                    setDisclosure('pov_only');
+                                  }}
+                                  className={`relative flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                                    isTarget
+                                      ? 'bg-rose-50/80 font-medium text-rose-700'
+                                      : s.drafted
+                                        ? 'text-celadon-700 hover:bg-paper-100'
+                                        : 'text-stone-600 hover:bg-paper-100'
+                                  }`}
+                                >
+                                  {!isLast && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="absolute left-[14px] top-5 bottom-[-6px] w-px bg-paper-300"
+                                    />
+                                  )}
+                                  <span className="relative z-10 flex min-w-0 flex-1 items-center gap-2">
+                                    <span
+                                      className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border ${
+                                        s.drafted
+                                          ? 'border-celadon-600 bg-celadon-600 text-paper-50'
+                                          : isTarget
+                                            ? 'border-rose-600 bg-paper-50 ring-2 ring-rose-100'
+                                            : 'border-paper-400 bg-paper-50'
+                                      }`}
+                                    >
+                                      {s.drafted ? <Check size={9} strokeWidth={3} /> : isTarget ? <span className="h-1.5 w-1.5 rounded-full bg-rose-600" /> : null}
+                                    </span>
+                                    <span className="truncate">第{idx + 1}节 · {s.title || '未命名节'}</span>
+                                  </span>
+                                  {s.targetLength && <span className="shrink-0 text-[10px] text-stone-400 tabular-nums">{s.targetLength}字</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <label className="flex cursor-pointer items-center gap-1.5 pt-1 text-[11px] text-stone-600">
+                            <input
+                              type="checkbox"
+                              checked={autoChainNextSection}
+                              onChange={e => setAutoChainNextSection(e.target.checked)}
+                            />
+                            <span>接受后自动写下一节（每节仍需确认接受）</span>
+                          </label>
+                        </>
+                      ) : (
+                        <div className="text-[11px] leading-relaxed text-stone-500">
+                          {writingMode === 'web' && effectiveTargetLength <= 4500 ? (
+                            <div className="flex items-center justify-between gap-2">
+                              <span>Web 短篇单话可直接一次写入，也可拆节：</span>
+                              <button
+                                type="button"
+                                disabled={splittingSections || aiLoading}
+                                onClick={() => void triggerQuickSplitSections()}
+                                className="shrink-0 rounded-md border border-paper-300 bg-paper-100 px-2 py-1 text-[11px] text-stone-700 hover:bg-paper-200"
+                              >
+                                {splittingSections ? '拆节中…' : '拆成多节'}
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-between gap-2">
+                              <span>尚未拆节（建议 {getRecommendedSectionCount(effectiveTargetLength, project.lang)} 节）：</span>
+                              <button
+                                type="button"
+                                disabled={splittingSections || aiLoading}
+                                onClick={() => void triggerQuickSplitSections()}
+                                className="shrink-0 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                              >
+                                {splittingSections ? '拆节中…' : 'AI 自动拆节'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(aiMode === 'continue' || aiMode === 'scene') && selectedScenes.length > 0 && (
+                    <div className={`rounded-xl border p-2.5 text-[11px] leading-relaxed ${
+                      aiSceneId && activeTargetScene?.targetLength
+                        ? 'border-rose-200 bg-rose-50 text-rose-800'
+                        : 'border-ochre-200 bg-ochre-50 text-ochre-700'
+                    }`}>
+                      {aiSceneId && activeTargetScene?.targetLength ? (
+                        <span>已选定场景目标字数：约 {activeTargetScene.targetLength} 字。</span>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2">
+                          <span>短幅模式（约 400～800 字）；本章已规划 {selectedScenes.length} 节（每节约 {activeTargetSectionLength ?? effectiveTargetLength} 字）。</span>
+                          <button
+                            type="button"
+                            onClick={() => setAiMode('section')}
+                            className="shrink-0 rounded border border-ochre-200 bg-paper-50 px-2 py-0.5 text-[11px] font-medium text-ochre-700"
+                          >
+                            切到按节
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 上下文模式与视角设置卡 */}
+                  <div className="rounded-xl border border-paper-300 bg-paper-50 p-3 space-y-2.5">
+                    <div role="group" aria-label="上下文模式" className="flex rounded-lg bg-paper-200 p-1">
+                      {([['auto', '自动', '自動'], ['assisted', '辅助', '補助'], ['professional', '专业', '詳細']] as const).map(([key, zh, ja]) =>
+                        <button
+                          key={key}
+                          type="button"
+                          aria-pressed={contextMode === key}
+                          onClick={() => setContextMode(key)}
+                          className={`min-w-0 flex-1 rounded-md py-1 text-[11px] transition-colors ${
+                            contextMode === key ? 'bg-paper-50 font-medium text-stone-900 shadow-sm' : 'text-stone-500 hover:text-stone-800'
+                          }`}
+                        >
+                          {label(zh, ja)}
+                        </button>)}
+                    </div>
+
+                    {contextMode === 'professional' && (
+                      <label className="block text-[11px] text-stone-600">
+                        输入预算（tokens）
+                        <input
+                          type="number"
+                          min={1000}
+                          max={28000}
+                          step={1}
+                          className="field-input mt-1 py-1.5 px-2.5 text-xs"
+                          value={inputBudget}
+                          placeholder={`默认 ${aiMode === 'section' || aiMode === 'scene' ? 28000 : 18000}`}
+                          onChange={e => setInputBudget(e.target.value)}
+                        />
+                      </label>
+                    )}
+
+                    {focus && (
+                      <p role="status" className="text-[11px] leading-relaxed text-stone-600">
+                        {focus.issue || [focus.reason, focus.narrator && `${focus.narrator.name}视角`, aiMode === 'dialogue' && speaker && `${speaker.name}发言`].filter(Boolean).join(' · ')}
+                      </p>
+                    )}
+
+                    {!!selected.scenes?.length && (
+                      <label className="block text-[11px] text-stone-500">
+                        目标场景
+                        <select
+                          value={aiSceneId}
+                          onChange={event => {
+                            const sceneId = event.target.value;
+                            setAiSceneId(sceneId);
+                            setPovEntityId('');
+                            setDisclosure('pov_only');
+                          }}
+                          className="field-input mt-1 py-1.5 px-2.5 text-xs"
+                        >
+                          <option value="">{selected.scenes.length > 1 && aiMode !== 'section' ? '请选择场景' : '自动选择'}</option>
+                          {selected.scenes.map((scene, index) => <option key={scene.id} value={scene.id}>{index + 1}. {scene.title || '未命名场景'}</option>)}
+                        </select>
+                      </label>
+                    )}
+
+                    <label className="block text-[11px] text-stone-500">
+                      视角角色
+                      <select
+                        value={povEntityId}
+                        onChange={event => {
+                          const value = event.target.value; setPovEntityId(value);
+                          if (disclosure === 'omniscient') setDisclosure('pov_only');
+                        }}
+                        className="field-input mt-1 py-1.5 px-2.5 text-xs"
+                      >
+                        <option value="">沿用场景视角</option>
+                        {project.characters.map((character, index) => <option key={character.id} value={character.id}>{index + 1}. {character.name}（{character.role}）</option>)}
+                      </select>
+                    </label>
+
+                    <label className="block text-[11px] text-stone-500">
+                      知识披露
+                      <select
+                        value={disclosure}
+                        onChange={event => {
+                          setDisclosure(event.target.value as typeof disclosure);
+                          if (event.target.value === 'omniscient') setPovEntityId('');
+                        }}
+                        className="field-input mt-1 py-1.5 px-2.5 text-xs"
+                      >
+                        <option value="pov_only">{label('严格限知', '一元視点')}</option>
+                        <option value="pov_plus_tagged">{label('限知＋伏笔标记', '伏線付き')}</option>
+                        <option value="omniscient">{label('全知', '全知視点')}</option>
+                      </select>
+                    </label>
+
+                    <div className="border-t border-paper-200 pt-2">
+                      <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-stone-700">
+                        <input
+                          type="checkbox"
+                          checked={flashbackEnabled}
+                          onChange={e => {
+                            const checked = e.target.checked;
+                            setFlashbackEnabled(checked);
+                            if (checked && !flashbackOrder && selected) {
+                              const fallbackOrder = Math.max(1, selected.number - 1);
+                              setFlashbackOrder(String(fallbackOrder));
+                            }
+                          }}
+                        />
+                        <span>回忆 / 倒叙时间截断</span>
+                      </label>
+                      {flashbackEnabled && (
+                        <div className="mt-2 space-y-1.5">
+                          <select
+                            aria-label="回忆锚定章节"
+                            value={flashbackChapterId}
+                            onChange={e => {
+                              const cid = e.target.value;
+                              setFlashbackChapterId(cid);
+                              const ch = project.chapters.find(item => item.id === cid);
+                              if (ch) setFlashbackOrder(String(ch.number));
+                            }}
+                            className="field-input py-1 px-2 text-[11px]"
+                          >
+                            <option value="">自定义时刻（或选回忆目标章）</option>
+                            {project.chapters.map(c => (
+                              <option key={c.id} value={c.id}>截至第{c.number}章 · {c.title}</option>
+                            ))}
+                          </select>
+                          <div className="flex gap-1.5">
+                            <input
+                              aria-label="回忆故事时刻序号"
+                              type="number"
+                              value={flashbackOrder}
+                              onChange={e => setFlashbackOrder(e.target.value)}
+                              placeholder="时刻序号"
+                              className="field-input flex-1 py-1 px-2 text-[11px]"
+                            />
+                            <input
+                              aria-label="回忆时间线"
+                              value={flashbackTimelineId}
+                              onChange={e => setFlashbackTimelineId(e.target.value)}
+                              placeholder="main"
+                              className="field-input w-20 py-1 px-2 text-[11px]"
+                            />
+                          </div>
+                          <p className="text-[10px] leading-snug text-stone-400">
+                            自动屏蔽该时刻之后的事实、事件、关系变化、新伏笔及后续章原文。
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    {project.characters.some(c => c.addressRules?.some(r => r.occasion && r.occasion !== 'general')) && (
+                      <label className="block text-[11px] text-stone-600">
+                        {label('称呼场合', '呼び方の場面')}
+                        <select
+                          value={occasion}
+                          className="field-input mt-1 py-1.5 px-2.5 text-xs"
+                          onChange={e => setOccasion(e.target.value as SpeechOccasion)}
+                        >
+                          {Object.entries(occasions).map(([key, pair]) => <option key={key} value={key}>{label(pair[0], pair[1])}</option>)}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+
+                  {aiMode === 'rewrite' && (
+                    <div className="rounded-xl border border-paper-300 bg-paper-50 p-3">
+                      <div className="mb-1 flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-stone-600">
+                          {selection ? `已锁定选区（${selection.text.replace(/\s/g, '').length} 字）` : '未选中正文片段'}
+                        </span>
+                        {selection && (
+                          <button type="button" onClick={() => setSelection(null)} className="text-[11px] text-stone-400 hover:text-stone-700">
+                            清除
+                          </button>
+                        )}
+                      </div>
+                      <p className="max-h-14 overflow-hidden text-ellipsis text-[11px] leading-relaxed text-stone-500">
+                        {selection ? selection.text : '请在左侧正文编辑框中选中要局部改写的段落。'}
+                      </p>
+                      <div className="mt-2 border-t border-paper-200 pt-2">
+                        <span className="block text-[11px] font-medium text-stone-600 mb-1.5">
+                          {project.lang === 'ja' ? 'シーン化リライト（任意）' : '场景化重写侧重（可选）'}
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {([
+                            ['', project.lang === 'ja' ? '自由改稿' : '自由改写'],
+                            ['action', project.lang === 'ja' ? '動作・間' : '侧重动作'],
+                            ['dialogue', project.lang === 'ja' ? '会話・含意' : '侧重对话'],
+                            ['sensory', project.lang === 'ja' ? '五感描写' : '侧重感官'],
+                          ] as const).map(([key, textLabel]) => (
+                            <button
+                              key={key || 'free'}
+                              type="button"
+                              aria-pressed={sceneRewriteFocus === key}
+                              onClick={() => setSceneRewriteFocus(key)}
+                              className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                                sceneRewriteFocus === key
+                                  ? 'border-rose-300 bg-rose-50 text-rose-700 font-medium'
+                                  : 'border-paper-300 bg-white text-stone-600 hover:bg-paper-100'
+                              }`}
+                            >
+                              {textLabel}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      {rewriteOriginal && aiResult && !aiResult.startsWith('错误：') && (() => {
+                        const factRisks = detectAddedFactRisks(
+                          rewriteOriginal,
+                          aiResult,
+                          project.characters.map(c => c.name),
+                          project.lang,
+                        );
+                        if (!factRisks.length) return null;
+                        return (
+                          <div role="status" className="mt-2 rounded-lg border border-ochre-200 bg-ochre-50 p-2 text-[11px] text-ochre-800 space-y-0.5">
+                            <strong className="font-medium block">
+                              {project.lang === 'ja' ? '新規事実リスク（記憶へ自動登録されません）' : '新增事实风险提示（不会自动写入记忆）'}
+                            </strong>
+                            {factRisks.map((risk, idx) => <p key={idx}>• {risk}</p>)}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+
+                  {aiMode === 'dialogue' && (
+                    <label className="block text-[11px] text-stone-500">
+                      说话角色
+                      <select
+                        aria-label="说话角色"
+                        value={speaker?.id ?? ''}
+                        onChange={e => setSpeakerId(e.target.value)}
+                        className="field-input mt-1 py-1.5 px-2.5 text-xs"
+                      >
+                        <option value="" disabled>{project.characters.length ? '请选择发言人 / 話者' : '请先添加角色'}</option>
+                        {project.characters.map((c, index) => <option key={c.id} value={c.id}>{index + 1}. {c.name}（{c.role}）</option>)}
+                      </select>
+                    </label>
+                  )}
+
+                  <textarea
+                    value={aiInput}
+                    onChange={e => setAiInput(e.target.value)}
+                    rows={3}
+                    placeholder={aiModes.find(m => m.key === aiMode)?.placeholder}
+                    className="field-input scrollbar-thin resize-none text-xs leading-relaxed"
+                  />
+                  <IllustrationPromptPanel project={project} chapter={selected} scene={activeTargetScene} />
                 </fieldset>
               </div>
 
-              <div style={{ flexShrink: 0, padding: '10px 16px', borderTop: '1px solid #ede9e3', background: '#fafaf9' }}>
-                <button onClick={() => void runAI()} disabled={aiLoading || deaiLoading || accepting || splittingSections} className="btn-primary" style={{ width: '100%', justifyContent: 'center', fontSize: 13 }}>
+              <div className="shrink-0 border-t border-paper-300 bg-paper-50 px-4 py-3">
+                <button
+                  type="button"
+                  onClick={() => void runAI()}
+                  disabled={restricted || aiLoading || deaiLoading || accepting || splittingSections}
+                  className="btn-primary w-full justify-center text-xs py-2.5"
+                >
                   {aiLoading
                     ? <><Loader2 size={13} className="animate-spin" /> {pending ? '等待确认' : '生成中…'}</>
                     : contextMode !== 'auto' ? <><BookOpen size={13} />预览并确认</>
@@ -1715,14 +2143,14 @@ export default function WritingPanel({ project, onChange, onNavigate, onOpenChat
                         : <><Wand2 size={13} /> 生成</>}
                 </button>
               </div>
-            </div>
+            </aside>
           )}
         </div>
       ) : (
-        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#d6d3d1', flexDirection: 'column', gap: 12 }}>
-          <PenLine size={40} style={{ opacity: 0.3 }} />
-          <p style={{ fontSize: 14 }}>从左侧选择{labels.chapter}，或点击 + 新建</p>
-          <button onClick={exportTxt} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 16px', border: '1px solid #ede9e3', borderRadius: 10, background: '#fff', color: '#78716c', fontSize: 13, cursor: 'pointer', marginTop: 8 }}>
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-paper-100 text-stone-400">
+          <PenLine size={40} className="opacity-30" />
+          <p className="text-sm">从左侧选择{labels.chapter}，或点击 + 新建</p>
+          <button onClick={exportTxt} className="btn-ghost mt-2 text-xs">
             <Download size={13} /> 导出全文 TXT
           </button>
         </div>

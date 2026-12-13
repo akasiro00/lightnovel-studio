@@ -83,7 +83,7 @@ export default function ModuleModelPicker({ moduleKey, compact = false, classNam
         aria-label={`${meta?.label ?? moduleKey}接口`}
         value={selectedId}
         onChange={e => setModuleLLMRoute(moduleKey, e.target.value || null)}
-        className="w-full px-3 py-2 rounded-lg border border-stone-200 text-xs text-stone-700 bg-white focus:outline-none focus:ring-1 focus:ring-rose-300"
+        className="w-full px-3 py-2 rounded-lg border border-paper-300 text-xs text-stone-700 bg-paper-50 focus:outline-none focus:border-rose-600 focus:ring-1 focus:ring-rose-200"
       >
         <option value="">{defaultLabel}</option>
         {routing.profiles.map(profile => (

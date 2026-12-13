@@ -203,6 +203,32 @@ test('local storage writes project.json, manuscript.txt, meta.json atomically an
   assert.equal(afterDel.status, 404);
 });
 
+test('v4 disk writes preserve relationship provenance from character notes', async () => {
+  const id = 'author-note-book';
+  const backup = makeBackup(id);
+  backup.schemaVersion = 4;
+  backup.counts.editionRevisions = 0;
+  backup.project.editionRevisions = [];
+  const common = { projectId: id, createdAt: 1, updatedAt: 1 };
+  backup.project.entities = ['from', 'to'].map(name => ({
+    ...common, id: name, canonicalName: name, type: 'character', aliases: [],
+  }));
+  backup.counts.entities = backup.project.project.statistics.characterCount = 2;
+  backup.project.relationships = [{
+    ...common, id: 'rel', fromEntityId: 'from', toEntityId: 'to', relationType: '盟友',
+    currentStatus: 'active', provenance: { kind: 'author_note', entityId: 'from' },
+  }];
+  backup.counts.relationships = 1;
+  backup.checksum.value = createHash('sha256').update(JSON.stringify(backup.project)).digest('hex');
+  const response = await fetch(`${baseUrl}/api/local-storage/projects/${id}`, {
+    method: 'PUT', headers: { 'x-ln-studio': '1', 'content-type': 'application/json', origin: baseUrl },
+    body: JSON.stringify({ backup, expectedChecksum: null }),
+  });
+  assert.equal(response.status, 200);
+  const saved = JSON.parse(await readFile(path.join(tempDir, 'projects', id, 'project.json'), 'utf8'));
+  assert.deepEqual(saved.project.relationships, backup.project.relationships);
+});
+
 test('v4 disk writes validate checksums, reject stale updates and protect against downgrades', async () => {
   const id = 'edition-book';
   const put = (backup, expectedChecksum) => fetch(`${baseUrl}/api/local-storage/projects/${id}`, {

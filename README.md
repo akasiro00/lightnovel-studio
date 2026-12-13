@@ -11,7 +11,7 @@ An AI-powered light-novel writing studio with separate story, volume, and chapte
 
 ## 截图 · Screenshots
 
-| 书架 | 写作台（分卷与分节写作） |
+| 书架（主推最后打开 + 轮播切换） | 写作台（分卷与分节写作） |
 |---|---|
 | ![书架](screenshots/1.png) | ![写作台](screenshots/6.png) |
 
@@ -27,22 +27,18 @@ An AI-powered light-novel writing studio with separate story, volume, and chapte
 
 ## 功能 · Features
 
-- 🎯 **分层创作**：故事总纲统领全书，每卷有卷纲，每章有章纲；三个独立模块均支持手填与 AI 生成
-- 📚 **分卷管理**：设定卷数和各卷章节数，章节可移动到其他卷；写作台和 TXT 导出按卷组织
-- 🌏 **中日双语**：内置中文题材（玄幻/言情/科幻/悬疑/武侠…）与日式轻小说题材（異世界転生 / 悪役令嬢 / 魔法学園 / ラブコメ…）
-- 🤖 **多 AI 提供商**：Google Gemini / Anthropic Claude / OpenAI / 任意 OpenAI 兼容接口（DeepSeek、Qwen、本地 Ollama 等）
-- 📝 **写作台**：AI 续写 / 角色对话 / 场景生成助手，段首缩进、衬线排版、沉浸模式
-- 👤 **角色管理**：外貌、性格表里、动机、角色弧线、关系网
-- 🌍 **世界观 / 大纲 / 推敲**：完整的设定面板与一致性、读者体验审查
-- 💾 **本地优先与自动落盘**：V2 作品通过 Dexie 存于浏览器 IndexedDB；本地 `npm run dev` 模式（端口锁定 `127.0.0.1:3000`）下自动双向同步到工作目录 `local-data/projects/<id>/`（含完整备份 `project.json` 与纯文本全稿 `manuscript.txt`，支持 `LN_DATA_DIR` 自定义目录，不含 API Key）。旧版 localStorage 作品保留为只读稿件，可主动转换
-- 🛟 **作品安全**：完整项目备份与导入、正文版本历史、恢复、回收站和可见的保存失败提示
-- 🧠 **小说记忆**：带原文版本与字符位置的事实、事件、人物状态/认知、关系和伏笔；提案先审核再确认
-- 🔎 **动态上下文**：中日文关键词检索、相关角色、POV 知识边界、Token 预算与完整提示词调试
-- ✅ **AI 候选**：生成结果先保存为待审核候选，接受前检查原稿是否变化；可停止正在进行的生成
+- 📚 **书架与连载接力**：首页上方大卡默认展示最后打开/编辑的作品，下方横向轮播展示全部作品并支持点击切换；Web 连载模式完稿后可原地规划下一批话纲并直达下一话
+- 🎯 **分层创作与篇幅节奏**：故事总纲统领全书，每卷有卷纲，每章有章纲；支持短篇/中篇/长篇/超长篇定调与动态进度计算（区分有稿与完稿字数，智能提示回收伏笔）
+- 🌏 **中日双语与日文排版**：内置中文题材与日式轻小说题材（異世界転生 / 悪役令嬢 / 魔法学園 / ラブコメ…）；支持 `｜文字《注音》` 与 `《《重点》》` 横/纵排安全预览及多格式导出核对
+- 🤖 **多 AI 提供商与协作边界**：Google Gemini / Anthropic Claude / OpenAI / 任意 OpenAI 兼容接口；支持「编辑陪写 / 人机共创 / 智能创作」三档按作品保存的协作权限边界
+- ⚡ **后台队列与无冲突写稿**：完稿后支持后台单请求队列异步提取记忆与预约续排，支持选中片段「场景化重写」（侧重动作/对话/感官）及新增事实风险提示，延迟期间可继续写其他章节不丢稿
+- 👤 **角色与辅助工具**：外貌、性格表里、口吻与称呼规则、三层角色冲突分级（硬冲突阻断批量采纳）、离线中日文起名、本地授权样文风格分析、文字插画提示词
+- 🛟 **作品安全与可核对来源**：完整项目备份与导入、不可变正文版本历史、可核对来源链、恢复、回收站和可见的保存失败提示
+- 🧠 **小说记忆与动态上下文**：带原文版本与字符位置的事实、事件、人物状态/认知、关系和伏笔；预算空余借用、伏笔相关性排序与发送前选材原因/来源预览
 
 ## 技术栈 · Tech Stack
 
-React 19 · Vite 6 · TypeScript · Dexie · Zod · MiniSearch · Tailwind (CDN)。作品在前端管理；本地开发通过 Vite 代理调用 AI，静态生产构建由浏览器直连提供商 API。测试使用 Node test、Vitest 与 fake-indexeddb。
+React 19 · Vite 6 · TypeScript · Dexie · Zod · MiniSearch · Tailwind CSS。作品在前端管理；本地开发通过 Vite 同源代理调用 AI 并双向同步到 `local-data/projects/<id>/`，静态生产构建由浏览器直连提供商 API。测试使用 Node test、Vitest 与 fake-indexeddb。
 
 ## 快速开始 · Getting Started
 
@@ -71,7 +67,7 @@ OpenAI 兼容生成使用流式请求，代理即时转发。HTTP 524 表示上�
 
 本机 `npm run dev` 会通过 Vite 同源代理请求 AI，解决第三方接口未开放浏览器 CORS 而出现的 `Failed to fetch`。修改后请重启开发服务器。代理仅用于本地开发；静态生产构建仍由浏览器直连接口，需要提供商支持 CORS，或由部署端提供代理。不要将开发服务器通过 `--host` 暴露到公网。
 
-开发检查使用 Node.js 22.18+：`npm test`（原有 Node 测试和 Vitest），`npm run test:unit`（仅 Vitest），以及 `npm run typecheck`。详细验收记录见 [V2 验收矩阵](docs/v2-acceptance.md)。
+开发检查使用 Node.js 22.18+：`npm test`（原有 Node 测试和 Vitest），`npm run test:unit`（仅 Vitest），`npm run check:fast`（类型检查与底线守卫），以及 `npm run check:task`（完整任务门禁）。详细验收记录见 [V2 验收矩阵](docs/v2-acceptance.md)。
 
 生产构建：
 

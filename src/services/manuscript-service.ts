@@ -3,6 +3,7 @@ import Dexie from 'dexie';
 import { db, type LightNovelStudioDatabase } from '../database/db';
 import { countWords, sha256 } from '../database/hash';
 import { createVersionInCurrentTransaction } from '../database/version-repository';
+import { assertCollaboration, candidateCollaborationIntent } from './collaboration';
 
 export type ManuscriptOrigin = 'user_edit' | 'ai_accept' | 'restore' | 'import';
 
@@ -80,6 +81,10 @@ export class ManuscriptService {
           }
         }
 
+        const project = await this.database.projects.get(chapter.projectId);
+        if (!project) throw new Error('章节所属作品不存在。');
+        if (candidate) assertCollaboration(project, candidateCollaborationIntent(candidate));
+
         let parentVersionId = chapter.currentVersionId;
         if (input.origin === 'ai_accept') {
           const before = await createVersionInCurrentTransaction(this.database, {
@@ -112,8 +117,9 @@ export class ManuscriptService {
           volumeOrder: volume.order,
           volumeTargetChapterCount: volume.targetChapterCount,
         });
+        const revisedEpisode = project.planning.writingMode === 'web' && input.content !== chapter.content;
         const nextStatus: ChapterRecord['status'] = input.content
-          ? (chapter.status === 'complete' ? 'complete' : 'draft')
+          ? (chapter.status === 'complete' && !revisedEpisode ? 'complete' : 'draft')
           : 'planned';
         const updated: Partial<ChapterRecord> = {
           content: input.content,
@@ -130,8 +136,6 @@ export class ManuscriptService {
             await this.database.scenes.update(targetScene.id, { drafted: true, updatedAt: Date.now() });
           }
         }
-        const project = await this.database.projects.get(chapter.projectId);
-        if (!project) throw new Error('章节所属作品不存在。');
         const completedDelta = Number(nextStatus === 'complete') - Number(chapter.status === 'complete');
         project.statistics = {
           ...project.statistics,

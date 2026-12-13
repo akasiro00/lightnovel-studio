@@ -2,10 +2,11 @@ import React, { useState, useId } from 'react';
 import { Chapter, Scene, Project } from '../types';
 import { newChapter, newScene } from '../storage';
 import { Plus, Trash2, BookOpen, Map, ChevronDown, ChevronRight } from 'lucide-react';
-import { generateVolumeChapterOutlines, generateSingleChapterOutline, generateNextEpisodeOutlines } from '../generation';
-import { db } from '../database/db';
+import { generateVolumeChapterOutlines, generateSingleChapterOutline } from '../generation';
+import RollingControls, { usePendingCandidates } from './RollingControls';
+import { hasSerialOrder, workshopAction } from '../utils/workshop-guide';
 import { generateChapterSections, mergeChapterSections } from '../services/section-writer';
-import { getEffectiveChapterTargetLength, getRecommendedSectionCount, getWebRollingCount, getWritingMode, unitLabels } from '../utils/writing-mode';
+import { getEffectiveChapterTargetLength, getRecommendedSectionCount, getWritingMode, unitLabels } from '../utils/writing-mode';
 import { mergeVolumeOutlines, orderChapters, volumeOutlineSlots, confirmVolumeOutlinesReviewed } from '../planning';
 import { useAIActivity } from './AIActivity';
 import { useProjectSession } from '../store/ProjectStoreContext';
@@ -14,7 +15,7 @@ import CandidateBanner from './CandidateBanner';
 import { contextBuilder } from '../services/context-builder';
 import { taskRunner } from '../services/task-runner';
 
-interface Props { project: Project; onChange: (p: Project) => void; onNavigateCandidates?: () => void; }
+interface Props { project: Project; onChange: (p: Project) => void; onNavigate: (view: string, targetId?: string) => void; }
 
 function Field({ label, value, onChange, placeholder, rows = 2 }: {
   label: string; value: string; onChange: (v: string) => void; placeholder?: string; rows?: number;
@@ -34,36 +35,46 @@ function Field({ label, value, onChange, placeholder, rows = 2 }: {
   );
 }
 
-export default function PlotPanel({ project, onChange, onNavigateCandidates }: Props) {
+export default function PlotPanel({ project, onChange, onNavigate }: Props) {
   const activity = useAIActivity();
   const session = useProjectSession();
-  const [selectedChapterId, setSelectedChapterId] = useState<string | null>(project.chapters[0]?.id ?? null);
+  const mode = getWritingMode(project);
+  const lastArc = project.volumes.at(-1);
+  const initialVolume = mode === 'web' ? lastArc : project.volumes[0];
+  const pending = usePendingCandidates(project.id);
+  const [selectedChapterId, setSelectedChapterId] = useState<string | null>(() => project.chapters.find(c => c.volumeId === initialVolume?.id)?.id ?? null);
   const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   const [expandedChapters, setExpandedChapters] = useState<Set<string>>(new Set());
-  const [volumeId, setVolumeId] = useState(project.volumes[0]?.id || '');
+  const [volumeId, setVolumeId] = useState(initialVolume?.id || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [candidateId, setCandidateId] = useState<string | undefined>(undefined);
   const [sceneDisclosure, setSceneDisclosure] = useState<'pov_only' | 'pov_plus_tagged' | 'omniscient'>('pov_plus_tagged');
-  const mode = getWritingMode(project);
   const labels = unitLabels(mode);
   const defaultChapterLength = getEffectiveChapterTargetLength(project);
   const [splitTargetLength, setSplitTargetLength] = useState<number>(defaultChapterLength);
   const [splitCount, setSplitCount] = useState<number>(() => getRecommendedSectionCount(defaultChapterLength, project.lang));
-  const [rollingCount, setRollingCount] = useState<number>(() => getWebRollingCount(project));
   const [busyMessage, setBusyMessage] = useState('');
   const volume = project.volumes.find(v => v.id === volumeId) || project.volumes[0];
   const volumeChapters = project.chapters.filter(c => c.volumeId === volume?.id);
+  const plan = pending?.find(c => c.taskType === 'web_episode_outlines' && c.targetId === volume?.id);
+  const canAdd = !!volume && (mode !== 'web' || (!!pending && !plan && volume === lastArc && volumeChapters.length < 500 && hasSerialOrder(project)));
+  const onNavigateCandidates = () => onNavigate('candidates', candidateId);
+  const selectVolume = (id: string) => {
+    setVolumeId(id); setSelectedSceneId(null); setError('');
+    setSelectedChapterId(project.chapters.find(c => c.volumeId === id)?.id || null);
+  };
   const staleVolumeChapterCount = volumeChapters.filter(c => c.outlineStale).length;
 
   const selectedChapter = project.chapters.find(c => c.id === selectedChapterId);
   const selectedScene = selectedChapter?.scenes.find(s => s.id === selectedSceneId);
 
   const addChapter = () => {
-    if (!volume) return;
+    if (!volume || !canAdd) return;
     const ch = { ...newChapter(project.chapters.length + 1, volume.id), title: `第${project.chapters.length + 1}${labels.chapter}` };
-    const updated = { ...project, chapters: [...project.chapters, ch] };
+    const volumes = mode === 'web' ? project.volumes.map(v => v === volume ? { ...v, targetChapterCount: Math.max(v.targetChapterCount, volumeChapters.length + 1) } : v) : project.volumes;
+    const updated = { ...project, volumes, chapters: [...project.chapters, ch] };
     onChange({ ...updated, chapters: orderChapters(updated) });
     setSelectedChapterId(ch.id);
     setSelectedSceneId(null);
@@ -87,7 +98,7 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
 
   const generate = async (rewriteChapterId?: string) => {
     if (!volume) return;
-    const release = activity.begin(undefined, { volumeId: volume.id, chapterId: rewriteChapterId === 'all' ? undefined : rewriteChapterId });
+    const release = activity.begin(undefined, { volumeId: volume.id, chapterId: rewriteChapterId === 'all' ? undefined : rewriteChapterId }, undefined, rewriteChapterId === 'all' ? 'batch' : 'plan');
     if (!release) return;
     setBusy(true); setBusyMessage(mode === 'web' ? '正在生成话纲…' : '正在按卷纲生成章纲，完成的批次会自动保存…'); setError(''); setNotice(''); setCandidateId(undefined);
     let working = project;
@@ -114,36 +125,23 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
     } finally { setBusy(false); setBusyMessage(''); release(); }
   };
 
-  const generateRollingEpisodes = async () => {
-    if (!volume) return;
-    const release = activity.begin(undefined, { volumeId: volume.id });
-    if (!release) return;
-    setBusy(true); setBusyMessage(`正在滚动规划接下来 ${rollingCount} 话…`); setError(''); setNotice(''); setCandidateId(undefined);
-    try {
-      const base = await capturePlanningBase(session, project);
-      const threads = await db.plotThreads.where('projectId').equals(project.id).toArray();
-      const openThreads = threads
-        .filter(t => t.status === 'open' || t.status === 'developing')
-        .map(t => ({ title: t.title, description: t.description }));
-      const nextOutlines = await generateNextEpisodeOutlines(project, volume, rollingCount, openThreads);
-      let working = mergeVolumeOutlines(project, volume.id, nextOutlines);
-      const nextArcCount = working.chapters.filter(c => c.volumeId === volume.id).length;
-      working = {
-        ...working,
-        volumes: working.volumes.map(v => v.id === volume.id ? { ...v, targetChapterCount: Math.max(v.targetChapterCount, nextArcCount) } : v),
-      };
-      const id = await savePlanningCandidate(session, working, 'web_episode_outlines', base, undefined, volume.id);
-      setCandidateId(id);
-      setNotice(`已生成接下来 ${nextOutlines.length} 话大纲候选：`);
-      if (!selectedChapterId) setSelectedChapterId(working.chapters.find(c => c.volumeId === volume.id)?.id || null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '滚动话纲生成失败');
-    } finally { setBusy(false); setBusyMessage(''); release(); }
+  const serialControls = () => {
+    const go = (title: string, run: () => void) => <button className="btn-primary text-xs w-full" onClick={run}>{title}<ChevronRight size={13}/></button>;
+    if (!pending) return null;
+    if (!hasSerialOrder(project)) return <p role="alert" className="text-xs text-rose-700">请核对篇序和话号</p>;
+    if (plan) return go('查看待审话纲', () => onNavigate('candidates', plan.id));
+    if (lastArc && volume !== lastArc) return go('切到最后一篇续排', () => selectVolume(lastArc.id));
+    const next = workshopAction(project, pending);
+    if (next.kind === 'review') return go(next.text, () => onNavigate('candidates', next.candidateId));
+    if (next.kind === 'draft') return go(`打开第 ${next.chapter.number} 话`, () => onNavigate('write', next.chapter.id));
+    if (next.kind === 'repair') return next.step === 'plot' ? <p className="text-xs text-rose-700">{next.text}</p>
+      : go(next.text, () => onNavigate(next.step === 'concept' ? 'story' : next.step));
+    if (next.kind === 'roll') return <RollingControls key={next.volume.id} project={project} onChange={onChange} volume={next.volume} onSettings={() => onNavigate('settings')} />;
   };
 
   const splitChapterSections = async () => {
     if (!selectedChapter) return;
-    const release = activity.begin(undefined, { volumeId: selectedChapter.volumeId, chapterId: selectedChapter.id });
+    const release = activity.begin(undefined, { volumeId: selectedChapter.volumeId, chapterId: selectedChapter.id }, undefined, 'plan');
     if (!release) return;
     setBusy(true); setBusyMessage('正在智能拆节…'); setError(''); setNotice(''); setCandidateId(undefined);
     try {
@@ -188,7 +186,7 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
 
   const planSelectedScene = async () => {
     if (!selectedScene || !selectedChapter) return;
-    const release = activity.begin(undefined, { volumeId: selectedChapter.volumeId, chapterId: selectedChapter.id });
+    const release = activity.begin(undefined, { volumeId: selectedChapter.volumeId, chapterId: selectedChapter.id }, undefined, 'plan');
     if (!release) return;
     setBusy(true); setBusyMessage('正在 AI 规划节（场景）…'); setError(''); setNotice(''); setCandidateId(undefined);
     try {
@@ -230,36 +228,18 @@ export default function PlotPanel({ project, onChange, onNavigateCandidates }: P
       <div className="w-52 flex-shrink-0 min-h-0 border-r border-stone-200 bg-stone-50 flex flex-col">
         <div className="p-3 border-b border-stone-200 flex items-center justify-between">
           <span className="text-xs text-stone-500 font-medium flex items-center gap-1"><BookOpen size={12}/>{labels.chapterTitle}</span>
-          <button aria-label={`添加${labels.chapter}`} disabled={!volume} onClick={addChapter} className="p-1 rounded-lg text-rose-600"><Plus size={14} /></button>
+          <button aria-label={`添加${labels.chapter}`} disabled={!canAdd} onClick={addChapter} className="p-1 rounded-lg text-rose-600 disabled:opacity-40"><Plus size={14} /></button>
         </div>
         <div className="p-3 border-b border-stone-200">
           <label className="text-xs text-stone-500" htmlFor="chapter-volume">当前{labels.volume}</label>
-          <select id="chapter-volume" className="field-input mt-1" value={volume?.id || ''} onChange={e => {
-            setVolumeId(e.target.value); setSelectedSceneId(null); setError('');
-            setSelectedChapterId(project.chapters.find(c => c.volumeId === e.target.value)?.id || null);
-          }}>
+          <select id="chapter-volume" className="field-input mt-1" value={volume?.id || ''} onChange={e => selectVolume(e.target.value)}>
             {!project.volumes.length && <option value="">请先创建分{labels.volume}</option>}
             {project.volumes.map(v => <option key={v.id} value={v.id}>第{v.number}{labels.volume} · {v.title}{v.outlineStale ? '（待复核）' : ''}</option>)}
           </select>
           {mode === 'web' ? (
             <div className="mt-3 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs text-stone-600">
-                <span>每次滚动</span>
-                <input
-                  aria-label="滚动话数"
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={rollingCount}
-                  onChange={e => setRollingCount(Math.max(1, Math.min(20, Number(e.target.value) || 5)))}
-                  className="field-input w-14 py-1 text-xs text-center"
-                />
-                <span>话</span>
-              </div>
-              <button className="btn-primary text-xs w-full" disabled={!volume} onClick={() => void generateRollingEpisodes()}>
-                AI 生成接下来 {rollingCount} 话
-              </button>
-              {!!volumeChapters.length && <button className="btn-ghost text-xs w-full" onClick={() => generate('all')}>AI 重写本篇全部话纲</button>}
+              {serialControls()}
+              {!!volumeChapters.length && <button className="btn-ghost text-xs w-full" disabled={!pending || !!plan || !hasSerialOrder(project)} onClick={() => generate('all')}>AI 重写本篇全部话纲</button>}
               <p className="text-[11px] text-stone-400">按连续话纲滚动延展，不预设篇末终点；自动附带未回收伏笔。</p>
             </div>
           ) : (

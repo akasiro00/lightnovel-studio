@@ -53,6 +53,30 @@ describe('AI candidates and task validation', () => {
     expect((await db.chapters.get('c1'))?.content).toBe('manual edit');
   });
 
+  it('blocks candidate creation in editor mode before validation or persistence', async () => {
+    const record = projectRecord();
+    record.planning.collaborationMode = 'editor';
+    await db.projects.put(record);
+    await expect(candidateService.create({ projectId: 'p1', taskType: 'chapter_draft', targetType: 'chapter',
+      targetId: 'missing', payload: { content: 'AI draft' } })).rejects.toThrow(/编辑陪写/);
+    expect(await db.aiCandidates.count()).toBe(0);
+  });
+
+  it('blocks applying an older draft after collaboration mode changes to editor', async () => {
+    const record = projectRecord();
+    await db.projects.put(record);
+    const content = 'old';
+    await db.chapters.put({ id: 'c1', projectId: 'p1', volumeId: 'v1', order: 0, title: 'Chapter', summary: '',
+      outlineStale: false, content, contentHash: await sha256(content), wordCount: 3, status: 'draft',
+      currentVersionId: 'v-current', createdAt: 1, updatedAt: 1 });
+    const candidate = await candidateService.create({ projectId: 'p1', taskType: 'chapter_draft', targetType: 'chapter',
+      targetId: 'c1', payload: { content: 'AI draft' } });
+    await db.projects.update('p1', { planning: { ...record.planning, collaborationMode: 'editor' } });
+    await expect(candidateService.accept(candidate.id)).rejects.toThrow(/编辑陪写/);
+    expect((await db.aiCandidates.get(candidate.id))?.status).toBe('pending');
+    expect((await db.chapters.get('c1'))?.content).toBe(content);
+  });
+
   it('repairs invalid memory extraction once and fills immutable source ids and hashes in code', async () => {
     const content = 'Alice owns the key.';
     await db.projects.put(projectRecord());

@@ -1,12 +1,12 @@
 import { z, type ZodType } from 'zod';
 import { clearGenerationResults, consumeGenerationResults, genWithMeta, type LLMModuleKey, type LLMResult } from '../llm';
-import type { ContextPack, SourceAnchor } from '../v2-types';
+import type { AICandidate, ContextPack, SourceAnchor } from '../v2-types';
 import { candidateService } from './candidate-service';
 import { extractJSON } from '../generation';
 import { db } from '../database/db';
 import { sha256, splitParagraphs } from './memory-service';
 import type { DerivedParagraph } from './memory-service';
-import type { MemoryExtractDiffContext } from './memory-extract-workflow';
+import { checkMemoryExtraction, memoryExtractionTables, type MemoryBasis, type MemoryExtractDiffContext } from './memory-extract-workflow';
 import { contextDebugHistory, estimateTokens } from './context-builder';
 import { normalizeStoryOrder } from '../utils/memory-organizer';
 
@@ -19,6 +19,7 @@ export interface LLMTask<I, O> {
 }
 export interface TaskRunOptions {
   requireCurrentChapter?: boolean;
+  memoryBasis?: Pick<MemoryBasis, 'lang' | 'volumeId' | 'status'>;
   targetType?: 'chapter' | 'scene' | 'memory' | 'outline';
   targetId?: string;
   baseVersionId?: string;
@@ -27,6 +28,7 @@ export interface TaskRunOptions {
 }
 export interface TaskRunResult<O> {
   output: O;
+  modelInfo?: AICandidate['modelInfo'];
   candidateId?: string;
   usage?: LLMResult['usage'];
   warnings: string[];
@@ -400,7 +402,7 @@ export const taskSchemas = {
 const promptFromContext = (context: ContextPack) => context.promptPreview || JSON.stringify(context);
 const localized = (ctx: TaskContext, zh: string, ja: string) => ctx.lang === 'ja' ? ja : zh;
 
-type MemoryExtractInput = {
+export type MemoryExtractInput = {
   documentVersionId: string;
   chapterId: string;
   chapterNumber?: number;
@@ -625,6 +627,24 @@ const TASK_MODULE_MAP: Partial<Record<string, LLMModuleKey>> = {
   rewrite_selection: 'writing',
 };
 
+class ModelOutputError extends Error {}
+
+async function preflightMemory(input: MemoryExtractInput, ctx: TaskContext, options: TaskRunOptions, basis?: MemoryBasis) {
+  const versionId = input.documentVersionId;
+  if (options.targetType !== undefined && options.targetType !== 'memory') throw new Error('记忆提取的候选目标类型不匹配。');
+  if ((options.targetId !== undefined && options.targetId !== versionId)
+    || (options.baseVersionId !== undefined && options.baseVersionId !== versionId)) throw new Error('记忆提取的原稿版本不匹配。');
+  const checked = await db.transaction('r', memoryExtractionTables(), () => checkMemoryExtraction(ctx.projectId, input,
+    basis?.requireCurrentChapter ?? options.requireCurrentChapter === true, ctx.signal, basis ?? options.memoryBasis));
+  ctx.signal?.throwIfAborted();
+  if (ctx.lang && ctx.lang !== checked.project.lang) throw new Error('作品语言已变化，请重新提取。');
+  // Legacy validation of a standalone version can be repeated. Its writes still deduplicate by version.
+  if (checked.basis.volumeId === undefined && options.targetType === 'memory' && !options.targetId && !options.baseVersionId) {
+    return { ...checked, prior: undefined };
+  }
+  return checked;
+}
+
 export class TaskRunner {
   private readonly tasks = new Map<string, LLMTask<unknown, unknown>>();
 
@@ -643,10 +663,17 @@ export class TaskRunner {
     const task = this.tasks.get(taskId) as LLMTask<I, O> | undefined;
     if (!task) throw new Error(`未注册的 AI 任务：${taskId}`);
     const started = performance.now();
-    clearGenerationResults();
     const warnings: string[] = [];
-    const project = await db.projects.get(ctx.projectId);
+    const memory = taskId === 'memory_extract' ? await preflightMemory(structuredClone(input as MemoryExtractInput), ctx, options) : undefined;
+    const project = memory?.project ?? await db.projects.get(ctx.projectId);
     if (!project) throw new Error('AI 任务所属作品不存在');
+    const reuse = (candidate: AICandidate): TaskRunResult<O> => ({
+      output: candidate.payload as O, candidateId: candidate.id, modelInfo: candidate.modelInfo, usage: candidate.usage,
+      warnings: [...warnings, '此版本已提取，保留已有候选'], durationMs: Math.round(performance.now() - started),
+    });
+    if (memory?.prior) return reuse(memory.prior);
+    if (memory) input = memory.basis.input as I;
+    clearGenerationResults();
     const effectiveCtx = { ...ctx, lang: project.lang };
     const request = task.buildPrompt(input, effectiveCtx);
     const context = (input as { context?: ContextPack })?.context;
@@ -658,23 +685,30 @@ export class TaskRunner {
       if (used > context.request.tokenBudget) throw new Error('最终提示词超过上下文预算，请缩小生成范围');
     }
     const parseAndValidate = async (rawText: string): Promise<O> => {
-      const extracted = extractJSON(rawText);
+      let extracted: unknown;
+      try { extracted = extractJSON(rawText); }
+      catch (error) { throw new ModelOutputError(formatValidationError(error)); }
       const normalized = taskId === 'memory_extract' ? normalizeMemoryExtractRaw(extracted) : extracted;
       const parsed = task.schema.parse(normalized);
       return await this.validateOutput(taskId, input, parsed, warnings) as O;
     };
 
     const moduleKey = TASK_MODULE_MAP[taskId];
+    ctx.signal?.throwIfAborted();
     let meta = await genWithMeta(request.prompt, request.maxTokens, ctx.signal, undefined, moduleKey);
     let output: O;
     try {
       output = await parseAndValidate(meta.text);
     } catch (error) {
-      if (!task.repair || ctx.signal?.aborted) {
+      if (!task.repair || ctx.signal?.aborted || !(error instanceof ModelOutputError || error instanceof z.ZodError)) {
         if (error instanceof z.ZodError) {
           throw new Error(`AI 输出结构校验失败：${formatValidationError(error)}`);
         }
         throw error;
+      }
+      if (memory) {
+        const checked = await preflightMemory(memory.basis.input, ctx, options, memory.basis);
+        if (checked.prior) return reuse(checked.prior);
       }
       const detail = formatValidationError(error);
       warnings.push('模型首次输出未通过结构校验，已自动修复一次');
@@ -691,6 +725,9 @@ export class TaskRunner {
 
     let candidateId: string | undefined;
     const telemetry = consumeGenerationResults();
+    const modelInfo = telemetry.modelInfo ?? { provider: meta.provider, model: meta.model };
+    const usage = telemetry.usage ?? meta.usage;
+    ctx.signal?.throwIfAborted();
     if (options.persistCandidate !== false) {
       const persist = () => candidateService.create({
         projectId: ctx.projectId,
@@ -700,44 +737,38 @@ export class TaskRunner {
         baseVersionId: options.baseVersionId,
         baseProjectHash: options.baseProjectHash ?? project.aggregateHash,
         payload: output,
-        modelInfo: telemetry.modelInfo ?? { provider: meta.provider, model: meta.model },
-        usage: telemetry.usage ?? meta.usage,
+        modelInfo, usage,
       });
-      const versionId = options.baseVersionId;
-      if (taskId === 'memory_extract' && versionId && options.targetId === versionId) {
-        candidateId = await db.transaction('rw', [db.projects, db.chapters, db.documentVersions, db.aiCandidates], async () => {
-          const version = await db.documentVersions.get(versionId);
-          const chapter = version && await db.chapters.get(version.chapterId);
-          if (!version || version.projectId !== ctx.projectId || (input as MemoryExtractInput).documentVersionId !== versionId) throw new Error('记忆提取的原稿版本不匹配。');
-          if (options.requireCurrentChapter && (chapter?.projectId !== ctx.projectId
-            || chapter.currentVersionId !== versionId || chapter.content !== version.content)) throw new Error('提取期间正文已变化，请重新提取。');
-          const prior = await db.aiCandidates.where('targetId').equals(versionId).and(c => c.projectId === ctx.projectId
-            && c.taskType === taskId && c.baseVersionId === versionId && !['rejected', 'invalid', 'stale'].includes(c.status)).first();
-          if (prior) warnings.push('此版本已提取，保留已有候选');
-          return prior?.id ?? (await persist()).id;
-        });
+      if (memory) {
+        const saved = await this.persistMemory(memory.basis, { output, modelInfo, usage }, options.baseProjectHash);
+        candidateId = saved.candidate.id;
+        if (saved.duplicate) warnings.push('此版本已提取，保留已有候选');
       } else candidateId = (await persist()).id;
     }
-    return { output, candidateId, usage: telemetry.usage ?? meta.usage, warnings, durationMs: Math.round(performance.now() - started) };
+    return { output, candidateId, modelInfo, usage, warnings, durationMs: Math.round(performance.now() - started) };
+  }
+
+  async persistMemory(basis: MemoryBasis,
+    result: Pick<TaskRunResult<unknown>, 'output' | 'modelInfo' | 'usage' | 'candidateId'>, baseProjectHash?: string) {
+    const { projectId, input, requireCurrentChapter, signal } = basis;
+    const versionId = input.documentVersionId;
+    return db.transaction('rw', memoryExtractionTables(), async () => {
+      const { prior, project } = await checkMemoryExtraction(projectId, input, requireCurrentChapter, signal, basis);
+      if (result.candidateId && prior?.id !== result.candidateId) throw new Error('复用的候选已失效，请重新提取。');
+      const candidate = prior ?? await candidateService.create({ projectId, taskType: 'memory_extract', targetType: 'memory',
+        targetId: versionId, baseVersionId: versionId, baseProjectHash: baseProjectHash ?? project.aggregateHash, payload: result.output,
+        modelInfo: result.modelInfo, usage: result.usage });
+      signal?.throwIfAborted();
+      return { candidate, duplicate: !!prior };
+    });
   }
 
   private async validateOutput(taskId: string, input: unknown, parsed: unknown, warnings: string[] = []): Promise<unknown> {
     if (taskId !== 'memory_extract') return parsed;
-    const source = input as { documentVersionId?: string; chapterId?: string; chapterNumber?: number; content?: string };
-    if (!source.documentVersionId || !source.chapterId || typeof source.content !== 'string') {
-      throw new Error('memory_extract 缺少 documentVersionId、chapterId 或正文');
-    }
-    const version = await db.documentVersions.get(source.documentVersionId);
-    if (!version || version.chapterId !== source.chapterId || version.content !== source.content) {
-      throw new Error('memory_extract 必须使用已保存且不可变的正文版本');
-    }
-    let chapterNumber = typeof source.chapterNumber === 'number' && Number.isFinite(source.chapterNumber)
+    const source = input as MemoryExtractInput;
+    const chapterNumber = typeof source.chapterNumber === 'number' && Number.isFinite(source.chapterNumber)
       ? Math.trunc(source.chapterNumber)
       : undefined;
-    if (chapterNumber === undefined) {
-      const chapter = await db.chapters.get(source.chapterId);
-      if (chapter) chapterNumber = chapter.viewNumber ?? (chapter.order + 1);
-    }
 
     const output = parsed as {
       proposals: Array<{
@@ -806,7 +837,7 @@ export class TaskRunner {
     }
 
     if (output.proposals.length > 0 && !proposals.length) {
-      throw new Error('无法在正文中定位提取项的原文证据，请确保每条 proposals[].sources[].quote 逐字摘自正文单一段落');
+      throw new ModelOutputError('无法在正文中定位提取项的原文证据，请确保每条 proposals[].sources[].quote 逐字摘自正文单一段落');
     }
     if (skippedCount > 0) {
       warnings.push(`已跳过 ${skippedCount} 条无法在正文精确定位的提取项`);

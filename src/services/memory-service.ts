@@ -1058,7 +1058,7 @@ export class MemoryService {
         continue;
       }
       const now = Date.now();
-      const relationship: Relationship & { provenance: { kind: 'author_note'; entityId: ID } } = {
+      const relationship: Relationship = {
         id: id('relationship'),
         projectId,
         fromEntityId: characterEntityId,
@@ -1124,6 +1124,37 @@ export class MemoryService {
     });
   }
 
+  private async rebindMergedRecordReferencesInTx(
+    projectId: ID,
+    removedIds: Set<ID>,
+    targetRecordId: ID,
+    now: number,
+  ): Promise<void> {
+    if (!removedIds.size) return;
+    const [proposals, conflicts] = await Promise.all([
+      db.memoryProposals.where('projectId').equals(projectId).toArray(),
+      db.memoryConflicts.where('projectId').equals(projectId).toArray(),
+    ]);
+    for (const proposal of proposals) {
+      if (proposal.acceptedRecordId && removedIds.has(proposal.acceptedRecordId)) {
+        await db.memoryProposals.update(proposal.id, {
+          acceptedRecordId: targetRecordId,
+          updatedAt: now,
+        });
+      }
+    }
+    for (const conflict of conflicts) {
+      if (conflict.conflictingRecordIds.some(rid => removedIds.has(rid))) {
+        const nextIds = [...new Set(
+          conflict.conflictingRecordIds.map(rid => (removedIds.has(rid) ? targetRecordId : rid)),
+        )];
+        await db.memoryConflicts.update(conflict.id, {
+          conflictingRecordIds: nextIds,
+        });
+      }
+    }
+  }
+
   async mergePlotThreads(
     projectId: ID,
     keepThreadId: ID,
@@ -1135,39 +1166,43 @@ export class MemoryService {
     },
   ): Promise<PlotThread> {
     const dupIds = [...new Set(duplicateThreadIds)].filter(dupId => dupId !== keepThreadId);
-    return db.transaction('rw', [db.plotThreads, db.memorySources], async () => {
-      const keep = await db.plotThreads.get(keepThreadId);
-      if (!keep || keep.projectId !== projectId) {
-        throw new Error('保留的目标伏笔不存在或属于其他作品');
-      }
-      const duplicates = dupIds.length ? await db.plotThreads.bulkGet(dupIds) : [];
-      if (duplicates.some(row => !row || row.projectId !== projectId)) {
-        throw new Error('待合并的重复伏笔不存在或属于其他作品');
-      }
-      const validDups = duplicates as PlotThread[];
-      const mergedSourceIds = new Set(keep.sourceIds);
-      const mergedPayoffSourceIds = new Set(keep.payoffSourceIds);
-      let nextStatus = options?.status ?? keep.status;
-      let nextPayoffAt = options?.payoffAt ?? keep.payoffAt;
-
-      for (const dup of validDups) {
-        dup.sourceIds.forEach(sid => mergedSourceIds.add(sid));
-        dup.payoffSourceIds.forEach(sid => mergedPayoffSourceIds.add(sid));
-        if (!options?.status && dup.status === 'resolved') nextStatus = 'resolved';
-        if (!nextPayoffAt && dup.payoffAt) nextPayoffAt = dup.payoffAt;
-      }
-
-      if (validDups.length) {
-        const allSources = await db.memorySources.where('projectId').equals(projectId).toArray();
-        const dupIdSet = new Set(validDups.map(d => d.id));
-        const now = Date.now();
-        for (const source of allSources) {
-          if (source.recordType === 'plot_thread' && dupIdSet.has(source.recordId)) {
-            await db.memorySources.update(source.id, { recordId: keep.id, updatedAt: now });
-          }
+    return db.transaction(
+      'rw',
+      [db.plotThreads, db.memorySources, db.memoryProposals, db.memoryConflicts],
+      async () => {
+        const keep = await db.plotThreads.get(keepThreadId);
+        if (!keep || keep.projectId !== projectId) {
+          throw new Error('保留的目标伏笔不存在或属于其他作品');
         }
-        await db.plotThreads.bulkDelete(validDups.map(d => d.id));
-      }
+        const duplicates = dupIds.length ? await db.plotThreads.bulkGet(dupIds) : [];
+        if (duplicates.some(row => !row || row.projectId !== projectId)) {
+          throw new Error('待合并的重复伏笔不存在或属于其他作品');
+        }
+        const validDups = duplicates as PlotThread[];
+        const mergedSourceIds = new Set(keep.sourceIds);
+        const mergedPayoffSourceIds = new Set(keep.payoffSourceIds);
+        let nextStatus = options?.status ?? keep.status;
+        let nextPayoffAt = options?.payoffAt ?? keep.payoffAt;
+
+        for (const dup of validDups) {
+          dup.sourceIds.forEach(sid => mergedSourceIds.add(sid));
+          dup.payoffSourceIds.forEach(sid => mergedPayoffSourceIds.add(sid));
+          if (!options?.status && dup.status === 'resolved') nextStatus = 'resolved';
+          if (!nextPayoffAt && dup.payoffAt) nextPayoffAt = dup.payoffAt;
+        }
+
+        if (validDups.length) {
+          const allSources = await db.memorySources.where('projectId').equals(projectId).toArray();
+          const dupIdSet = new Set(validDups.map(d => d.id));
+          const now = Date.now();
+          for (const source of allSources) {
+            if (source.recordType === 'plot_thread' && dupIdSet.has(source.recordId)) {
+              await db.memorySources.update(source.id, { recordId: keep.id, updatedAt: now });
+            }
+          }
+          await this.rebindMergedRecordReferencesInTx(projectId, dupIdSet, keep.id, now);
+          await db.plotThreads.bulkDelete(validDups.map(d => d.id));
+        }
 
       const appendText = options?.descriptionAppend?.trim();
       const nextDescription = appendText && !keep.description.includes(appendText)
@@ -1270,6 +1305,14 @@ export class MemoryService {
         await db.memorySources.update(source.id, { recordId: primary.id, updatedAt: now });
       }
     }
+    if (duplicates.length) {
+      await this.rebindMergedRecordReferencesInTx(
+        projectId,
+        new Set(duplicates.map(d => d.id)),
+        primary.id,
+        now,
+      );
+    }
     await db.relationships.bulkDelete(duplicates.map(d => d.id));
     await db.relationships.update(primary.id, { updatedAt: now });
 
@@ -1283,7 +1326,7 @@ export class MemoryService {
   ): Promise<{ removedRelationships: number; createdEvents: number; primaryId?: ID }> {
     return db.transaction(
       'rw',
-      [db.relationships, db.relationshipEvents, db.memorySources, db.chapters],
+      [db.relationships, db.relationshipEvents, db.memorySources, db.chapters, db.memoryProposals, db.memoryConflicts],
       async () => {
         const [allRels, allEvents, allSources, chapters] = await Promise.all([
           db.relationships.where('projectId').equals(projectId).toArray(),
@@ -1321,7 +1364,7 @@ export class MemoryService {
   ): Promise<{ consolidatedPairs: number; removedRelationships: number; createdEvents: number }> {
     return db.transaction(
       'rw',
-      [db.relationships, db.relationshipEvents, db.memorySources, db.chapters],
+      [db.relationships, db.relationshipEvents, db.memorySources, db.chapters, db.memoryProposals, db.memoryConflicts],
       async () => {
         const [allRels, allEvents, allSources, chapters] = await Promise.all([
           db.relationships.where('projectId').equals(projectId).toArray(),
@@ -1364,6 +1407,97 @@ export class MemoryService {
           createdEvents += res.createdEvents;
         }
         return { consolidatedPairs, removedRelationships, createdEvents };
+      },
+    );
+  }
+
+  async repairMergedProposalReferences(projectId?: ID): Promise<{
+    repairedProposals: number;
+    repairedConflicts: number;
+  }> {
+    return db.transaction(
+      'rw',
+      [
+        db.canonFacts,
+        db.storyEvents,
+        db.characterStates,
+        db.characterKnowledge,
+        db.relationships,
+        db.relationshipEvents,
+        db.plotThreads,
+        db.memorySources,
+        db.memoryProposals,
+        db.memoryConflicts,
+      ],
+      async () => {
+        const targetProjectIds = projectId
+          ? [projectId]
+          : [...new Set([
+              ...(await db.memoryProposals.toArray()).map(row => row.projectId),
+              ...(await db.memoryConflicts.toArray()).map(row => row.projectId),
+            ])];
+
+        let repairedProposals = 0;
+        let repairedConflicts = 0;
+        const now = Date.now();
+
+        for (const pid of targetProjectIds) {
+          const [facts, events, states, knowledge, rels, relEvents, threads, sources, proposals, conflicts] = await Promise.all([
+            db.canonFacts.where('projectId').equals(pid).toArray(),
+            db.storyEvents.where('projectId').equals(pid).toArray(),
+            db.characterStates.where('projectId').equals(pid).toArray(),
+            db.characterKnowledge.where('projectId').equals(pid).toArray(),
+            db.relationships.where('projectId').equals(pid).toArray(),
+            db.relationshipEvents.where('projectId').equals(pid).toArray(),
+            db.plotThreads.where('projectId').equals(pid).toArray(),
+            db.memorySources.where('projectId').equals(pid).toArray(),
+            db.memoryProposals.where('projectId').equals(pid).toArray(),
+            db.memoryConflicts.where('projectId').equals(pid).toArray(),
+          ]);
+
+          const knownRecordIds = new Set<ID>([
+            ...facts.map(r => r.id),
+            ...events.map(r => r.id),
+            ...states.map(r => r.id),
+            ...knowledge.map(r => r.id),
+            ...rels.map(r => r.id),
+            ...relEvents.map(r => r.id),
+            ...threads.map(r => r.id),
+            ...proposals.map(r => r.id),
+          ]);
+          const sourceById = new Map(sources.map(s => [s.id, s]));
+
+          for (const proposal of proposals) {
+            if (!proposal.acceptedRecordId || knownRecordIds.has(proposal.acceptedRecordId)) continue;
+            const reboundTarget = proposal.sourceIds
+              .map(sid => sourceById.get(sid))
+              .find(src => src && src.recordType === proposal.proposedRecordType && knownRecordIds.has(src.recordId))
+              ?.recordId;
+
+            if (reboundTarget) {
+              await db.memoryProposals.update(proposal.id, {
+                acceptedRecordId: reboundTarget,
+                updatedAt: now,
+              });
+            } else {
+              const cleanedProposal = { ...proposal, updatedAt: now };
+              delete cleanedProposal.acceptedRecordId;
+              await db.memoryProposals.put(cleanedProposal);
+            }
+            repairedProposals += 1;
+          }
+
+          for (const conflict of conflicts) {
+            const validIds = conflict.conflictingRecordIds.filter(rid => knownRecordIds.has(rid));
+            if (validIds.length === conflict.conflictingRecordIds.length) continue;
+            await db.memoryConflicts.update(conflict.id, {
+              conflictingRecordIds: validIds,
+            });
+            repairedConflicts += 1;
+          }
+        }
+
+        return { repairedProposals, repairedConflicts };
       },
     );
   }

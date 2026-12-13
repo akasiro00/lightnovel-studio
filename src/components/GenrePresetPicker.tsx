@@ -111,8 +111,8 @@ export default function GenrePresetPicker({
               onClick={() => setActiveCategory(cat)}
               className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${
                 active
-                  ? 'border-rose-300 bg-rose-50 text-rose-700 font-medium'
-                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                  ? 'border-ink-900 bg-ink-900 text-paper-50 font-medium'
+                  : 'border-paper-300 bg-paper-50 text-stone-600 hover:bg-paper-200'
               }`}
             >
               {GENRE_CATEGORY_META[cat].label}
@@ -138,8 +138,8 @@ export default function GenrePresetPicker({
               onClick={() => selectPreset(preset)}
               className={`text-left rounded-xl border p-3 transition-all ${
                 selected
-                  ? 'border-rose-400 bg-rose-50/70 shadow-sm'
-                  : 'border-stone-200 bg-white hover:border-stone-300 hover:bg-stone-50/50'
+                  ? 'border-rose-500 bg-rose-50/70 ring-1 ring-rose-500/20'
+                  : 'border-paper-300 bg-paper-50 hover:border-paper-400 hover:bg-paper-100'
               }`}
             >
               <div className="flex items-center gap-2 mb-1">
@@ -162,7 +162,7 @@ export default function GenrePresetPicker({
 
       {/* 选中题材的结构蓝图与快捷操作 */}
       {matchedPreset && (
-        <div className="rounded-xl border border-stone-200 bg-white p-4 space-y-3">
+        <div className="rounded-xl border border-paper-300 bg-paper-100/70 p-4 space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <div className="flex items-center gap-2">
@@ -175,7 +175,7 @@ export default function GenrePresetPicker({
                   {label(matchedPreset.name, matchedPreset.nameJa)} · 叙事蓝图
                 </h3>
                 {matchedPreset.tags.map(tag => (
-                  <span key={tag} className="text-[10px] px-1.5 py-0.5 rounded bg-stone-100 text-stone-500">
+                  <span key={tag} className="text-[10px] px-1.5 py-0.5 rounded bg-paper-200 text-stone-600">
                     {tag}
                   </span>
                 ))}
@@ -188,7 +188,7 @@ export default function GenrePresetPicker({
           </div>
 
           <div className="grid sm:grid-cols-2 gap-3 text-xs">
-            <div className="bg-stone-50 rounded-lg p-2.5">
+            <div className="rounded-lg border border-paper-200 bg-paper-50 p-3">
               <p className="font-medium text-stone-700 mb-1">核心剧情槽位</p>
               <ul className="space-y-1 text-stone-600 list-disc pl-4">
                 {matchedPreset.plotSlots.map(slot => (
@@ -196,7 +196,7 @@ export default function GenrePresetPicker({
                 ))}
               </ul>
             </div>
-            <div className="bg-stone-50 rounded-lg p-2.5">
+            <div className="rounded-lg border border-paper-200 bg-paper-50 p-3">
               <p className="font-medium text-stone-700 mb-1">节拍器控制</p>
               <p className="text-stone-600 leading-relaxed">{matchedPreset.pacingGuide}</p>
             </div>
@@ -217,8 +217,8 @@ export default function GenrePresetPicker({
                     onClick={() => handleAppendSubversion(matchedPreset, op)}
                     className={`text-left text-[11px] px-2.5 py-1 rounded-lg border transition-colors ${
                       added
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                        : 'border-stone-200 bg-stone-50 text-stone-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700'
+                        ? 'border-celadon-200 bg-celadon-50 text-celadon-700'
+                        : 'border-paper-300 bg-paper-50 text-stone-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700'
                     }`}
                   >
                     {added ? '✓ ' : '+ '}
@@ -229,7 +229,7 @@ export default function GenrePresetPicker({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-paper-200">
             <div className="flex flex-wrap gap-2">
               {(matchedPreset.starterTheme || matchedPreset.starterEmotionCurve || matchedPreset.starterWorldConstraints) && (
                 <button
@@ -256,7 +256,7 @@ export default function GenrePresetPicker({
               )}
             </div>
             {feedback && (
-              <span role="status" className="text-[11px] text-emerald-700">
+              <span role="status" className="text-[11px] text-celadon-700">
                 {feedback}
               </span>
             )}
