@@ -20,12 +20,40 @@ export function logTask(id: string, task: Progress) {
   catch { /* The candidate remains in IndexedDB even if the task journal is full. */ }
   return tasks;
 }
+export function dismissTask(id: string, time: number) {
+  const tasks = recentTasks(id).filter(task => task.time !== time);
+  try { localStorage.setItem(key(id), JSON.stringify(tasks)); }
+  catch { /* Dismissing history must not affect the saved candidate. */ }
+  return tasks;
+}
+export function clearSettledTasks(id: string) {
+  const tasks = recentTasks(id).filter(task => task.status === 'running');
+  try {
+    if (tasks.length) localStorage.setItem(key(id), JSON.stringify(tasks));
+    else localStorage.removeItem(key(id));
+  } catch { /* Clearing history must not affect saved candidates. */ }
+  return tasks;
+}
 export function failureReason(error: unknown) {
-  const message = error instanceof Error ? error.message : '';
-  if (/取消|停止|abort/i.test(message)) return '已取消';
+  const message = error instanceof Error ? error.message.split('（原始片段：', 1)[0] : '';
+  const name = error instanceof Error ? error.name : '';
+  if (name === 'AbortError' || /取消|停止/.test(message)) return '已取消';
+  const gateway = /\bHTTP\s+(408|504|524)\b/i.exec(message);
+  if (gateway) return `上游网关超时（HTTP ${gateway[1]}）`;
+  if (/\bHTTP\s+(401|403)\b/i.test(message)) return '模型配置或授权异常';
+  if (/等待模型响应超时（已?超过\s*10\s*分钟）/.test(message)) {
+    return message.includes('上游接口等待') ? '本地代理等待上游响应超时（10 分钟）' : '客户端等待模型响应超时（10 分钟）';
+  }
+  if (name === 'TimeoutError' || /超时|timeout|timed out/i.test(message)) return '请求超时';
+  if (/abort/i.test(message)) return '已取消';
+  if (/流式连接.*(断开|中断)/.test(message)) return '流式连接中断';
+  if (/流式(请求|生成)失败/.test(message)) return '流式生成失败';
+  if (message.includes('无法连接本地代理')) return '无法连接本地代理';
+  if (message.includes('无法连接上游接口')) return '无法连接上游接口';
+  if (message.includes('无法连接 AI 接口')) return '无法连接 AI 接口';
   if (/过期|变化|复核/.test(message)) return '稿件或规划需要复核';
-  if (/网络|fetch|超时|timeout/i.test(message)) return '网络异常或超时';
-  if (/配置|密钥|401|403/.test(message)) return '模型配置或授权异常';
+  if (/网络|fetch|network|连接失败/i.test(message)) return '网络连接失败';
+  if (/配置|密钥|API Key|\b(401|403)\b/i.test(message)) return '模型配置或授权异常';
   if (/保存|储存|存储/.test(message)) return '保存失败';
   return '生成未完成，请检查模型输出或前置规划';
 }

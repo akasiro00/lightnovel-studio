@@ -3,12 +3,12 @@ import RollingControls, { usePendingCandidates } from './RollingControls';
 import type { Project, View } from '../types';
 import { newCharacter, newVolume } from '../storage';
 import { generateWorld, generateCharacterCast, generateVolumeOutline,
-  generateVolumeChapterOutlines, generateNextEpisodeOutlines } from '../generation';
+  generateVolumeChapterOutlines, generateEpisodeOutlineBatches } from '../generation';
 import { openThreadsForPlanning } from '../services/rolling-planner';
 import { workshopAction } from '../utils/workshop-guide';
 import { setBillingTarget } from '../llm';
-import { History, Play, Sparkles, ArrowRight } from 'lucide-react';
-import { recentTasks, logTask, resumePlan, resumeChapter, failureReason, type Progress } from '../services/workshop-progress';
+import { History, Play, Sparkles, ArrowRight, X } from 'lucide-react';
+import { recentTasks, logTask, dismissTask, clearSettledTasks, resumePlan, resumeChapter, failureReason, type Progress } from '../services/workshop-progress';
 import {
   appendSectionContent,
   draftSection,
@@ -191,21 +191,26 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
           working.genre,
           working.lang,
         );
-        save(await planStory(working, 'fill', plannerPrompt));
-        generated = true; await checkpoint();
+        setStreamingPreview('');
+        save(await planStory(working, 'fill', plannerPrompt, (_delta, accumulated) => setStreamingPreview(accumulated), async snapshot => {
+          save(snapshot); generated = true; await checkpoint();
+        }));
+        generated = true;
         setBookNotice(titleNotice(project, working));
       }
       stage = 'world';
       if (!working.world.overview.trim()) {
         setStageStatus('构建世界观…');
         const worldGuidance = buildGenreWorldGuidance(working.genre, working.lang);
-        save({ ...working, world: await generateWorld(working.summary + '\n故事总纲：' + working.storyOutline, working.genre, working.lang, worldGuidance) });
+        setStreamingPreview('');
+        save({ ...working, world: await generateWorld(working.summary + '\n故事总纲：' + working.storyOutline, working.genre, working.lang, worldGuidance, (_delta, accumulated) => setStreamingPreview(accumulated)) });
         generated = true; await checkpoint();
       }
       stage = 'characters';
       if (!working.characters.length) {
         setStageStatus('设计角色群…');
-        const cast = await generateCharacterCast(working.summary + '\n故事总纲：' + working.storyOutline, working.world, scale.preset.name === '短篇' ? 2 : 4, working.lang);
+        setStreamingPreview('');
+        const cast = await generateCharacterCast(working.summary + '\n故事总纲：' + working.storyOutline, working.world, scale.preset.name === '短篇' ? 2 : 4, working.lang, (_delta, accumulated) => setStreamingPreview(accumulated));
         if (!Array.isArray(cast) || !cast.length) throw new Error('角色数据为空或格式不正确');
         save({ ...working, characters: cast.map(c => ({ ...newCharacter(), ...c })) });
         generated = true; await checkpoint();
@@ -222,7 +227,8 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
           working.lang,
         );
         setBillingTarget({ volumeId: volume.id });
-        const result = await generateVolumeOutline(working, volume, plannerPrompt);
+        setStreamingPreview('');
+        const result = await generateVolumeOutline(working, volume, plannerPrompt, (_delta, accumulated) => setStreamingPreview(accumulated));
         save(updateVolumePlan(working, volume.id, {
           ...result,
           title: volume.title && volume.title !== `第${volume.number}卷` && volume.title !== `第${volume.number}篇` ? volume.title : result.title,
@@ -233,27 +239,34 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
       if (getWritingMode(working) === 'web') {
         const openThreads = await openThreadsForPlanning(working.id, working);
         for (const volume of working.volumes) {
-          const existingCount = working.chapters.filter(c => c.volumeId === volume.id && c.summary.trim()).length;
-          if (existingCount > 0) continue;
-          const batchSize = Math.max(1, Math.min(20, volume.targetChapterCount || rollingCount));
-          setStageStatus(`规划第${volume.number}篇首批 ${batchSize} 话大纲…`);
+          const targetCount = Math.max(1, Math.min(20, volume.targetChapterCount || rollingCount));
+          setStageStatus(`规划第${volume.number}篇话纲…`);
           setBillingTarget({ volumeId: volume.id });
-          const outlines = await generateNextEpisodeOutlines(working, volume, batchSize, openThreads);
-          save(mergeVolumeOutlines(working, volume.id, outlines));
-          generated = true;
-          await checkpoint();
+          setStreamingPreview('');
+          await generateEpisodeOutlineBatches(working, volume, targetCount, openThreads, async nextProject => {
+            save(nextProject);
+            generated = true;
+            await checkpoint();
+            const completed = nextProject.chapters.filter(chapter => chapter.volumeId === volume.id)
+              .slice(0, targetCount).filter(chapter => chapter.title.trim() && chapter.summary.trim()).length;
+            setStageStatus(`第${volume.number}篇话纲候选 ${completed}/${targetCount}`);
+          }, (_delta, accumulated) => setStreamingPreview(accumulated), 5);
         }
       } else {
         for (const volume of working.volumes) {
           if (working.chapters.some(c => c.volumeId === volume.id && c.outlineStale)) throw new Error(`第${volume.number}卷已有章纲需要复核，请在章纲模块确认或重写`);
           setStageStatus(`展开第${volume.number}卷章纲…`);
           setBillingTarget({ volumeId: volume.id });
+          setStreamingPreview('');
           await generateVolumeChapterOutlines(working, volume, async outlines => {
             save(mergeVolumeOutlines(working, volume.id, outlines));
             generated = true;
             await checkpoint();
             setStageStatus(`第${volume.number}卷章纲候选 ${outlines.length}/${volume.targetChapterCount}`);
-          }, volumeOutlineSlots(working, volume.id));
+          }, volumeOutlineSlots(working, volume.id), {
+            batchSize: volume.targetChapterCount >= 100 ? 10 : 5,
+            onDelta: (_delta, accumulated) => setStreamingPreview(accumulated),
+          });
         }
       }
       if (generated && !draftCandidateId) await checkpoint();
@@ -266,7 +279,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
       setFailedStage(stage);
       setPendingCandidateId(draftCandidateId);
       setError(`${stageLabels[stage]}生成失败：${e instanceof Error ? e.message : '请重试'}。${draftCandidateId ? '已保留待审候选，可从最近任务继续。' : '尚未产生可审核结果。'}`);
-    } finally { setMessage(''); release(); }
+    } finally { setMessage(''); setStreamingPreview(''); release(); }
   };
 
   const write = async (chapterId?: string, resume?: Progress) => {
@@ -414,27 +427,31 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
   const panel = (view: View, label: string) => <button className="btn-ghost text-sm" onClick={() => onNavigate(view)}>前往{label}模块</button>;
   const progressPct = Math.min(100, Math.round((words / Math.max(1, scale.words)) * 100));
   return <div className="flex flex-col h-full bg-paper-100">
-    {!!tasks.length && <details className="max-h-44 shrink-0 overflow-auto border-b border-paper-300 bg-paper-50/90 px-6 py-2 text-xs text-stone-600">
-      <summary className="cursor-pointer select-none"><History className="mr-2 inline text-stone-500" size={14}/>最近任务 · <span className="tabular-nums">{tasks[0].stage}</span> {tasks[0].reason}</summary>
-      <div className="mt-1.5 space-y-1">
-        {tasks.map(t => {
-          const dotClass = t.status === 'done'
-            ? 'bg-celadon-500'
-            : t.status === 'running'
-              ? 'bg-rose-500 animate-pulse'
-              : 'bg-ochre-500';
-          return (
-            <div key={t.time} className="flex flex-wrap items-center gap-3 py-1">
-              <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
-              <time className="text-stone-400 tabular-nums">{new Date(t.time).toLocaleString()}</time>
-              <span className="tabular-nums">{t.stage} {t.reason}</span>
-              {t.status !== 'done' && <button disabled={activity.busy} className="btn-ghost text-xs py-1 px-2.5" onClick={() => t.kind === 'plan' ? planAll(t) : write(undefined, t)}><Play size={12}/>从断点继续</button>}
-              <button className="text-rose-700 hover:underline" onClick={() => onNavigate('candidates')}>查看候选</button>
-            </div>
-          );
-        })}
-      </div>
-    </details>}
+    {!!tasks.length && <div className="flex max-h-44 shrink-0 items-start gap-2 border-b border-paper-300 bg-paper-50/90">
+      <details className="max-h-44 min-w-0 flex-1 overflow-auto px-6 py-2 text-xs text-stone-600">
+        <summary className="cursor-pointer select-none"><History className="mr-2 inline text-stone-500" size={14}/>最近任务 · {tasks.length} 条</summary>
+        <div className="mt-1.5 space-y-1">
+          {tasks.map(t => {
+            const dotClass = t.status === 'done'
+              ? 'bg-celadon-500'
+              : t.status === 'running'
+                ? 'bg-rose-500 animate-pulse'
+                : 'bg-ochre-500';
+            return (
+              <div key={t.time} className="flex flex-wrap items-center gap-3 py-1">
+                <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                <time className="text-stone-400 tabular-nums">{new Date(t.time).toLocaleString()}</time>
+                <span className="tabular-nums">{t.stage} {t.reason}</span>
+                {t.status !== 'done' && <button disabled={activity.busy} className="btn-ghost text-xs py-1 px-2.5" onClick={() => t.kind === 'plan' ? planAll(t) : write(undefined, t)}><Play size={12}/>从断点继续</button>}
+                <button className="text-rose-700 hover:underline" onClick={() => onNavigate('candidates')}>查看候选</button>
+                {t.status !== 'running' && <button type="button" title="移除此任务记录" aria-label={`移除任务记录：${t.stage}`} className="inline-flex items-center text-stone-400 hover:text-rose-700" onClick={() => setTasks(dismissTask(project.id, t.time))}><X size={14} /></button>}
+              </div>
+            );
+          })}
+        </div>
+      </details>
+      {tasks.some(t => t.status !== 'running') && <button type="button" title="仅清除历史记录，不会删除已保存的 AI 候选" className="mt-1 mr-6 inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs text-stone-500 hover:bg-paper-200 hover:text-rose-700" onClick={() => setTasks(clearSettledTasks(project.id))}>清除旧记录 <X size={12}/></button>}
+    </div>}
     {message && <p role="status" className="text-sm text-aiiro-700 bg-aiiro-50 border-b border-aiiro-200 px-6 py-2.5">{message}</p>}
     {error && (
       <div role="alert" className="text-sm text-rose-800 bg-rose-50 border-b border-rose-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -470,6 +487,15 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
     <fieldset disabled={activity.busy} className="flex-1 min-h-0 border-0 p-0 m-0 overflow-hidden">
       <div className="h-full overflow-auto bg-paper-100 p-6 sm:p-7">
         <div className="max-w-3xl mx-auto space-y-5">
+        {streamingPreview && (
+          <div role="status" className="paper-sheet border-rose-200 p-5">
+            <div className="flex items-center justify-between text-xs text-rose-700 font-medium mb-2 tabular-nums">
+              <span>{message || 'AI 正在生成…'}</span>
+              <span>已接收 {streamingPreview.replace(/\s/g, '').length} 字</span>
+            </div>
+            <p className="font-serif text-sm text-stone-800 whitespace-pre-wrap leading-relaxed max-h-56 overflow-auto">{streamingPreview.slice(-600)}</p>
+          </div>
+        )}
           {/* 顶部：总控台定位 + 局部二选一和纸分段切换 */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
@@ -630,6 +656,7 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
             project={project}
             onChange={onChange}
             disabled={activity.busy}
+            onNavigate={onNavigate}
             onSyncPromptPreset={(preset: GenrePreset) => {
               if (preset.recommendedStyleId) {
                 promptConfigStore.setActiveStyle({ projectId: project.id }, preset.recommendedStyleId);
@@ -859,16 +886,6 @@ export default function CreativeWorkshop({ project, onChange, onNavigate, onOpen
             })}
           </div>
         </section>
-
-        {streamingPreview && (
-          <div role="status" className="paper-sheet border-rose-200 p-5">
-            <div className="flex items-center justify-between text-xs text-rose-700 font-medium mb-2 tabular-nums">
-              <span>{message || '正在实时生成正文…'}</span>
-              <span>已接收 {streamingPreview.replace(/\s/g, '').length} 字</span>
-            </div>
-            <p className="font-serif text-sm text-stone-800 whitespace-pre-wrap leading-relaxed max-h-56 overflow-auto">{streamingPreview.slice(-600)}</p>
-          </div>
-        )}
         {staleSummary.hasStale && (
           <div role="status" className="bg-ochre-50 border border-ochre-200 rounded-xl p-4">
             <p className="text-sm text-ochre-700 mb-3">

@@ -44,7 +44,7 @@ test('master and volume generation carry the complete hierarchy and validate str
   const prompts = [];
   const generation = await loadGeneration(async prompt => {
     prompts.push(prompt);
-    if (prompt.includes('完整故事总纲')) return '  一份覆盖冲突、人物成长与最终结局的总纲  ';
+    if (prompt.includes('只写覆盖全篇方向的故事总纲')) return '  一份覆盖冲突、人物成长与最终结局的总纲  ';
     return '```json\n{"title":"沉城重写","outline":"本卷从潜入到败退，并把危机交给下一卷。"}\n```';
   });
   const input = project();
@@ -52,9 +52,10 @@ test('master and volume generation carry the complete hierarchy and validate str
   const volumeResult = await generation.generateVolumeOutline(input, input.volumes[1]);
   assert.deepEqual(volumeResult, { title: '沉城重写', outline: '本卷从潜入到败退，并把危机交给下一卷。' });
   assert.match(prompts[0], /核心冲突/);
-  assert.match(prompts[0], /成长弧/);
+  assert.match(prompts[0], /整体成长/);
   assert.match(prompts[0], /最终结局/);
-  assert.match(prompts[0], /每卷的叙事意图/);
+  assert.match(prompts[0], /卷纲和章纲由后续阶段单独规划/);
+  assert.doesNotMatch(prompts[0], /每卷的叙事意图/);
   assert.match(prompts[1], /故事总纲全文 UNIQUE_MASTER/);
   assert.match(prompts[1], /第2\/3卷/);
   assert.match(prompts[1], /第一卷完整计划 UNIQUE_V1/);
@@ -72,7 +73,7 @@ test('volume chapter generation batches only missing local slots and preserves m
     const match = prompt.match(/卷内章号 ([0-9, ]+) 对应/);
     assert.ok(match, 'prompt contains the exact requested local chapter slots');
     const numbers = match[1].split(',').map(value => Number(value.trim()));
-    assert.ok(numbers.length <= 10);
+    assert.ok(numbers.length <= 5);
     return JSON.stringify(numbers.map(number => ({
       number: 999,
       title: 'AI ' + number,
@@ -89,8 +90,8 @@ test('volume chapter generation batches only missing local slots and preserves m
   const result = await generation.generateVolumeChapterOutlines(
     input, input.volumes[0], chapters => progress.push(chapters.length), existing,
   );
-  assert.equal(prompts.length, 3);
-  assert.deepEqual(progress, [12, 22, 23]);
+  assert.equal(prompts.length, 5);
+  assert.deepEqual(progress, [7, 12, 17, 22, 23]);
   assert.deepEqual(result.map(chapter => chapter.number), Array.from({ length: 23 }, (_, index) => index + 1));
   assert.deepEqual(result[1], existing[0]);
   assert.deepEqual(result[16], existing[1]);
@@ -102,9 +103,9 @@ test('volume chapter generation batches only missing local slots and preserves m
   assert.match(prompts[0], /故事总纲全文 UNIQUE_MASTER/);
   assert.match(prompts[0], /第一卷完整计划 UNIQUE_V1/);
   assert.match(prompts[0], /第二卷完整计划 UNIQUE_V2/);
-  assert.match(prompts[2], /本卷不是最终卷/);
-  assert.match(prompts[2], /不得完结整个故事/);
-  assert.match(prompts[2], /23/);
+  assert.match(prompts[4], /本卷不是最终卷/);
+  assert.match(prompts[4], /不得完结整个故事/);
+  assert.match(prompts[4], /23/);
 });
 
 test('hierarchy prerequisites, chapter counts, and generated chapter fields are enforced', async () => {

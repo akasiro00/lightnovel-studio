@@ -8,6 +8,10 @@ import {
   buildGenreWorldGuidance,
   composeGenrePlannerDirective,
   findGenrePreset,
+  getProjectSubversionOps,
+  toggleProjectSubversion,
+  addCustomSubversionOp,
+  removeCustomSubversionOp,
   getGenreAccentColor,
   getGenreDisplayLabel,
   getGenresByCategory,
@@ -177,4 +181,36 @@ test('applyGenrePresetToProject updates genre, fills only empty starter fields, 
   assert.equal(preserved.emotionCurve, '作者自定曲线');
   assert.equal(preserved.world.constraints, '作者自定禁用词');
   assert.equal(preserved.summary, `原有概念\n反套路设定：${preset.subversionOps[1]}`);
+});
+
+test('subversion operators toggle cleanly and custom operators are reusable per project', () => {
+  const concept = '主角要找到失踪的姐姐。\n补充：不要把配角写成工具人。';
+  const project = makeProject({ summary: concept });
+  const operator = '误会不靠角色故意隐瞒推进';
+
+  const added = toggleProjectSubversion(project, operator);
+  assert.equal(added.summary, concept);
+  assert.deepEqual(getProjectSubversionOps(added), [operator]);
+  const removed = toggleProjectSubversion(added, operator);
+  assert.equal(removed.summary, concept);
+  assert.deepEqual(getProjectSubversionOps(removed), []);
+
+  const extended = toggleProjectSubversion(added, '其他自定义方向');
+  assert.deepEqual(getProjectSubversionOps(extended), [operator, '其他自定义方向']);
+  const custom = addCustomSubversionOp(extended, '  让配角拥有独立目标  ');
+  assert.deepEqual(custom.customSubversionOps, ['让配角拥有独立目标']);
+  assert.equal(addCustomSubversionOp(custom, '让配角拥有独立目标').customSubversionOps.length, 1);
+  const activeCustom = toggleProjectSubversion(custom, '让配角拥有独立目标');
+  const deleted = removeCustomSubversionOp(activeCustom, '让配角拥有独立目标');
+  assert.deepEqual(deleted.customSubversionOps, []);
+  assert.deepEqual(getProjectSubversionOps(deleted), [operator, '其他自定义方向']);
+});
+
+test('legacy selected subversions are read and removed without changing surrounding concept text', () => {
+  const summary = '开场在雨夜。\r\n反套路设定：不靠隐瞒制造误会\r\n结尾留下选择。';
+  const project = makeProject({ summary });
+  assert.deepEqual(getProjectSubversionOps(project), ['不靠隐瞒制造误会']);
+  const next = toggleProjectSubversion(project, '不靠隐瞒制造误会');
+  assert.equal(next.summary, '开场在雨夜。\r\n结尾留下选择。');
+  assert.deepEqual(next.subversionOps, []);
 });

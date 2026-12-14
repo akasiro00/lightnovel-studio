@@ -33,6 +33,8 @@ const planningSchema = z.object({
     category: z.enum(['person', 'place', 'other']), locked: z.boolean(), fromChapter: z.number().int().positive(),
   }).strict()).optional(),
   writingSamples: z.object({ zh: z.string().max(2000).optional(), ja: z.string().max(2000).optional() }).strict().optional(),
+  subversionOps: z.array(z.string().trim().min(1).max(300)).max(50).optional(),
+  customSubversionOps: z.array(z.string().trim().min(1).max(300)).max(50).optional(),
   storyOutline: z.string(), theme: z.string(), emotionCurve: z.string(),
   foreshadowing: z.string(), targetLength: z.string(),
   targetChapterCount: z.number().int().nonnegative().optional(),

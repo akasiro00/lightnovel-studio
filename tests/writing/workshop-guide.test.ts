@@ -81,10 +81,11 @@ describe('篇幅与连载引导', () => {
     expect(bookScale({ ...p, targetLength: '' }).words).toBe(100000);
   });
   it('篇幅节奏进入主线、篇纲及下一批，达到目标不自动完结', () => {
-    const p = { ...serial(), targetLength: '12500' };
+    const p = { ...serial(), targetLength: '12500', subversionOps: ['不靠隐瞒制造误会'] };
     for (const prompt of [buildWebStoryOutlinePrompt(p), buildWebVolumeOutlinePrompt(p, p.volumes[0]), buildNextEpisodeOutlinesPrompt(p, p.volumes[0], 5).prompt]) {
       expect(prompt).toContain('12500');
       expect(prompt).toContain('短篇');
+      expect(prompt).toContain('不靠隐瞒制造误会');
       expect(prompt).toContain('单一');
     }
     expect(lengthDirective({ ...p, lang: 'ja' })).toContain('短編');

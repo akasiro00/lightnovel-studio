@@ -180,6 +180,8 @@ export interface Project {
   lang: Lang;        // 写作语言：zh 中文 | ja 日文
   theme: string;
   summary: string;
+  subversionOps?: string[];
+  customSubversionOps?: string[];
   storyOutline: string;
   volumes: Volume[];
   emotionCurve: string;

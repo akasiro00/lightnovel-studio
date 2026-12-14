@@ -795,6 +795,65 @@ export function buildGenreWorldGuidance(genre: string, lang: Lang): string {
   return parts.join('\n');
 }
 
+export const MAX_CUSTOM_SUBVERSION_OPS = 50;
+export const MAX_SELECTED_SUBVERSION_OPS = 50;
+
+function legacySubversionRows(summary: string): string[] {
+  return [...summary.matchAll(/^反套路设定：(.+)$/gm)]
+    .map(match => match[1].trim())
+    .filter(Boolean);
+}
+
+export function getProjectSubversionOps(project: Project): string[] {
+  return [...new Set([
+    ...(project.subversionOps ?? []).map(value => value.trim()).filter(Boolean),
+    ...legacySubversionRows(project.summary),
+  ])];
+}
+
+function removeLegacySubversionRows(summary: string, operator: string): string {
+  const parts = summary.split(/(\r\n|\n|\r)/);
+  const target = `反套路设定：${operator}`;
+  for (let index = parts.length - 1; index >= 0; index -= 2) {
+    if (parts[index] !== target) continue;
+    if (index === 0) parts.splice(index, Math.min(2, parts.length));
+    else parts.splice(index - 1, 2);
+  }
+  return parts.join('');
+}
+
+export function toggleProjectSubversion(project: Project, rawOperator: string): Project {
+  const operator = rawOperator.trim();
+  if (!operator) return project;
+  const selected = getProjectSubversionOps(project);
+  if (selected.includes(operator)) {
+    return {
+      ...project,
+      summary: removeLegacySubversionRows(project.summary, operator),
+      subversionOps: selected.filter(value => value !== operator),
+    };
+  }
+  if (selected.length >= MAX_SELECTED_SUBVERSION_OPS) return project;
+  return { ...project, subversionOps: [...selected, operator] };
+}
+
+export function addCustomSubversionOp(project: Project, rawOperator: string): Project {
+  const operator = rawOperator.trim();
+  if (!operator || (project.customSubversionOps ?? []).includes(operator)
+    || (project.customSubversionOps ?? []).length >= MAX_CUSTOM_SUBVERSION_OPS) return project;
+  return { ...project, customSubversionOps: [...(project.customSubversionOps ?? []), operator] };
+}
+
+export function removeCustomSubversionOp(project: Project, operator: string): Project {
+  const next = getProjectSubversionOps(project).includes(operator)
+    ? toggleProjectSubversion(project, operator)
+    : project;
+  return {
+    ...next,
+    customSubversionOps: (next.customSubversionOps ?? []).filter(value => value !== operator),
+  };
+}
+
 export function applyGenrePresetToProject(
   project: Project,
   preset: GenrePreset,

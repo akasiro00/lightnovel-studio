@@ -14,7 +14,7 @@ afterEach(async () => Promise.all(databases.splice(0).map(value => value.delete(
 describe('project view mapping', () => {
   it('round-trips every existing panel field through normalized rows', async () => {
     const repository = new ProjectRepository(database());
-    const original = makeProject();
+    const original = { ...makeProject(), subversionOps: ['保留选择'], customSubversionOps: ['自定义方向'] };
     const saved = await repository.saveAggregate(original);
     expect({ ...saved, updatedAt: original.updatedAt }).toEqual(original);
   });

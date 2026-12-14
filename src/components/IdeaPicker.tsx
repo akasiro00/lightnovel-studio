@@ -3,7 +3,7 @@ import { BookType, Lightbulb, ListPlus } from 'lucide-react';
 import { z } from 'zod';
 import type { Project } from '../types';
 import { gen } from '../llm';
-import { extractJSON } from '../generation';
+import { buildProjectSubversionDirective, extractJSON } from '../generation';
 import { capturePlanningBase, savePlanningCandidate } from '../services/ai-candidate-helpers';
 import { useProjectSession } from '../store/ProjectStoreContext';
 import { useAIActivity } from './AIActivity';
@@ -20,7 +20,8 @@ const styles = {
 export async function requestIdeas(project: Project, field: Field, signal?: AbortSignal) {
   const prompt = [field === 'title' ? '拟三个原创轻小说书名，不加书名号，不剧透，每项只写书名。' : '从一句话灵感发展三种不同故事方向。每种用两三句话写出具体主角、想得到什么、必须付出的代价和第一章钩子。不能只替换名字。',
     lengthDirective(project),
-  field === 'summary' ? (project.lang === 'ja'
+    field === 'summary' ? buildProjectSubversionDirective(project) : '',
+    field === 'summary' ? (project.lang === 'ja'
     ? '各案で対立の規模、段階ごとの展開、伏線を回収する余地を具体的に示す。'
     : '每个方向具体写出与篇幅匹配的冲突规模、阶段安排和伏笔回收空间。') : '',
     `按以下顺序各一项：${styles[field].map(pair => pair[0]).join('、')}。`,

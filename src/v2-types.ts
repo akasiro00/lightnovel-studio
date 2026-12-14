@@ -22,6 +22,8 @@ export interface WorldSettings {
 export interface PlanningData {
   glossary?: ProjectView['glossary'];
   writingSamples?: ProjectView['writingSamples'];
+  subversionOps?: string[];
+  customSubversionOps?: string[];
   storyOutline: string;
   theme: string;
   emotionCurve: string;
