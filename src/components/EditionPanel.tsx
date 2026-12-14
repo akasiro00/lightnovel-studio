@@ -14,6 +14,7 @@ import CostEstimate from './CostEstimate';
 import { extractJSON } from '../generation';
 import { candidateService } from '../services/candidate-service';
 import { estimateTokens } from '../services/context-builder';
+import { promptConfigStore } from '../services/prompt-config-store';
 import { acceptEdition, beginEdition, editionHistory, proposeEdition, saveEdition, verifyEdition, type TextRange } from '../services/edition-service';
 import { editionModes, localWarnings, readFindings, reviewPrompt, termsFor, translationPrompt, type EditionMode, type ReviewPass } from '../utils/edition-prompts';
 import { occasions } from '../utils/character-voice';
@@ -288,7 +289,7 @@ function ChapterEdition({ project, chapter, invalidate }: { project: Project; ch
   const source = sourceRange ? chapter.content.slice(sourceRange.start, sourceRange.end) : chapter.content;
   const surroundings = targetRange ? `${saved.slice(Math.max(0, targetRange.start - 180), targetRange.start)}【差し替え箇所】${saved.slice(targetRange.end, targetRange.end + 180)}` : '';
   const prompt = !preview || !chapter.content.trim() || (job === 'translate' ? !source.trim() : !saved.trim()) ? '' : job === 'translate'
-    ? translationPrompt(project, chapter, source, mode, occasion, instruction, surroundings, sceneId)
+    ? translationPrompt(project, chapter, source, mode, occasion, instruction, surroundings, sceneId, promptConfigStore.getRolePrompt(project.id, project.lang, 'translator'))
     : reviewPrompt(job, saved, chapter.content, terms);
   const output = job === 'translate' ? Math.min(32000, Math.max(2048, source.length * 3 + 800)) : 6000;
   const moduleKey = job === 'translate' ? 'writing' : 'review';
@@ -317,7 +318,7 @@ function ChapterEdition({ project, chapter, invalidate }: { project: Project; ch
           const latest = await projectRepository.loadView(project.id);
           const row = latest?.chapters.find(c => c.id === chapter.id);
           if (!latest || !row || latest.lang !== project.lang || row.content !== chapter.content) throw new Error('原稿已变化，请重新预览。');
-          const checked = job === 'translate' ? translationPrompt(latest, row, source, mode, occasion, instruction, surroundings, sceneId)
+          const checked = job === 'translate' ? translationPrompt(latest, row, source, mode, occasion, instruction, surroundings, sceneId, promptConfigStore.getRolePrompt(latest.id, latest.lang, 'translator'))
             : reviewPrompt(job, saved, row.content, termsFor(latest, row, row.content));
           if (checked !== prompt) throw new Error('请求材料已变化，请重新预览。');
           return (await db.projects.get(project.id))!.aggregateHash;

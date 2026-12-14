@@ -111,7 +111,7 @@ export default function PromptStudioPanel({ project }: Props) {
     if (msg) setNotice(msg);
   };
 
-  const isRoleSection = section === 'writer' || section === 'reviewer' || section === 'validator' || section === 'planner';
+  const isRoleSection = section === 'writer' || section === 'translator' || section === 'reviewer' || section === 'validator' || section === 'planner';
   const rolePrompts = useMemo(
     () => (isRoleSection ? workspace.merged.prompts.filter(p => p.role === section) : []),
     [isRoleSection, section, workspace.merged.prompts],
@@ -425,6 +425,7 @@ export default function PromptStudioPanel({ project }: Props) {
 
   const sections: Array<{ key: Section; label: string; sub: string }> = [
     { key: 'writer', label: PROMPT_ROLE_META.writer.label, sub: PROMPT_ROLE_META.writer.sub },
+    { key: 'translator', label: PROMPT_ROLE_META.translator.label, sub: PROMPT_ROLE_META.translator.sub },
     { key: 'reviewer', label: PROMPT_ROLE_META.reviewer.label, sub: PROMPT_ROLE_META.reviewer.sub },
     { key: 'validator', label: PROMPT_ROLE_META.validator.label, sub: PROMPT_ROLE_META.validator.sub },
     { key: 'planner', label: PROMPT_ROLE_META.planner.label, sub: PROMPT_ROLE_META.planner.sub },

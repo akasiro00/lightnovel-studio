@@ -27,7 +27,7 @@ const PROJECT_KEY_PREFIX = 'lns_prompts_project_v1:';
 
 const promptTemplateSchema = z.object({
   id: z.string().min(1).max(120),
-  role: z.enum(['writer', 'reviewer', 'validator', 'planner']),
+  role: z.enum(['writer', 'translator', 'reviewer', 'validator', 'planner']),
   title: z.string().min(1).max(80),
   titleJa: z.string().max(80).optional(),
   description: z.string().max(300).default(''),
@@ -64,6 +64,7 @@ const skillSchema = z.object({
 const selectionSchema = z.object({
   activePromptIds: z.object({
     writer: z.string().min(1).optional(),
+    translator: z.string().min(1).optional(),
     reviewer: z.string().min(1).optional(),
     validator: z.string().min(1).optional(),
     planner: z.string().min(1).optional(),

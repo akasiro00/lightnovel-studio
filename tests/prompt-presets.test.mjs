@@ -12,9 +12,9 @@ import {
   mergePromptWorkspace,
 } from '../src/utils/prompt-presets.ts';
 
-test('built-in prompts, Japanese light novel styles, and writing skills cover all four roles', () => {
+test('built-in prompts, Japanese light novel styles, and writing skills cover all five roles', () => {
   const roles = new Set(BUILT_IN_PROMPTS.map(item => item.role));
-  assert.deepEqual([...roles].sort(), ['planner', 'reviewer', 'validator', 'writer']);
+  assert.deepEqual([...roles].sort(), ['planner', 'reviewer', 'translator', 'validator', 'writer']);
   assert.equal(BUILT_IN_WRITING_STYLES.length, 6);
   assert.equal(BUILT_IN_WRITING_SKILLS.length, 8);
 

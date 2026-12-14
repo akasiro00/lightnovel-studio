@@ -1,6 +1,6 @@
 import type { Lang } from '../types';
 
-export type PromptRole = 'writer' | 'reviewer' | 'validator' | 'planner';
+export type PromptRole = 'writer' | 'translator' | 'reviewer' | 'validator' | 'planner';
 export type WritingSkillCategory = 'jp_format' | 'prose' | 'dialogue' | 'pacing' | 'plot' | 'custom';
 export type NarrativeVoice = '' | 'first_ore' | 'first_boku' | 'first_watashi' | 'third_close';
 
@@ -69,6 +69,7 @@ export interface MergedPromptWorkspace {
 
 export const PROMPT_ROLE_META: Record<PromptRole, { label: string; sub: string; defaultId: string }> = {
   writer: { label: '作家提示词', sub: '正文 / 续写 / 场景 / 对话 / 改写基调', defaultId: 'writer-ln-default' },
+  translator: { label: '翻译提示词', sub: '双语对照 / 忠实日译 / 自然日文化 / 文学改编', defaultId: 'translator-ln-zh-ja' },
   reviewer: { label: '审核提示词', sub: '责任编辑审稿 / 留存率 / 情感体验', defaultId: 'reviewer-ln-editor' },
   validator: { label: '校验提示词', sub: '设定校閲 / 日轻表記校正 / 连续性核查', defaultId: 'validator-continuity-koetsu' },
   planner: { label: '规划提示词', sub: '总纲 / 卷纲 / 章纲策划附注', defaultId: 'planner-ln-arc' },
@@ -127,6 +128,17 @@ export const BUILT_IN_PROMPTS: PromptTemplate[] = [
     description: '适合手机竖屏阅读的高节奏、强期待感、轻快直白连载风格',
     content: '采用 Web 连载高节奏叙事：段落简短（每段 1~3 句），常用空行留出阅读呼吸；开场 300 字内明确当前看点或冲突；通过具体反应和对比凸显爽感，拒绝晦涩长句与无意义拖沓。',
     contentJa: '「小説家になろう」「カクヨム」等のWeb連載向けに特化した執筆方針をとること。スマホ閲覧を意識して1段落は1〜3文で短く区切り、適度に改行を挟む。導入で引きを作り、ストレスを溜めすぎずカタルシスと期待感をテンポよく提示する。',
+    builtIn: true,
+    lang: 'both',
+  },
+  {
+    id: 'translator-ln-zh-ja',
+    role: 'translator',
+    title: '轻小说中文日译',
+    titleJa: 'ライトノベル中日翻訳',
+    description: '用于双语对照模块的中日文学翻译，可在项目或全局范围自定义',
+    content: '以熟悉轻小说语感的中日译者身份工作。准确保留原文事实、人物关系、叙事视角、信息揭示顺序和语气差异；结合当前翻译模式写成自然的日语小说正文。人物称呼、专名和惯用表达遵循作品术语表及已确认译稿，不擅自补写动机、解释潜台词或改变文化背景。',
+    contentJa: 'ライトノベルに精通した中日翻訳者として作業する。原文の事実、人物関係、視点、情報を明かす順序、語気の違いを正確に保ち、選択された翻訳モードに沿った自然な日本語の小説本文にする。呼称・固有名詞・慣用表現は作品の用語集と確定済み訳稿に従い、動機や行間を補ったり、文化背景を置き換えたりしない。',
     builtIn: true,
     lang: 'both',
   },

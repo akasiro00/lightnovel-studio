@@ -89,6 +89,7 @@ it('anchors a partial rewrite, remaps IDs in a copy and rejects broken source ra
 it('restricts terminology to its reveal time and keeps the first editorial pass monolingual', () => {
   const term = { source: '伞', japanese: '秘密の傘', reading: '', category: 'other' as const, locked: true, aliases: [], fromChapter: 2 };
   expect(translationPrompt({ ...project, glossary: [term] }, chapter, zh, 'natural')).not.toContain(term.japanese);
+  expect(translationPrompt(project, chapter, zh, 'natural', 'general', '', '', undefined, 'CUSTOM_TRANSLATOR_PROMPT')).toContain('CUSTOM_TRANSLATOR_PROMPT');
   expect(reviewPrompt('style', ja, zh)).not.toContain(zh);
   expect(reviewPrompt('fidelity', ja, zh)).toContain(zh);
   expect(localWarnings(zh, '傘を受け取った。', [])).not.toHaveLength(0);

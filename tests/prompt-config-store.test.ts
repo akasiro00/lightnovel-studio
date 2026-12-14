@@ -42,6 +42,23 @@ describe('promptConfigStore', () => {
     expect(store.getRolePrompt('p2', 'ja', 'reviewer')).toBe('グローバルレビュー基準');
   });
 
+  it('supports a configurable translator prompt role with project selection and bilingual content', () => {
+    const store = createPromptConfigStore(createMemoryStorage());
+    const scope = { projectId: 'p-translate' } as const;
+    const custom = store.addCustomPrompt(scope, {
+      role: 'translator',
+      title: '忠实日译补充',
+      titleJa: '忠実な日訳の補足',
+      content: 'CUSTOM_TRANSLATOR_ZH',
+      contentJa: 'CUSTOM_TRANSLATOR_JA',
+    });
+    const id = custom.customPrompts[0].id;
+    store.setActivePrompt(scope, 'translator', id);
+
+    expect(store.getRolePrompt('p-translate', 'zh', 'translator')).toBe('CUSTOM_TRANSLATOR_ZH');
+    expect(store.getRolePrompt('p-translate', 'ja', 'translator')).toBe('CUSTOM_TRANSLATOR_JA');
+    expect(store.getEffective('p-translate', 'ja').activePromptIds.translator).toBe(id);
+  });
   it('supports custom styles/skills/prompts lifecycle, override reset, and strict JSON import/export', () => {
     const store = createPromptConfigStore(createMemoryStorage());
     const p1 = { projectId: 'p1' } as const;
