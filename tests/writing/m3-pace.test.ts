@@ -72,7 +72,7 @@ describe('R06 动态节奏', () => {
 
 for (const lang of ['zh', 'ja'] as const) {
   it.each(['20000', '800000'])(`同一概念 ${lang} %s 发散、主线、篇纲、首批、续排实际发送一致`, async targetLength => {
-    const book = { ...serial(0, lang), targetLength, chapters: [] };
+    const book = { ...serial(0, lang), targetLength, chapters: [], subversionOps: ['误会不靠故意隐瞒制造'] };
     const arc = book.volumes[0];
     mockModel.mockResolvedValueOnce('["山","海","风"]').mockResolvedValueOnce('主线')
       .mockResolvedValueOnce('{"title":"篇名","outline":"旅途"}')
@@ -90,6 +90,8 @@ for (const lang of ['zh', 'ja'] as const) {
     expect(prompts[0]).toMatch(/冲突规模.*阶段.*回收|対立の規模.*段階.*回収/);
     for (const prompt of prompts) {
       expect(prompt).toContain(lengthDirective(book));
+      expect(prompt).toContain('误会不靠故意隐瞒制造');
+      expect(prompt).toContain(lang === 'ja' ? '差別化方針' : '反套路方向');
       expect(prompt).toContain(lang === 'ja' ? '全体を完結させない' : '不得完结全书');
       expect(prompt).toContain(lang === 'ja' ? bookScale(book).preset.ja : bookScale(book).preset.name);
     }

@@ -43,6 +43,7 @@ import {
   saveLastWritingLocation,
 } from '../utils/writing-tree';
 import { resolveCenterEditorBarState, resolveDefaultAiMode } from '../utils/writing-editor-actions';
+import { resizeWritingEditor } from '../utils/writing-editor-layout';
 import { getChapterMemoryDiff, type ChapterMemoryDiffInfo } from '../services/memory-extract-workflow';
 import { memorySummary } from '../services/memory-summary';
 import { createMemoryWorker } from '../services/memory-job';
@@ -153,6 +154,7 @@ export default function WritingPanel({ project, saveStatus, writeLocked, onChang
   const [sectionSplitCandidateId, setSectionSplitCandidateId] = useState<string | undefined>(undefined);
   const [splittingSections, setSplittingSections] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorScrollRef = useRef<HTMLDivElement>(null);
   const focusChapter = useRef<string | null>(null);
   const activeChapter = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -879,12 +881,7 @@ export default function WritingPanel({ project, saveStatus, writeLocked, onChang
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    if (barState.mode === 'ai') {
-      el.style.height = `${Math.min(420, Math.max(140, el.scrollHeight))}px`;
-    } else {
-      el.style.height = `${Math.max(460, el.scrollHeight + 24)}px`;
-    }
+    resizeWritingEditor(el, editorScrollRef.current, barState.mode === 'ai');
   }, [selected?.id, selected?.content, barState.mode]);
 
   const currentSceneTitle = activeTargetScene?.title?.trim() || (selectedScenes.length ? `第 ${selectedScenes.findIndex(s => s.id === activeTargetScene?.id) + 1} 节` : '');
@@ -1199,7 +1196,7 @@ export default function WritingPanel({ project, saveStatus, writeLocked, onChang
               )}
 
               {/* 稿纸内部滚动区 */}
-              <div className="scrollbar-thin flex-1 min-h-0 overflow-y-auto px-6 py-5 sm:px-10">
+              <div ref={editorScrollRef} className="scrollbar-thin flex-1 min-h-0 overflow-y-auto px-6 py-5 sm:px-10">
                 <div className="mx-auto flex min-h-full w-full max-w-[740px] flex-col gap-3">
                   <BookProgress project={project} openThreads={openThreads}
                     onChooseBatch={count => onChange({ ...project, webSerial: { ...project.webSerial, rollingCount: count } })}
