@@ -24,3 +24,12 @@ qa/
 # 系统
 .DS_Store
 Thumbs.db
+
+task_plan.md
+PROJECT_ANALYSIS.md
+progress.md
+findings.md
+AGENTS.md
+CONSTRAINTS.md
+tasks/
+docs/
